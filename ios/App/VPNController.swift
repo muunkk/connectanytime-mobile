@@ -29,6 +29,9 @@ final class VPNController: ObservableObject {
         }
     }
     @Published private(set) var hasPassword = SharedKeychain.hasPassword
+    /// When this session's login was, while connected or reconnecting; nil otherwise, or
+    /// for a session saved before the tunnel kept it (see SessionClock).
+    @Published private(set) var loginAt: Date?
 
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
@@ -340,6 +343,7 @@ final class VPNController: ObservableObject {
     private func observeStatus() {
         guard let m = manager else { return }
         status = m.connection.status
+        readLoginTime()
         observer = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange, object: m.connection, queue: .main
         ) { [weak self] _ in
@@ -347,10 +351,16 @@ final class VPNController: ObservableObject {
         }
     }
 
+    /// The tunnel writes it at login, before it reports connected.
+    private func readLoginTime() {
+        loginAt = [.connected, .reasserting].contains(status) ? SessionClock.loginAt : nil
+    }
+
     private func statusChanged() {
         guard let m = manager else { return }
         let old = status
         status = m.connection.status
+        readLoginTime()
         // Up again, e.g. by Stay Connected: an earlier drop's error is over. Only as it
         // comes up, so an error about something else (a failed password save) stays.
         if status == .connected, old != .connected { lastError = nil }

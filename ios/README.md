@@ -33,6 +33,9 @@ Sister project: [ConnectAnytime for macOS](https://github.com/muunkk/connectanyt
   reach the server for 30 minutes on a working network). Meanwhile traffic waits rather
   than bypassing the VPN. If the server gives the phone a new VPN address when it
   reconnects, the tunnel switches to it instead of disconnecting.
+- **Session** in the app, while connected, shows how long it has been since your Duo
+  login (rejoins and reconnects don't reset it) and the latest the server ends it (72 h;
+  it can end after 3 h with no traffic). Tap the time to switch to the time left.
 - **Activity** in the app shows what the VPN did recently and why it stopped, if it did,
   including when iOS ended the VPN extension without stopping it. Share it from there
   when reporting a problem.

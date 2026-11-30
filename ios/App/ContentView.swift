@@ -52,6 +52,8 @@ struct ContentView: View {
                     .padding(.vertical, 12)
                 }
 
+                if let loginAt = vpn.loginAt { SessionSection(loginAt: loginAt) }
+
                 Section {
                     TextField("NetID", text: $vpn.netID)
                         .textContentType(.username)
@@ -171,6 +173,53 @@ struct ContentView: View {
         case .reasserting: "Reconnecting…"
         case .disconnecting: "Disconnecting…"
         default: "Not connected"
+        }
+    }
+}
+
+/// How long this session has lasted since the login, and the latest the server ends it.
+/// Tapping the first row switches it to the time left; that choice is kept.
+struct SessionSection: View {
+    let loginAt: Date
+    @AppStorage("sessionShowsRemaining") private var showsRemaining = false
+
+    var body: some View {
+        Section {
+            Button { showsRemaining.toggle() } label: {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let elapsed = context.date.timeIntervalSince(loginAt)
+                    let shown = showsRemaining ? SessionClock.limit - elapsed : elapsed
+                    LabeledContent(showsRemaining ? "Remaining" : "Duration") {
+                        Text((showsRemaining ? "−" : "") + SessionClock.span(shown))
+                            .monospacedDigit()
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(showsRemaining ? "Remaining" : "Duration")
+                    .accessibilityValue(SessionClock.spoken(shown))
+                }
+            }
+            .tint(.primary)
+            .accessibilityHint(showsRemaining ? "Shows how long the session has lasted" : "Shows the time left")
+
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let end = SessionClock.end(loginAt: loginAt, now: context.date)
+                LabeledContent("Ends") {
+                    switch end {
+                    case .at(let date):
+                        Text("\(SessionClock.day(of: date, now: context.date)), \(date.formatted(date: .omitted, time: .shortened))")
+                    case .inMinutes(let minutes):
+                        Text("in \(minutes) min").fontWeight(.semibold).foregroundStyle(.orange)
+                            .accessibilityLabel("in \(minutes) \(minutes == 1 ? "minute" : "minutes")")
+                    case .soon:
+                        Text("soon").fontWeight(.semibold).foregroundStyle(.orange)
+                    }
+                }
+                .monospacedDigit()
+            }
+        } header: {
+            Text("Session")
+        } footer: {
+            Text("Up to 72 hours, or 3 hours with no traffic.")
         }
     }
 }

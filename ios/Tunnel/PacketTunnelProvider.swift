@@ -156,6 +156,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     let (result, timedOut) = self.connectWithDeadline(s, err: &err)
                     if result == 0 {
                         session = s
+                        SessionClock.loggedIn() // a new session; rejoins keep this one's
                         break
                     }
                     self.finishSession()
@@ -789,7 +790,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let sessionStore = SessionStore(
         read: { KeychainItem.read(SavedSessionItem.account) },
         write: { KeychainItem.save($0, as: SavedSessionItem.account) },
-        delete: { KeychainItem.delete(SavedSessionItem.account) })
+        delete: {
+            KeychainItem.delete(SavedSessionItem.account)
+            SessionClock.clear() // the login time goes with its session
+        })
 
     /// Whether the tunnel is up, kept across launches of the extension, so the next start
     /// can tell when the last run ended without stopping (see startTunnel).

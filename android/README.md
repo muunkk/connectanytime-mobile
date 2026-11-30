@@ -60,6 +60,12 @@ The widget redraws when the VPN, sharing or the switches change. If Android stop
 app, the widget can show the old state until its 30-minute refresh or the next time
 the app starts.
 
+While connected, a **Session** section under the status panel shows how long it has
+been since your Duo login (rejoins and reconnects don't reset it) and the latest the
+server ends it (72 h; it can end after 3 h with no traffic). Tap the time to switch to
+the time left. A session saved by an older version has no login time, so the section waits
+for the next login.
+
 Below it: your NetID and password (show/hide, Save, and Remove saved password,
 which asks first), **Stay Connected**, a shortcut to **Android VPN settings** for
 Always-on VPN, the server (locked while connecting or connected), **Activity** and
