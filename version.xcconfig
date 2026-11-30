@@ -1,0 +1,6 @@
+// The version both apps ship with. One counter for iOS and Android: the next release of
+// either app takes the next pair, and the app that doesn't ship skips it. See
+// docs/releasing.md. iOS reads this through ios/Config/Base.xcconfig; Android through
+// android/app/build.gradle.kts (and android/scripts/verify-release.py).
+MARKETING_VERSION = 0.1.7
+CURRENT_PROJECT_VERSION = 8

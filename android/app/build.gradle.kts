@@ -5,6 +5,11 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+// The version both apps ship with (MARKETING_VERSION, CURRENT_PROJECT_VERSION), shared with
+// iOS; see docs/releasing.md.
+val sharedVersion = rootProject.file("../version.xcconfig").readLines()
+    .map { it.substringBefore("//").trim() }.filter { "=" in it }
+    .associate { it.substringBefore("=").trim() to it.substringAfter("=").trim() }
 val signingProperties = Properties().apply {
     rootProject.file("keystore.properties").takeIf { it.isFile }?.inputStream()?.use { load(it) }
 }
@@ -27,8 +32,8 @@ android {
         applicationId = "com.muunkk.connectanytime"
         minSdk = 29
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.1.6"
+        versionCode = sharedVersion.getValue("CURRENT_PROJECT_VERSION").toInt()
+        versionName = sharedVersion.getValue("MARKETING_VERSION")
         buildConfigField("String", "BUILD_DESCRIPTION", "\"ConnectAnytime $versionName (build $versionCode)\"")
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild { cmake { arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON" } }

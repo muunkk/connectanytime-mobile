@@ -6,9 +6,9 @@ Save your NetID and password once. Tap Connect and approve Duo on your phone.
 This is a standalone Kotlin / Jetpack Compose port of ConnectAnytime for iOS.
 Release package: `com.muunkk.connectanytime`. Debug package: `com.muunkk.connectanytime.debug`.
 Android 10 (API 29) or later.
-**ConnectAnytime 0.1.6 (build 7)** is prepared, with the Session section. It follows
-**0.1.5 (build 6)**, the build that switches updates to the monorepo, which is still to be
-installed. **0.1.4 (build 5)** remains the shipped baseline until then.
+**ConnectAnytime 0.1.6 (build 7)** is the latest release, with the Session section.
+The next release is **0.1.7 (build 8)**, a version shared with iOS (see
+`../docs/releasing.md`, Shared version).
 
 ## The app
 
@@ -285,8 +285,9 @@ system libraries remain dynamically required. APK and ELF support 16 KB pages.
 
 Release builds enable R8 code shrinking, optimization and obfuscation, plus resource
 shrinking. `app/proguard-rules.pro` keeps the native entry points and the four
-callbacks looked up by name in `jni.c`. `versionCode` and `versionName` live in
-`app/build.gradle.kts`; the build description is derived from them.
+callbacks looked up by name in `jni.c`. `versionCode` and `versionName` come from
+`version.xcconfig` at the repository root, shared with iOS (see
+`../docs/releasing.md`, Shared version); the build description is derived from them.
 
 On this Mac, the release key is at
 `~/.config/connectanytime-android/release.jks`. Its random password and key alias
@@ -394,7 +395,7 @@ with `adb install -r` or an approved bridge release (see `../docs/monorepo-plan.
   The updated app logs "Updated from … to …". If notifications are allowed, it also posts
   "Updated to version …", since Android doesn't reopen it.
 
-To release: bump `versionCode` and `versionName` in `android/app/build.gradle.kts`, build and
+To release: set the next unused version pair in `version.xcconfig` at the repository root, build and
 verify from `android/`, then attach `ConnectAnytime-<versionName>-<versionCode>.apk` to a new `android-vX.Y.Z` tag (see `../docs/releasing.md`).
 
 ## Source map

@@ -11,6 +11,19 @@ Use this runbook after the cutover is approved. See the [migration plan](monorep
 
 > Keep GitHub Releases **Android-only**. Git tags never appear in GitHub's `/releases` API feed, so `Updates.kt` keeps its single-page, single-ETag fetcher without pagination.
 
+## Shared version
+
+Both apps take their version from `version.xcconfig` at the repository root: `MARKETING_VERSION` (iOS `CFBundleShortVersionString`, Android `versionName`) and `CURRENT_PROJECT_VERSION` (iOS `CFBundleVersion`, Android `versionCode`). iOS reads it through `ios/Config/Base.xcconfig`; Android through `android/app/build.gradle.kts`.
+
+There is one counter for both apps, starting at **0.1.7 (8)**:
+
+- The next release of either app takes the next unused pair, above everything either app has shipped.
+- The app that doesn't ship skips that pair. If Android alone ships 0.1.8 (9), the next iPhone build is 0.1.9 (10). Gaps are fine; both stores only need the numbers to go up.
+- When both apps ship the same change, they share the pair, so a version means the same features on either phone.
+- Tags stay per app (`ios-vX.Y.Z`, `android-vX.Y.Z`), so each records the exact commit that app shipped from.
+
+Before this, the two apps counted separately: iOS reached 0.1.4 (5), Android 0.1.6 (7).
+
 ---
 
 ## iOS (Internal TestFlight)
@@ -19,7 +32,7 @@ Enter `ios/` from the repository root and stay there through the release. A sign
 
 ### 1. Version bump & tag
 
-1. Check App Store Connect for existing builds on the target marketing version, including in-flight builds. Increment `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `ios/project.yml`. Use a fresh version/build pair. If `main` already carries a prepared pair that is still unused, keep it.
+1. Check App Store Connect for existing builds on the target marketing version, including in-flight builds, and check the Android releases too (see [Shared version](#shared-version)). Set `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `version.xcconfig` at the repository root to the next unused pair. If `main` already carries a prepared pair that neither app has shipped, keep it.
 2. With a clean checkout, merge to `main`, tag that commit locally, and build from the tag. iOS tags are Git-only.
 
 ```sh
@@ -125,7 +138,7 @@ Enter `android/` from the repository root and stay there through the release.
 
 ### 1. Version bump & tag
 
-1. Check both GitHub release histories and the release operator’s record for any withdrawn builds. Increment `versionName` and set `versionCode` strictly above every code exposed on either repo in `android/app/build.gradle.kts`. If `main` already carries a prepared version that is still above every exposed code, keep it.
+1. Check both GitHub release histories and the release operator’s record for any withdrawn builds, and check App Store Connect too (see [Shared version](#shared-version)). Set `MARKETING_VERSION` (the `versionName`) and `CURRENT_PROJECT_VERSION` (the `versionCode`, strictly above every code exposed on either repo) in `version.xcconfig` at the repository root. If `main` already carries a prepared pair that neither app has shipped, keep it.
 2. Merge to `main`, tag the merge commit locally, and check out the exact tag before building:
 
 ```sh
