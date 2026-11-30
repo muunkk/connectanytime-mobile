@@ -105,13 +105,14 @@ The app shows its version under About and includes it in shared Activity logs.
 Each tunnel start also records the extension's version, so older log entries remain
 distinguishable after an update.
 
-`ios/project.yml` is set to **0.1.4 (build 5)**, the first build from this monorepo
-(tagged `ios-v0.1.4`).
+The version comes from `version.xcconfig` at the repository root, shared with Android
+(see `../docs/releasing.md`, Shared version). It is set to **0.1.7 (build 8)**, the next
+pair for either app.
 
-For every distributed fix, increment the patch version and build number in
-`ios/project.yml` (after 0.1.4: `0.1.5`, build `6`), then run `xcodegen generate` from `ios/` before building.
-Use an immutable matching Git tag, such as `ios-v0.1.4` (git tags only—no GitHub Release; see `../docs/releasing.md`), and name the insider release
-`0.1.4 (5) — ...`. Never replace an existing tag or distribute
+For every distributed fix, set the next unused pair there, then run `xcodegen generate`
+from `ios/` before building. Use an immutable matching Git tag, such as `ios-v0.1.7` (git
+tags only—no GitHub Release; see `../docs/releasing.md`), and name the insider release
+`0.1.7 (8) — ...`. Never replace an existing tag or distribute
 different code under an already used version/build pair. All three targets inherit
 the same version settings.
 

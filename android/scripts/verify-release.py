@@ -17,10 +17,10 @@ def run(tool, *args):
     return subprocess.check_output([str(TOOLS / tool), *map(str, args)], text=True)
 
 
-# The one place the version is set (see README, Versioning).
-gradle = (ROOT / "app/build.gradle.kts").read_text()
-CODE = re.search(r"versionCode = (\d+)", gradle).group(1)
-NAME = re.search(r'versionName = "([^"]+)"', gradle).group(1)
+# The one place the version is set, shared with iOS (see docs/releasing.md).
+shared = (ROOT.parent / "version.xcconfig").read_text()
+CODE = re.search(r"^CURRENT_PROJECT_VERSION = (\d+)$", shared, re.M).group(1)
+NAME = re.search(r"^MARKETING_VERSION = (\S+)$", shared, re.M).group(1)
 
 print(run("apksigner", "verify", "--print-certs", APK).strip())
 run("zipalign", "-c", "-P", "16", "4", APK)

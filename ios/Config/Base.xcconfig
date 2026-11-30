@@ -1,3 +1,4 @@
 // Shared build settings. Put your Apple developer team in Config/Local.xcconfig
 // (not committed):  DEVELOPMENT_TEAM = ABCDE12345
+#include "../../version.xcconfig" // MARKETING_VERSION and CURRENT_PROJECT_VERSION, shared with Android
 #include? "Local.xcconfig"
