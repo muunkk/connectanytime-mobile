@@ -279,11 +279,12 @@ private fun SessionSection(store: Store, state: VpnState) {
     val live = phase == Phase.Connected || phase == Phase.Reconnecting
     // Ticks only while live and on screen (the VPN service keeps the process alive in the
     // background); set first, so it's current as soon as the app comes back.
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var now by remember(live) { mutableLongStateOf(System.currentTimeMillis()) }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     if (live) LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-            while (true) { now = System.currentTimeMillis(); kotlinx.coroutines.delay(1000 - now % 1000) }
+            // On the login's second, so each one shows exactly once.
+            while (true) { now = System.currentTimeMillis(); kotlinx.coroutines.delay(1000 - (now - store.loginAt).mod(1000L)) }
         }
     }
     val tick = now

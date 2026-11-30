@@ -147,6 +147,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard let password = SharedKeychain.read() else {
                     return done(self.failure("Open ConnectAnytime and save your password."))
                 }
+                // About to log in: whatever is saved from here on is a new session, so the
+                // old login's time goes now. At worst the section is hidden, never wrong.
+                SessionClock.clear()
                 // A network just joined, such as another iPhone's hotspot, can take a few
                 // seconds to carry traffic. If the server wasn't reached, the password
                 // wasn't sent and there was no Duo push, so try again before failing.
@@ -178,8 +181,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if loggedIn {
                 // A new session: its login time is kept only once the session itself is
                 // saved, so a session never carries another login's time. Rejoins keep theirs.
-                SessionClock.clear()
-                if [.written, .unchanged].contains(self.saveSession(s)) { SessionClock.loggedIn() }
+                self.saveSession(s) { SessionClock.loggedIn() }
             } else {
                 self.saveSession(s)
             }
@@ -330,10 +332,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// newer one: the store reads the session and writes it in one step (SessionStore).
     /// Thread-safe, and waits for nothing but the Keychain; in particular not for
     /// `queue`, which a login or a rejoin may be holding.
-    @discardableResult
-    private func saveSession(_ s: OpaquePointer) -> SessionStore.Saved {
+    /// `kept`: see SessionStore.save.
+    private func saveSession(_ s: OpaquePointer, kept: () -> Void = {}) {
         let (server, user) = (self.server, self.user) // set before any session exists
-        let saved = sessionStore.save {
+        let saved = sessionStore.save({
             var now = ocb_saved()
             guard ocb_session_saved(s, &now) == 0 else { return nil }
             defer { ocb_saved_free(&now) } // wipes its copies of the cookies
@@ -341,11 +343,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return SavedSession(server: server, user: user,
                                 url: String(cString: now.url), cookie: String(cString: now.cookie),
                                 dnsName: str(now.dnsname), ip: str(now.ip), candidate: str(now.candidate))
-        }
+        }, kept: kept)
         // Without it the next start can't rejoin, or rejoins with a key the server has
         // since replaced. Said once; the next save tries again.
         if saved == .failed(first: true) { log("Couldn't save the VPN session to the Keychain") }
-        return saved
     }
 
     /// Rejoins `saved` on a new OpenConnect session, which becomes the current one.
