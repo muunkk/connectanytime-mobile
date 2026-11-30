@@ -298,12 +298,12 @@ private fun SessionSection(store: Store, state: VpnState) {
     AnimatedVisibility(loginAt > 0,
         enter = expandVertically(motion.defaultSpatialSpec()) + fadeIn(motion.defaultEffectsSpec()),
         exit = shrinkVertically(motion.fastSpatialSpec()) + fadeOut(motion.fastEffectsSpec())) {
-        val context = LocalContext.current
         var remaining by remember { mutableStateOf(store.sessionShowsRemaining) }
         val elapsed = tick - shownLogin[0]
         // Time left rounds up, so it reads 0:00:00 only at the limit.
         val shown = if (remaining) SessionClock.LIMIT_MS - elapsed + 999 else elapsed
         val label = stringResource(if (remaining) R.string.session_remaining else R.string.session_duration)
+        val toggleLabel = stringResource(if (remaining) R.string.session_show_duration else R.string.session_show_remaining)
         val tabular = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
         val toggle = { remaining = !remaining; store.sessionShowsRemaining = remaining }
         Column {
@@ -314,7 +314,7 @@ private fun SessionSection(store: Store, state: VpnState) {
                     modifier = Modifier.testTag("sessionTime").clearAndSetSemantics {
                         contentDescription = "$label, ${SessionClock.spoken(shown)}"
                         role = Role.Button
-                        onClick(context.getString(if (remaining) R.string.session_show_duration else R.string.session_show_remaining)) {
+                        onClick(toggleLabel) {
                             toggle(); true
                         }
                     },
