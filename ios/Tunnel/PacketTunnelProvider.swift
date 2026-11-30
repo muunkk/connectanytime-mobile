@@ -136,6 +136,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
 
+            var loggedIn = false
             if session == nil {
                 // Started before the first unlock after a restart: the saved session can't
                 // be read yet, which doesn't mean it's gone. iOS starts it again later.
@@ -156,7 +157,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     let (result, timedOut) = self.connectWithDeadline(s, err: &err)
                     if result == 0 {
                         session = s
-                        SessionClock.loggedIn() // a new session; rejoins keep this one's
+                        loggedIn = true
                         break
                     }
                     self.finishSession()
@@ -174,7 +175,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // Settings from builds that paused auto-connect after failed logins.
             UserDefaults.standard.removeObject(forKey: "autoPausedUntil")
             UserDefaults.standard.removeObject(forKey: "autoFailures")
-            self.saveSession(s)
+            if loggedIn {
+                // A new session: its login time is kept only once the session itself is
+                // saved, so a session never carries another login's time. Rejoins keep theirs.
+                SessionClock.clear()
+                if [.written, .unchanged].contains(self.saveSession(s)) { SessionClock.loggedIn() }
+            } else {
+                self.saveSession(s)
+            }
             // Stopped just as the login finished: don't bring the tunnel up. (saveSession
             // doesn't keep a session you just disconnected.)
             if self.stopping {
@@ -322,7 +330,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// newer one: the store reads the session and writes it in one step (SessionStore).
     /// Thread-safe, and waits for nothing but the Keychain; in particular not for
     /// `queue`, which a login or a rejoin may be holding.
-    private func saveSession(_ s: OpaquePointer) {
+    @discardableResult
+    private func saveSession(_ s: OpaquePointer) -> SessionStore.Saved {
         let (server, user) = (self.server, self.user) // set before any session exists
         let saved = sessionStore.save {
             var now = ocb_saved()
@@ -336,6 +345,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // Without it the next start can't rejoin, or rejoins with a key the server has
         // since replaced. Said once; the next save tries again.
         if saved == .failed(first: true) { log("Couldn't save the VPN session to the Keychain") }
+        return saved
     }
 
     /// Rejoins `saved` on a new OpenConnect session, which becomes the current one.

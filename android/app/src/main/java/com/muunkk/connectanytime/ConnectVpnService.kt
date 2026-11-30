@@ -207,12 +207,10 @@ class ConnectVpnService : VpnService() {
                     pause(attempt * 3_000L)
                 }
                 saved = null
-                // A new session; rejoins keep this one's. Cleared with it if you disconnected meanwhile.
-                store.loginAt = System.currentTimeMillis()
             }
             // Save before checking an OS stop: a completed login can still be
             // rejoined next time. A user's Disconnect wins under sessionLock.
-            saveSession(saved)
+            saveSession(saved, login = saved == null)
             checkNotStopping()
             applyConfig(native.config(session)?.let(TunnelConfig::from) ?: error(getString(R.string.no_settings)))
             checkNotStopping()
@@ -242,11 +240,13 @@ class ConnectVpnService : VpnService() {
         store.clearSession()
         return null
     }
-    private fun saveSession(previous: SavedSession?) = synchronized(sessionLock) {
+    /** [login]: a new session, saved with its login time. Rejoins and reconnects keep theirs. */
+    private fun saveSession(previous: SavedSession?, login: Boolean = false) = synchronized(sessionLock) {
         if (logout || store.disconnected) { store.clearSession(); return@synchronized }
         val values = native.saved(session)
         check(values[0].isNotBlank() && values[1].isNotBlank()) { getString(R.string.no_session) }
-        store.saveSession(SavedSession(server, user, values[0], values[1], previous?.dnsName ?: values[2], previous?.ip ?: values[3], values[4]))
+        store.saveSession(SavedSession(server, user, values[0], values[1], previous?.dnsName ?: values[2], previous?.ip ?: values[3], values[4]),
+            loginAt = if (login) System.currentTimeMillis() else null)
     }
     private fun newSession(password: String): Long = synchronized(sessionLock) {
         checkNotStopping()

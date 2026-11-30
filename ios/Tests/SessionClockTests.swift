@@ -46,6 +46,8 @@ final class SessionClockTests: XCTestCase {
         let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 9))! // a Monday
         XCTAssertEqual(SessionClock.day(of: now.addingTimeInterval(3 * 3600), now: now, calendar: calendar), "Today")
         XCTAssertEqual(SessionClock.day(of: now.addingTimeInterval(24 * 3600), now: now, calendar: calendar), "Tomorrow")
-        XCTAssertNotEqual(SessionClock.day(of: now.addingTimeInterval(72 * 3600), now: now, calendar: calendar), "Tomorrow")
+        // In the calendar's time zone, whatever the Mac's: 09:00 Thursday in Shanghai.
+        XCTAssertEqual(SessionClock.day(of: now.addingTimeInterval(72 * 3600), now: now, calendar: calendar,
+                                        locale: Locale(identifier: "en_US")), "Thu")
     }
 }
