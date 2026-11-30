@@ -185,26 +185,25 @@ struct SessionSection: View {
 
     var body: some View {
         Section {
-            Button { showsRemaining.toggle() } label: {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let elapsed = context.date.timeIntervalSince(loginAt)
-                    let shown = showsRemaining ? SessionClock.limit - elapsed : elapsed
-                    LabeledContent(showsRemaining ? "Remaining" : "Duration") {
-                        Text((showsRemaining ? "−" : "") + SessionClock.span(shown))
-                            .monospacedDigit()
+            // Both rows tick on the same second, counted from the login.
+            TimelineView(.periodic(from: loginAt, by: 1)) { context in
+                let elapsed = context.date.timeIntervalSince(loginAt)
+                // Time left rounds up, so it reads 0:00:00 only at the limit.
+                let shown = showsRemaining ? (SessionClock.limit - elapsed).rounded(.up) : elapsed
+                let label = showsRemaining ? "Remaining" : "Duration"
+                Button { showsRemaining.toggle() } label: {
+                    LabeledContent(label) {
+                        Text((showsRemaining && shown >= 1 ? "−" : "") + SessionClock.span(shown)).monospacedDigit()
                     }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(showsRemaining ? "Remaining" : "Duration")
-                    .accessibilityValue(SessionClock.spoken(shown))
                 }
+                .tint(.primary)
+                .accessibilityLabel(label)
+                .accessibilityValue(SessionClock.spoken(shown))
+                .accessibilityHint(showsRemaining ? "Shows how long the session has lasted" : "Shows the time left")
             }
-            .tint(.primary)
-            .accessibilityHint(showsRemaining ? "Shows how long the session has lasted" : "Shows the time left")
-
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let end = SessionClock.end(loginAt: loginAt, now: context.date)
+            TimelineView(.periodic(from: loginAt, by: 1)) { context in
                 LabeledContent("Ends") {
-                    switch end {
+                    switch SessionClock.end(loginAt: loginAt, now: context.date) {
                     case .at(let date):
                         Text("\(SessionClock.day(of: date, now: context.date)), \(date.formatted(date: .omitted, time: .shortened))")
                     case .inMinutes(let minutes):

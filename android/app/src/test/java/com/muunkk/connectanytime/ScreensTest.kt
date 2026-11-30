@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.Density
@@ -39,6 +40,32 @@ class ScreensTest {
     private fun status(prefix: String) =
         compose.onNodeWithTag("status").assert(hasContentDescription("$prefix. ", substring = true))
 
+    @Test fun sessionShowsOnlyWhileUpWithAKnownLoginTime() {
+        var state by mutableStateOf(VpnState("Connected", busy = true, connected = true))
+        compose.setContent { ConnectTheme { HomeScreen(app.store, state, false, {}, {}, {}, {}) } }
+        // A session saved before the login time was kept: nothing to show.
+        compose.onNodeWithTag("sessionTime").assertDoesNotExist()
+
+        app.store.prefs.edit().putLong("loginAt", System.currentTimeMillis() - (2 * 3600 + 14 * 60 + 30) * 1000L).commit()
+        state = VpnState("Reconnecting…", busy = true)
+        compose.onNodeWithTag("sessionTime").assert(hasContentDescription("Duration, 2 hours, 14 minutes"))
+            .assert(SemanticsMatcher("toggles to the time left") {
+                it.config.getOrNull(androidx.compose.ui.semantics.SemanticsActions.OnClick)?.label == "show the time left"
+            })
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        compose.mainClock.advanceTimeBy(1_000)
+        assertTrue("action toggles", app.store.sessionShowsRemaining)
+        compose.onNodeWithTag("sessionTime").assert(hasContentDescription("Remaining, ", substring = true))
+        compose.onNodeWithTag("sessionTime").performScrollTo().performClick()
+        compose.mainClock.advanceTimeBy(1_000)
+        assertFalse("touch toggles back", app.store.sessionShowsRemaining)
+        compose.onNodeWithTag("sessionTime").assert(hasContentDescription("Duration, ", substring = true))
+
+        state = VpnState("Connecting… approve Duo on your phone", busy = true)
+        compose.onNodeWithTag("sessionTime").assertDoesNotExist()
+        state = VpnState()
+        compose.onNodeWithTag("sessionTime").assertDoesNotExist()
+    }
     @Test fun mainStates() {
         var state by mutableStateOf(VpnState())
         compose.setContent { ConnectTheme { HomeScreen(app.store, state, false, {}, {}, {}, {}) } }

@@ -14,9 +14,13 @@ class StoreTest {
         val app = ApplicationProvider.getApplicationContext<ConnectApp>()
         app.store.prefs.edit().clear().commit()
         assertEquals(0L, app.store.loginAt) // none, as for a session saved before it was kept
-        app.store.loginAt = 1_800_000_000_000L
+        app.store.prefs.edit().putLong("loginAt", 1_800_000_000_000L).commit()
         assertEquals(1_800_000_000_000L, Store(app).loginAt)
         app.store.clearSession()
+        assertEquals(0L, Store(app).loginAt)
+        // An unreadable session is discarded, and its login time with it.
+        app.store.prefs.edit().putString("session", "AAAA").putLong("loginAt", 1_800_000_000_000L).commit()
+        assertNull(app.store.session())
         assertEquals(0L, Store(app).loginAt)
     }
     @Test fun tetherSharingDefaultsOffAndPersistsWithoutVpnRestart() {

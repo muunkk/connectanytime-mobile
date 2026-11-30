@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
 import androidx.graphics.shapes.RoundedPolygon
+import androidx.lifecycle.repeatOnLifecycle
 
 /** What the status area shows. Derived from the service's [VpnState]; no new state. */
 enum class Phase { Idle, Connecting, Connected, Reconnecting, Failed }
@@ -276,41 +277,51 @@ private fun PrimaryButton(busy: Boolean, onClick: () -> Unit) {
 private fun SessionSection(store: Store, state: VpnState) {
     val phase = state.phase()
     val live = phase == Phase.Connected || phase == Phase.Reconnecting
-    val loginAt = remember(state) { if (live) store.loginAt else 0L }
+    // Ticks only while live and on screen (the VPN service keeps the process alive in the
+    // background); set first, so it's current as soon as the app comes back.
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    if (live) LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            while (true) { now = System.currentTimeMillis(); kotlinx.coroutines.delay(1000 - now % 1000) }
+        }
+    }
+    val tick = now
+    // Read on each tick rather than cached by state: a new login while the app was in the
+    // background can arrive under the same Connected state.
+    val loginAt = if (live) store.loginAt else 0L
     // Kept while the section animates away, so it doesn't count from 1970 on the way out.
-    var shownLogin by remember { mutableLongStateOf(loginAt) }
-    if (loginAt > 0) shownLogin = loginAt
+    val shownLogin = remember { longArrayOf(0L) }
+    if (loginAt > 0) shownLogin[0] = loginAt
     val motion = MaterialTheme.motionScheme
     AnimatedVisibility(loginAt > 0,
         enter = expandVertically(motion.defaultSpatialSpec()) + fadeIn(motion.defaultEffectsSpec()),
         exit = shrinkVertically(motion.fastSpatialSpec()) + fadeOut(motion.fastEffectsSpec())) {
         val context = LocalContext.current
-        var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-        LaunchedEffect(Unit) {
-            while (true) { kotlinx.coroutines.delay(1000 - now % 1000); now = System.currentTimeMillis() }
-        }
         var remaining by remember { mutableStateOf(store.sessionShowsRemaining) }
-        val elapsed = now - shownLogin
-        val shown = if (remaining) SessionClock.LIMIT_MS - elapsed else elapsed
+        val elapsed = tick - shownLogin[0]
+        // Time left rounds up, so it reads 0:00:00 only at the limit.
+        val shown = if (remaining) SessionClock.LIMIT_MS - elapsed + 999 else elapsed
         val label = stringResource(if (remaining) R.string.session_remaining else R.string.session_duration)
         val tabular = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
+        val toggle = { remaining = !remaining; store.sessionShowsRemaining = remaining }
         Column {
             SectionTitle(R.string.session)
             Group(2) { index ->
                 if (index == 0) SegmentedListItem(colors = segmentColors(), shapes = ListItemDefaults.segmentedShapes(0, 2),
-                    onClick = { remaining = !remaining; store.sessionShowsRemaining = remaining },
+                    onClick = toggle,
                     modifier = Modifier.testTag("sessionTime").clearAndSetSemantics {
                         contentDescription = "$label, ${SessionClock.spoken(shown)}"
                         role = Role.Button
                         onClick(context.getString(if (remaining) R.string.session_show_duration else R.string.session_show_remaining)) {
-                            remaining = !remaining; store.sessionShowsRemaining = remaining; true
+                            toggle(); true
                         }
                     },
                     leadingContent = { Icon(painterResource(R.drawable.ic_timer), contentDescription = null) },
                     supportingContent = { Text(label) }) {
-                    Text((if (remaining) "−" else "") + SessionClock.span(shown),
+                    Text((if (remaining && shown >= 1000) "−" else "") + SessionClock.span(shown),
                         style = MaterialTheme.typography.headlineSmall.merge(tabular))
-                } else SessionEnd(SessionClock.end(shownLogin, now), tabular)
+                } else SessionEnd(SessionClock.end(shownLogin[0], tick), tick, tabular)
             }
             Footnote(R.string.session_help)
         }
@@ -318,7 +329,7 @@ private fun SessionSection(store: Store, state: VpnState) {
 }
 
 @Composable
-private fun SessionEnd(end: SessionClock.End, tabular: androidx.compose.ui.text.TextStyle) {
+private fun SessionEnd(end: SessionClock.End, now: Long, tabular: androidx.compose.ui.text.TextStyle) {
     val context = LocalContext.current
     val warn = end !is SessionClock.End.At
     val colors = MaterialTheme.colorScheme
@@ -327,7 +338,8 @@ private fun SessionEnd(end: SessionClock.End, tabular: androidx.compose.ui.text.
             val time = android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(end.atMs))
             val zone = java.time.ZoneId.systemDefault()
             val day = java.time.Instant.ofEpochMilli(end.atMs).atZone(zone).toLocalDate()
-            val today = java.time.LocalDate.now(zone)
+            // From `now`, not the system clock, so it's redrawn at midnight.
+            val today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
             val text = when (day) {
                 today -> stringResource(R.string.session_today, time)
                 today.plusDays(1) -> stringResource(R.string.session_tomorrow, time)

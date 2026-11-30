@@ -268,7 +268,7 @@ object SessionClock {
      *  leaving out zero parts. */
     fun span(ms: Long): String {
         val s = maxOf(0L, ms / 1000)
-        if (s < 86_400) return "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
+        if (s < 86_400) return String.format(java.util.Locale.US, "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
         return listOf(s / 86_400 to "d", s % 86_400 / 3600 to "h", s % 3600 / 60 to "m")
             .filter { it.first > 0 }.joinToString(" ") { "${it.first}${it.second}" }
     }

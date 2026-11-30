@@ -71,10 +71,15 @@ enum SessionClock {
 
     /// For VoiceOver: "2 hours, 14 minutes"; seconds only under a minute.
     static func spoken(_ seconds: TimeInterval) -> String {
+        (seconds < 60 ? secondsFormatter : minutesFormatter).string(from: max(0, seconds)) ?? ""
+    }
+    private static let minutesFormatter = spokenFormatter([.day, .hour, .minute])
+    private static let secondsFormatter = spokenFormatter([.second])
+    private static func spokenFormatter(_ units: NSCalendar.Unit) -> DateComponentsFormatter {
         let f = DateComponentsFormatter()
         f.unitsStyle = .full
-        f.allowedUnits = seconds < 60 ? [.second] : [.day, .hour, .minute]
-        return f.string(from: max(0, seconds)) ?? ""
+        f.allowedUnits = units
+        return f
     }
 
     enum End: Equatable {
@@ -92,12 +97,16 @@ enum SessionClock {
     }
 
     /// "Today", "Tomorrow" or the short weekday: the limit is never more than 3 days away.
-    static func day(of date: Date, now: Date, calendar: Calendar = .current) -> String {
+    static func day(of date: Date, now: Date, calendar: Calendar = .current, locale: Locale = .current) -> String {
         if calendar.isDate(date, inSameDayAs: now) { return "Today" }
         if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: tomorrow) {
             return "Tomorrow"
         }
-        return date.formatted(.dateTime.weekday(.abbreviated))
+        var style = Date.FormatStyle.dateTime.weekday(.abbreviated)
+        style.calendar = calendar
+        style.timeZone = calendar.timeZone
+        style.locale = locale
+        return date.formatted(style)
     }
 }
 
