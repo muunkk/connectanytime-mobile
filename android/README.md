@@ -6,8 +6,9 @@ Save your NetID and password once. Tap Connect and approve Duo on your phone.
 This is a standalone Kotlin / Jetpack Compose port of ConnectAnytime for iOS.
 Release package: `com.muunkk.connectanytime`. Debug package: `com.muunkk.connectanytime.debug`.
 Android 10 (API 29) or later.
-**ConnectAnytime 0.1.5 (build 6)** is the prepared next release from the monorepo.
-**0.1.4 (build 5)** remains the shipped baseline until 0.1.5 is published.
+**ConnectAnytime 0.1.6 (build 7)** is prepared, with the Session section. It follows
+**0.1.5 (build 6)**, the build that switches updates to the monorepo, which is still to be
+installed. **0.1.4 (build 5)** remains the shipped baseline until then.
 
 ## The app
 

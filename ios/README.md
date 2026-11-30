@@ -90,7 +90,10 @@ only if iOS also ends the extension before the next save succeeds.
 
 ## Versioning insider builds
 
-The current insider build is **0.1.3 (build 4)** until 0.1.4 (5) is uploaded. It was
+The current insider build is **0.1.4 (build 5)**, uploaded 2026-11-30 from the
+`session-time` branch (PR #2) at `02c11cc`, tag `ios-v0.1.4`: 0.1.3 (4) plus the
+Session section (how long the session has lasted, and when the server ends it).
+0.1.3 (4) was
 built from the old `connectanytime-ios` repo's `overnight-diagnostics` branch: 0.1.2 (3)
 plus the audit fixes (PR #15) and the STRAP key kept in the saved session, so a rejoin
 after a phone restart doesn't need Duo (PR #16). 0.1.2 (3) is 0.1.1 (2) plus logging
@@ -102,8 +105,8 @@ The app shows its version under About and includes it in shared Activity logs.
 Each tunnel start also records the extension's version, so older log entries remain
 distinguishable after an update.
 
-`ios/project.yml` is set to **0.1.4 (build 5)**, the first build from this monorepo, to
-be tagged `ios-v0.1.4`; it has the same code as 0.1.3 (4).
+`ios/project.yml` is set to **0.1.4 (build 5)**, the first build from this monorepo
+(tagged `ios-v0.1.4`).
 
 For every distributed fix, increment the patch version and build number in
 `ios/project.yml` (after 0.1.4: `0.1.5`, build `6`), then run `xcodegen generate` from `ios/` before building.
