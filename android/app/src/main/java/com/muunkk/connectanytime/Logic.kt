@@ -257,3 +257,46 @@ class TunHandoff<T : Any>(private val close: (T) -> Unit) {
 
     private fun closeRetired() { retired.forEach(close); retired.clear() }
 }
+
+/** The Session section's clock (see HomeScreen): how long since the login, and the latest
+ *  the server ends the session. It can end sooner, after 3 hours with no traffic. */
+object SessionClock {
+    /** The server ends a session this long after the login (its Session-Timeout). */
+    const val LIMIT_MS = 72 * 3_600_000L
+
+    /** `0:14:07` under a day, so it never reads as a time of day; then `2d 23h 13m`,
+     *  leaving out zero parts. */
+    fun span(ms: Long): String {
+        val s = maxOf(0L, ms / 1000)
+        if (s < 86_400) return "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
+        return listOf(s / 86_400 to "d", s % 86_400 / 3600 to "h", s % 3600 / 60 to "m")
+            .filter { it.first > 0 }.joinToString(" ") { "${it.first}${it.second}" }
+    }
+
+    /** For TalkBack: "2 hours, 14 minutes"; seconds only under a minute. */
+    fun spoken(ms: Long): String {
+        val s = maxOf(0L, ms / 1000)
+        fun part(n: Long, unit: String) = "$n $unit" + if (n == 1L) "" else "s"
+        if (s < 60) return part(s, "second")
+        return listOf(s / 86_400 to "day", s % 86_400 / 3600 to "hour", s % 3600 / 60 to "minute")
+            .filter { it.first > 0 }.joinToString(", ") { part(it.first, it.second) }
+    }
+
+    sealed interface End {
+        /** An hour or more away, at [atMs]. */
+        data class At(val atMs: Long) : End
+        /** 1 to 59 minutes away. */
+        data class InMinutes(val minutes: Int) : End
+        /** Under a minute away, or past the limit. */
+        data object Soon : End
+    }
+
+    fun end(loginAt: Long, now: Long): End {
+        val left = loginAt + LIMIT_MS - now
+        return when {
+            left >= 3_600_000 -> End.At(loginAt + LIMIT_MS)
+            left >= 60_000 -> End.InMinutes((left / 60_000).toInt())
+            else -> End.Soon
+        }
+    }
+}

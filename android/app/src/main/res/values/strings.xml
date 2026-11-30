@@ -286,4 +286,20 @@
     <string name="updated_log">Updated from %1$s to %2$s</string>
     <string name="updated_title">Updated to version %1$s</string>
     <string name="updated_body">Tap to open ConnectAnytime.</string>
+    <string name="session">Session</string>
+    <string name="session_duration">Duration</string>
+    <string name="session_remaining">Remaining</string>
+    <string name="session_ends">Ends</string>
+    <string name="session_today">Today, %1$s</string>
+    <string name="session_tomorrow">Tomorrow, %1$s</string>
+    <string name="session_weekday">%1$s, %2$s</string>
+    <string name="session_ends_in">in %1$d min</string>
+    <string name="session_ends_soon">soon</string>
+    <string name="session_help">Up to 72 hours, or 3 hours with no traffic.</string>
+    <string name="session_show_remaining">show the time left</string>
+    <string name="session_show_duration">show the duration</string>
+    <plurals name="session_ends_in_spoken">
+        <item quantity="one">in %1$d minute</item>
+        <item quantity="other">in %1$d minutes</item>
+    </plurals>
 </resources>

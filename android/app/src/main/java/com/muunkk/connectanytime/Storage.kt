@@ -187,7 +187,17 @@ class Store(private val context: Context) {
     }
     fun session(): SavedSession? = recover("session") { SavedSession.fromJson(it) }
     fun saveSession(s: SavedSession) = write("session", s.json())
-    fun clearSession() { check(prefs.edit().remove("session").commit()) }
+    fun clearSession() { check(prefs.edit().remove("session").remove("loginAt").commit()) }
+    /** When the saved session's login was (ms since the epoch), or 0: written at each login,
+     *  not on rejoining, and cleared with the session. A session saved by an older version has none,
+     *  so the Session section stays hidden for it. Not secret, so in plain preferences. */
+    var loginAt: Long
+        get() = prefs.getLong("loginAt", 0L)
+        set(v) { check(prefs.edit().putLong("loginAt", v).commit()) }
+    /** The Session section shows the time left rather than the duration. */
+    var sessionShowsRemaining: Boolean
+        get() = prefs.getBoolean("sessionShowsRemaining", false)
+        set(v) { prefs.edit().putBoolean("sessionShowsRemaining", v).apply() }
 }
 
 /** Whether a failed read means the stored value can never be decrypted or parsed. */

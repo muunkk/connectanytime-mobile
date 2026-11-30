@@ -207,6 +207,8 @@ class ConnectVpnService : VpnService() {
                     pause(attempt * 3_000L)
                 }
                 saved = null
+                // A new session; rejoins keep this one's. Cleared with it if you disconnected meanwhile.
+                store.loginAt = System.currentTimeMillis()
             }
             // Save before checking an OS stop: a completed login can still be
             // rejoined next time. A user's Disconnect wins under sessionLock.
