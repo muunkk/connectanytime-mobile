@@ -196,6 +196,21 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(item.log, ["write"])
     }
 
+    /// What a login writes beside its session (its time) goes only with that session.
+    func testKeptRunsOnlyOnceTheSessionIsTheSavedOne() {
+        let item = Item(), store = store(item)
+        var kept = 0
+        XCTAssertEqual(store.save({ self.session("A") }, kept: { kept += 1 }), .written)
+        XCTAssertEqual(store.save({ self.session("A") }, kept: { kept += 1 }), .unchanged)
+        XCTAssertEqual(kept, 2)
+        item.failWrites = true
+        XCTAssertEqual(store.save({ self.session("B") }, kept: { kept += 1 }), .failed(first: true))
+        item.failWrites = false
+        store.logOut()
+        XCTAssertEqual(store.save({ self.session("C") }, kept: { kept += 1 }), .loggedOut)
+        XCTAssertEqual(kept, 2)
+    }
+
     func testNoSessionSavesNothing() {
         let item = Item(), store = store(item)
         XCTAssertEqual(store.save { nil }, .nothing)

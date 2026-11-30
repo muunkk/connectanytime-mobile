@@ -142,10 +142,11 @@ class Store(private val context: Context) {
                 .setRandomizedEncryptionRequired(true).build())
         }.generateKey()
     }
-    @Synchronized private fun write(name: String, value: String) {
+    /** [also] goes in the same commit, so it's saved with the value or not at all. */
+    @Synchronized private fun write(name: String, value: String, also: (android.content.SharedPreferences.Editor) -> Unit = {}) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()); updateAAD(name.toByteArray()) }
         val encrypted = cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-        check(prefs.edit().putString(name, Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit())
+        check(prefs.edit().putString(name, Base64.encodeToString(encrypted, Base64.NO_WRAP)).also(also).commit())
     }
     private fun read(name: String): String? {
         val value = prefs.getString(name, null) ?: return null
@@ -172,7 +173,7 @@ class Store(private val context: Context) {
         // fails its tag check, which is handled. Deleting it on a hiccup would cost both
         // the session and the password.
         if (!CredentialFailure.isPermanent(e)) throw e
-        check(prefs.edit().remove(name).commit())
+        check(prefs.edit().remove(name).apply { if (name == "session") remove("loginAt") }.commit())
         (context.applicationContext as? ConnectApp)?.log?.add(context.getString(if (name == "session") R.string.discarded_session else R.string.discarded_password))
         null
     }
@@ -186,8 +187,19 @@ class Store(private val context: Context) {
         write("password", value)
     }
     fun session(): SavedSession? = recover("session") { SavedSession.fromJson(it) }
-    fun saveSession(s: SavedSession) = write("session", s.json())
-    fun clearSession() { check(prefs.edit().remove("session").commit()) }
+    /** [loginAt] after a login: saved with the session in one commit, so a session never
+     *  carries another login's time. Null on rejoins, which keep theirs. */
+    fun saveSession(s: SavedSession, loginAt: Long? = null) =
+        write("session", s.json()) { e -> loginAt?.let { e.putLong("loginAt", it) } }
+    fun clearSession() { check(prefs.edit().remove("session").remove("loginAt").commit()) }
+    /** When the saved session's login was (ms since the epoch), or 0: written at each login,
+     *  not on rejoining, and cleared with the session. A session saved by an older version has none,
+     *  so the Session section stays hidden for it. Not secret, so in plain preferences. */
+    val loginAt: Long get() = prefs.getLong("loginAt", 0L)
+    /** The Session section shows the time left rather than the duration. */
+    var sessionShowsRemaining: Boolean
+        get() = prefs.getBoolean("sessionShowsRemaining", false)
+        set(v) { prefs.edit().putBoolean("sessionShowsRemaining", v).apply() }
 }
 
 /** Whether a failed read means the stored value can never be decrypted or parsed. */

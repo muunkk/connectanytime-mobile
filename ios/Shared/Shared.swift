@@ -45,6 +45,71 @@ enum SavedSessionItem {
     static var exists: Bool { KeychainItem.read(account) != nil }
 }
 
+/// When the session from the last login began, for the app's Session section. The tunnel
+/// writes it at each login, not on rejoining, since a rejoin is the same session; it
+/// goes with the session (see the tunnel's SessionStore). A session saved before this
+/// existed has none, so the app shows no Session section for it.
+enum SessionClock {
+    private static let account = "loginAt"
+    /// The server ends a session this long after the login (its Session-Timeout).
+    static let limit: TimeInterval = 72 * 3600
+
+    static var loginAt: Date? {
+        KeychainItem.read(account).flatMap(TimeInterval.init).map(Date.init(timeIntervalSince1970:))
+    }
+    static func loggedIn(at date: Date = Date()) { KeychainItem.save(String(date.timeIntervalSince1970), as: account) }
+    static func clear() { KeychainItem.delete(account) }
+
+    /// `0:14:07` under a day, so it never reads as a time of day; then `2d 23h 13m`,
+    /// leaving out zero parts.
+    static func span(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds))
+        guard s >= 86_400 else { return String(format: "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60) }
+        return [(s / 86_400, "d"), (s % 86_400 / 3600, "h"), (s % 3600 / 60, "m")]
+            .filter { $0.0 > 0 }.map { "\($0.0)\($0.1)" }.joined(separator: " ")
+    }
+
+    /// For VoiceOver: "2 hours, 14 minutes"; seconds only under a minute.
+    static func spoken(_ seconds: TimeInterval) -> String {
+        (seconds < 60 ? secondsFormatter : minutesFormatter).string(from: max(0, seconds)) ?? ""
+    }
+    private static let minutesFormatter = spokenFormatter([.day, .hour, .minute])
+    private static let secondsFormatter = spokenFormatter([.second])
+    private static func spokenFormatter(_ units: NSCalendar.Unit) -> DateComponentsFormatter {
+        let f = DateComponentsFormatter()
+        f.unitsStyle = .full
+        f.allowedUnits = units
+        return f
+    }
+
+    enum End: Equatable {
+        case at(Date)          // an hour or more away
+        case inMinutes(Int)    // 1–59
+        case soon              // under a minute, or past the limit
+    }
+
+    /// The latest the server ends the session. It can end sooner, after 3 hours with no traffic.
+    static func end(loginAt: Date, now: Date) -> End {
+        let left = loginAt.addingTimeInterval(limit).timeIntervalSince(now)
+        if left >= 3600 { return .at(loginAt.addingTimeInterval(limit)) }
+        if left >= 60 { return .inMinutes(Int(left / 60)) }
+        return .soon
+    }
+
+    /// "Today", "Tomorrow" or the short weekday: the limit is never more than 3 days away.
+    static func day(of date: Date, now: Date, calendar: Calendar = .current, locale: Locale = .current) -> String {
+        if calendar.isDate(date, inSameDayAs: now) { return "Today" }
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: tomorrow) {
+            return "Tomorrow"
+        }
+        var style = Date.FormatStyle.dateTime.weekday(.abbreviated)
+        style.calendar = calendar
+        style.timeZone = calendar.timeZone
+        style.locale = locale
+        return date.formatted(style)
+    }
+}
+
 /// Generic-password items in the Keychain group the app and its extensions share.
 /// Readable after first unlock so auto-connect works with the phone locked.
 enum KeychainItem {

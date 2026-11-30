@@ -249,4 +249,33 @@ class LogicTest {
         assertEquals(RunStamp.Cause.Reboot, RunStamp.cause("", now))
     }
 
+    @Test fun sessionSpanKeepsTheHourUnderADay() {
+        assertEquals("0:00:00", SessionClock.span(0))
+        assertEquals("0:14:07", SessionClock.span((14 * 60 + 7) * 1000L))
+        assertEquals("2:14:07", SessionClock.span((2 * 3600 + 14 * 60 + 7) * 1000L))
+        assertEquals("23:59:59", SessionClock.span(86_399_999))
+        assertEquals("0:00:00", SessionClock.span(-5_000))
+    }
+    @Test fun sessionSpanIsInDaysFromADayOnLeavingOutZeroParts() {
+        assertEquals("1d", SessionClock.span(86_400_000))
+        assertEquals("1d 4h", SessionClock.span((86_400 + 4 * 3600) * 1000L))
+        assertEquals("1d 14m", SessionClock.span((86_400 + 14 * 60) * 1000L))
+        assertEquals("2d 23h 13m", SessionClock.span((2 * 86_400 + 23 * 3600 + 13 * 60 + 59) * 1000L))
+    }
+    @Test fun sessionSpokenSaysSecondsOnlyUnderAMinute() {
+        assertEquals("42 seconds", SessionClock.spoken(42_000))
+        assertEquals("2 hours, 14 minutes", SessionClock.spoken((2 * 3600 + 14 * 60 + 7) * 1000L))
+        assertEquals("1 day, 1 minute", SessionClock.spoken((86_400 + 60) * 1000L))
+    }
+    @Test fun sessionEndsAtTheLimitThenCountsDownInTheLastHour() {
+        val login = 1_800_000_000_000L
+        val end = login + SessionClock.LIMIT_MS
+        assertEquals(SessionClock.End.At(end), SessionClock.end(login, login))
+        assertEquals(SessionClock.End.At(end), SessionClock.end(login, end - 3_600_000))
+        assertEquals(SessionClock.End.InMinutes(59), SessionClock.end(login, end - 3_599_000))
+        assertEquals(SessionClock.End.InMinutes(47), SessionClock.end(login, end - 47 * 60_000 - 30_000))
+        assertEquals(SessionClock.End.InMinutes(1), SessionClock.end(login, end - 60_000))
+        assertEquals(SessionClock.End.Soon, SessionClock.end(login, end - 59_000))
+        assertEquals(SessionClock.End.Soon, SessionClock.end(login, end + 600_000))
+    }
 }

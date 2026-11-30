@@ -6,8 +6,9 @@ Save your NetID and password once. Tap Connect and approve Duo on your phone.
 This is a standalone Kotlin / Jetpack Compose port of ConnectAnytime for iOS.
 Release package: `com.muunkk.connectanytime`. Debug package: `com.muunkk.connectanytime.debug`.
 Android 10 (API 29) or later.
-**ConnectAnytime 0.1.5 (build 6)** is the prepared next release from the monorepo.
-**0.1.4 (build 5)** remains the shipped baseline until 0.1.5 is published.
+**ConnectAnytime 0.1.6 (build 7)** is prepared, with the Session section. It follows
+**0.1.5 (build 6)**, the build that switches updates to the monorepo, which is still to be
+installed. **0.1.4 (build 5)** remains the shipped baseline until then.
 
 ## The app
 
@@ -59,6 +60,12 @@ redrawn yet can't do the opposite.
 The widget redraws when the VPN, sharing or the switches change. If Android stops the
 app, the widget can show the old state until its 30-minute refresh or the next time
 the app starts.
+
+While connected, a **Session** section under the status panel shows how long it has
+been since your Duo login (rejoins and reconnects don't reset it) and the latest the
+server ends it (72 h; it can end after 3 h with no traffic). Tap the time to switch to
+the time left. A session saved by an older version has no login time, so the section waits
+for the next login.
 
 Below it: your NetID and password (show/hide, Save, and Remove saved password,
 which asks first), **Stay Connected**, a shortcut to **Android VPN settings** for

@@ -75,6 +75,19 @@ class ScreenshotTest(private val dark: Boolean) {
         save("home-connecting")
     }
     @Test fun connected() { account(); home(VpnState("Connected", busy = true, connected = true)); save("home-connected") }
+    @Test fun connectedSession() {
+        account(); app.store.prefs.edit().putLong("loginAt", System.currentTimeMillis() - (2 * 3600 + 14 * 60 + 7) * 1000L).commit()
+        home(VpnState("Connected", busy = true, connected = true)); save("home-session")
+    }
+    @Test fun connectedSessionRemaining() {
+        account(); app.store.prefs.edit().putLong("loginAt", System.currentTimeMillis() - (2 * 3600 + 14 * 60 + 7) * 1000L).commit()
+        app.store.sessionShowsRemaining = true
+        home(VpnState("Connected", busy = true, connected = true)); save("home-session-remaining")
+    }
+    @Test fun connectedSessionLastHour() {
+        account(); app.store.prefs.edit().putLong("loginAt", System.currentTimeMillis() - SessionClock.LIMIT_MS + 47 * 60_000L + 30_000L).commit()
+        home(VpnState("Reconnecting…", busy = true)); save("home-session-last-hour")
+    }
     @Test fun reconnecting() { account(); home(VpnState("Reconnecting…", busy = true)); save("home-reconnecting") }
     @Test fun failed() {
         account(); home(VpnState(error = "Couldn't reach the VPN server."))

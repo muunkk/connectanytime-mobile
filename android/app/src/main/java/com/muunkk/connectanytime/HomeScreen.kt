@@ -32,6 +32,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.state.ToggleableState
@@ -41,6 +42,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
 import androidx.graphics.shapes.RoundedPolygon
+import androidx.lifecycle.repeatOnLifecycle
 
 /** What the status area shows. Derived from the service's [VpnState]; no new state. */
 enum class Phase { Idle, Connecting, Connected, Reconnecting, Failed }
@@ -86,6 +88,7 @@ fun HomeScreen(store: Store, state: VpnState, notificationDenied: Boolean, onCon
         BoxWithConstraints(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets).imePadding()) {
             val status = @Composable { modifier: Modifier ->
                 StatusPanel(state, store.server, ready, problem, notificationDenied, primary, modifier)
+                SessionSection(store, state)
                 // A ready update is a one-off prompt, so it comes before the standing sharing card.
                 UpdateBanner(update, state, restarts, onInstallUpdate)
                 SharingCard(store, state, modifier)
@@ -262,6 +265,107 @@ private fun PrimaryButton(busy: Boolean, onClick: () -> Unit) {
         Icon(painterResource(R.drawable.ic_power), contentDescription = null, modifier = Modifier.size(ButtonDefaults.iconSizeFor(height)))
         Spacer(Modifier.width(ButtonDefaults.iconSpacingFor(height)))
         Text(stringResource(if (busy) R.string.disconnect else R.string.connect), style = ButtonDefaults.textStyleFor(height))
+    }
+}
+
+// ---- Session ----------------------------------------------------------------
+
+/** How long this session has lasted since the login, and the latest the server ends it.
+ *  Tapping the first row switches it to the time left; that choice is kept. Hidden when
+ *  not connected, and for a session saved before the login time was kept. */
+@Composable
+private fun SessionSection(store: Store, state: VpnState) {
+    val phase = state.phase()
+    val live = phase == Phase.Connected || phase == Phase.Reconnecting
+    // Ticks only while live and on screen (the VPN service keeps the process alive in the
+    // background); set first, so it's current as soon as the app comes back.
+    var now by remember(live) { mutableLongStateOf(System.currentTimeMillis()) }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    if (live) LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            // On the login's second, so Duration and Remaining move together.
+            while (true) { now = System.currentTimeMillis(); kotlinx.coroutines.delay(1000 - (now - store.loginAt).mod(1000L)) }
+        }
+    }
+    val tick = now
+    // Read on each tick rather than cached by state: a new login while the app was in the
+    // background can arrive under the same Connected state.
+    val loginAt = if (live) store.loginAt else 0L
+    // Kept while the section animates away, so it doesn't count from 1970 on the way out.
+    val shownLogin = remember { longArrayOf(0L) }
+    if (loginAt > 0) shownLogin[0] = loginAt
+    val motion = MaterialTheme.motionScheme
+    AnimatedVisibility(loginAt > 0,
+        enter = expandVertically(motion.defaultSpatialSpec()) + fadeIn(motion.defaultEffectsSpec()),
+        exit = shrinkVertically(motion.fastSpatialSpec()) + fadeOut(motion.fastEffectsSpec())) {
+        val context = LocalContext.current
+        var remaining by remember { mutableStateOf(store.sessionShowsRemaining) }
+        val elapsed = tick - shownLogin[0]
+        // Time left rounds up, so it reads 0:00:00 only at the limit.
+        val shown = if (remaining) SessionClock.LIMIT_MS - elapsed + 999 else elapsed
+        val label = stringResource(if (remaining) R.string.session_remaining else R.string.session_duration)
+        val tabular = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
+        val toggle = { remaining = !remaining; store.sessionShowsRemaining = remaining }
+        Column {
+            SectionTitle(R.string.session)
+            Group(2) { index ->
+                if (index == 0) SegmentedListItem(colors = segmentColors(), shapes = ListItemDefaults.segmentedShapes(0, 2),
+                    onClick = toggle,
+                    modifier = Modifier.testTag("sessionTime").clearAndSetSemantics {
+                        contentDescription = "$label, ${SessionClock.spoken(shown)}"
+                        role = Role.Button
+                        onClick(context.getString(if (remaining) R.string.session_show_duration else R.string.session_show_remaining)) {
+                            toggle(); true
+                        }
+                    },
+                    leadingContent = { Icon(painterResource(R.drawable.ic_timer), contentDescription = null) },
+                    supportingContent = { Text(label) }) {
+                    Text((if (remaining && shown >= 1000) "−" else "") + SessionClock.span(shown),
+                        style = MaterialTheme.typography.headlineSmall.merge(tabular))
+                } else SessionEnd(SessionClock.end(shownLogin[0], tick), tick, tabular)
+            }
+            Footnote(R.string.session_help)
+        }
+    }
+}
+
+@Composable
+private fun SessionEnd(end: SessionClock.End, now: Long, tabular: androidx.compose.ui.text.TextStyle) {
+    val context = LocalContext.current
+    val warn = end !is SessionClock.End.At
+    val colors = MaterialTheme.colorScheme
+    val (text, spoken) = when (end) {
+        is SessionClock.End.At -> {
+            val time = android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(end.atMs))
+            val zone = java.time.ZoneId.systemDefault()
+            val day = java.time.Instant.ofEpochMilli(end.atMs).atZone(zone).toLocalDate()
+            // From `now`, not the system clock, so it's redrawn at midnight.
+            val today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+            val text = when (day) {
+                today -> stringResource(R.string.session_today, time)
+                today.plusDays(1) -> stringResource(R.string.session_tomorrow, time)
+                else -> stringResource(R.string.session_weekday,
+                    day.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.getDefault()), time)
+            }
+            text to text
+        }
+        is SessionClock.End.InMinutes -> stringResource(R.string.session_ends_in, end.minutes) to
+            pluralStringResource(R.plurals.session_ends_in_spoken, end.minutes, end.minutes)
+        SessionClock.End.Soon -> stringResource(R.string.session_ends_soon).let { it to it }
+    }
+    val title = stringResource(R.string.session_ends)
+    Surface(shape = ListItemDefaults.segmentedShapes(1, 2).shape, color = if (warn) colors.errorContainer else colors.surfaceContainer,
+        contentColor = if (warn) colors.onErrorContainer else colors.onSurface, modifier = Modifier.fillMaxWidth()) {
+        ListItem(modifier = Modifier.testTag("sessionEnd").clearAndSetSemantics { contentDescription = "$title, $spoken" },
+            headlineContent = { Text(title, fontWeight = if (warn) androidx.compose.ui.text.font.FontWeight.Medium else null) },
+            leadingContent = { Icon(painterResource(R.drawable.ic_schedule), contentDescription = null) },
+            trailingContent = {
+                Text(text, style = MaterialTheme.typography.bodyLarge.merge(tabular),
+                    fontWeight = if (warn) androidx.compose.ui.text.font.FontWeight.SemiBold else null)
+            },
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent,
+                headlineColor = LocalContentColor.current, leadingIconColor = if (warn) colors.onErrorContainer else colors.onSurfaceVariant,
+                trailingIconColor = if (warn) colors.onErrorContainer else colors.onSurfaceVariant))
     }
 }
 
