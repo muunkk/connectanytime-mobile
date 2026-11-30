@@ -206,11 +206,12 @@ struct SessionSection: View {
                     switch SessionClock.end(loginAt: loginAt, now: context.date) {
                     case .at(let date):
                         Text("\(SessionClock.day(of: date, now: context.date)), \(date.formatted(date: .omitted, time: .shortened))")
+                    // Orange marks it; the text keeps full contrast.
                     case .inMinutes(let minutes):
-                        Text("in \(minutes) min").fontWeight(.semibold).foregroundStyle(.orange)
+                        EndingSoon(text: "in \(minutes) min")
                             .accessibilityLabel("in \(minutes) \(minutes == 1 ? "minute" : "minutes")")
                     case .soon:
-                        Text("soon").fontWeight(.semibold).foregroundStyle(.orange)
+                        EndingSoon(text: "soon")
                     }
                 }
                 .monospacedDigit()
@@ -220,6 +221,18 @@ struct SessionSection: View {
         } footer: {
             Text("Up to 72 hours, or 3 hours with no traffic.")
         }
+    }
+}
+
+/// The last hour's look: an orange mark before primary-coloured text.
+private struct EndingSoon: View {
+    let text: String
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange).accessibilityHidden(true)
+            Text(text).fontWeight(.semibold).foregroundStyle(.primary)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 

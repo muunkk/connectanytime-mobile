@@ -89,20 +89,23 @@ final class SessionStore {
     func load() -> SavedSession? { read().flatMap(SavedSession.init(json:)) }
 
     /// Saves the session `current` returns, unless the session has been logged out.
-    /// `current` runs under the lock: read the session there, not before.
+    /// `current` runs under the lock: read the session there, not before. `kept` runs
+    /// under the lock too, once that session is the one saved, so whatever it writes
+    /// alongside (a login's time) can't land after a logout or beside another session.
     @discardableResult
-    func save(_ current: () -> SavedSession?) -> Saved {
+    func save(_ current: () -> SavedSession?, kept: () -> Void = {}) -> Saved {
         lock.withLock {
             guard !loggedOut else { return .loggedOut }
             guard let session = current(), let json = session.json else { return .nothing }
             let digest = SHA256.hash(data: Data(json.utf8))
-            guard digest != written else { return .unchanged }
+            guard digest != written else { kept(); return .unchanged }
             guard write(json) else {
                 defer { failing = true }
                 return .failed(first: !failing)
             }
             written = digest
             failing = false
+            kept()
             return .written
         }
     }
