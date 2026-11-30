@@ -283,7 +283,7 @@ private fun SessionSection(store: Store, state: VpnState) {
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     if (live) LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-            // On the login's second, so each one shows exactly once.
+            // On the login's second, so Duration and Remaining move together.
             while (true) { now = System.currentTimeMillis(); kotlinx.coroutines.delay(1000 - (now - store.loginAt).mod(1000L)) }
         }
     }
