@@ -34,7 +34,7 @@ android {
         targetSdk = 36
         versionCode = sharedVersion.getValue("CURRENT_PROJECT_VERSION").toInt()
         versionName = sharedVersion.getValue("MARKETING_VERSION")
-        buildConfigField("String", "BUILD_DESCRIPTION", "\"ConnectAnytime $versionName (build $versionCode)\"")
+        buildConfigField("String", "BUILD_DESCRIPTION", "\"ConnectAnytime Android $versionName (build $versionCode)\"")
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild { cmake { arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON" } }
     }
