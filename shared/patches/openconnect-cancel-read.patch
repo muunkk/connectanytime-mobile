@@ -6,3 +6,16 @@
 +				/* A partial chunk length isn't a line. Returning its length
 +				 * would start another blocking read after consuming the stop. */
 +				return -EINTR;
+--- a/cstp.c
++++ b/cstp.c
+@@ -341,1 +341,4 @@
+-	if ((i = vpninfo->ssl_gets(vpninfo, buf, 65536)) < 0) {
++	/* A cancelled CONNECT write already consumed the command. */
++	if (vpninfo->got_cancel_cmd || vpninfo->got_pause_cmd)
++		return -EINTR;
++	if ((i = vpninfo->ssl_gets(vpninfo, buf, 65536)) < 0) {
+@@ -365,1 +368,3 @@
+-			while ((vpninfo->ssl_gets(vpninfo, buf, sizeof(buf)))) {
++			while ((i = vpninfo->ssl_gets(vpninfo, buf, sizeof(buf)))) {
++				if (i < 0)
++					return i;

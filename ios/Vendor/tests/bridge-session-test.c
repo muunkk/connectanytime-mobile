@@ -252,7 +252,12 @@ static void *serve(void *arg)
 			free(sig); free(cookie); free(pub); free(pub_b64); free(req);
 			if (action == LOSE_REQUEST || (ok && action == LOSE_REPLY)) goto out; /* no answer */
 			if (!ok) { SSL_write(ssl, REFUSED, sizeof REFUSED - 1); goto out; }
-			if (action == DECLINE || action == DECLINE_TAKEN) { SSL_write(ssl, UNAVAILABLE, sizeof UNAVAILABLE - 1); goto out; }
+			if (action == DECLINE || action == DECLINE_TAKEN) {
+				/* Cut one 503 short. EOF while reading headers must end the attempt. */
+				const char *reply = action == DECLINE ? "HTTP/1.1 503 Service Unavailable\r\n" : UNAVAILABLE;
+				SSL_write(ssl, reply, (int)strlen(reply));
+				goto out;
+			}
 			if (action == HOLD) { go_quiet(); goto out; }
 			if (action == HOLD_AFTER_200) {
 				SSL_write(ssl, CONNECT_OK_UNFINISHED, sizeof CONNECT_OK_UNFINISHED - 1);
