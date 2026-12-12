@@ -22,7 +22,8 @@ fetch "https://www.infradead.org/openconnect/download/$OPENCONNECT.tar.gz" "$OPE
 # Verified against https://download.gnome.org/sources/libxml2/2.14/libxml2-2.14.6.sha256sum
 fetch "https://download.gnome.org/sources/libxml2/2.14/$XML.tar.xz" "$XML.tar.xz" 7ce458a0affeb83f0b55f1f4f9e0e55735dbfc1a9de124ee86fb4a66b597203a
 # Include this recipe as well as all patches, so flag and dependency changes rebuild.
-SUM=$(cat build-deps.sh patches/*.patch | shasum -a 256 | awk '{print $1}')
+source ../../shared/patches.sh
+SUM=$(cat build-deps.sh "${PATCHES[@]}" | shasum -a 256 | awk '{print $1}')
 for ABI in arm64-v8a x86_64; do
   OUT="$ROOT/out/$ABI"
   test "$(cat "$OUT/build.sha256" 2>/dev/null || true)" != "$SUM" || { echo "$ABI up to date"; continue; }
@@ -50,7 +51,7 @@ for ABI in arm64-v8a x86_64; do
     -DLIBXML2_WITH_ZLIB=OFF -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_TESTS=OFF
   "$CMAKE" --build "$WORK/xml-build" -j "$JOBS"
   "$CMAKE" --install "$WORK/xml-build"
-  for p in patches/*.patch; do patch -d "$WORK/$OPENCONNECT" -p1 --forward < "$p"; done
+  for p in "${PATCHES[@]}"; do patch -d "$WORK/$OPENCONNECT" -p1 --forward < "$p"; done
   (cd "$WORK/$OPENCONNECT"
     PKG_CONFIG_PATH="$OUT/lib/pkgconfig" PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" \
     CC="$TOOLCHAIN/bin/${TRIPLE}29-clang" AR=llvm-ar RANLIB=llvm-ranlib \

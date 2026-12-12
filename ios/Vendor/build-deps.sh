@@ -43,8 +43,8 @@ if [[ ! -f "$OUT/lib/libssl.a" ]]; then
 fi
 
 # --- OpenConnect -----------------------------------------------------------
-# Our fixes live in patches/; rebuild whenever they change.
-PATCHES=(patches/openconnect-*.patch(N))
+# Rebuild when either shared or iOS patches change.
+source ../../shared/patches.sh
 STAMP="$OUT/lib/openconnect-patches.sha256"
 PATCH_SUM=$(cat "${PATCHES[@]}" </dev/null | shasum -a 256 | awk '{print $1}')
 if [[ ! -f "$OUT/lib/libopenconnect.a" || "$(cat "$STAMP" 2>/dev/null)" != "$PATCH_SUM" ]]; then
@@ -55,6 +55,7 @@ if [[ ! -f "$OUT/lib/libopenconnect.a" || "$(cat "$STAMP" 2>/dev/null)" != "$PAT
   CFLAGS="-arch arm64 -isysroot $SDK $CC_MIN -O2"
   (cd "src/$OPENCONNECT" &&
     PKG_CONFIG_PATH="$OUT/lib/pkgconfig" PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" \
+    OPENSSL_CFLAGS="-I$OUT/include" OPENSSL_LIBS="-L$OUT/lib -lssl -lcrypto" \
     CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="-arch arm64 -isysroot $SDK" \
     LIBXML2_CFLAGS="-I$SDK/usr/include/libxml2" LIBXML2_LIBS="-lxml2" \
     ZLIB_CFLAGS="" ZLIB_LIBS="-lz" \

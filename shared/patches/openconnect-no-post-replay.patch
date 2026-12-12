@@ -1,0 +1,11 @@
+--- a/http.c
++++ b/http.c
+@@ -911,4 +911,4 @@
+-		/* The session is already connected. If we get a failure on
+-		* *sending* the request, try it again immediately with a new
+-		* connection. */
+-		rq_retry = 1;
++		/* A failed write or lost reply can leave a login already in
++		 * progress on the server. Replaying it can trigger another Duo
++		 * push. Only retry requests without a body. */
++		rq_retry = !request_body_type;

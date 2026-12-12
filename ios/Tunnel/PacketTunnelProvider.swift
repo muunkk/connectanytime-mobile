@@ -20,15 +20,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var pathMonitor: NWPathMonitor?
     private var lastNetwork: String?
     private var watchdog: DispatchSourceTimer?
-    /// Set while the connection is down and we're getting it back.
-    private var reconnectingSince: Date?
-    /// How long it's been down this time while there was a network (see checkReconnect).
-    private var downWhileOnline: TimeInterval = 0
-    /// When checkReconnect last counted, in time the phone was awake (see awakeNow).
-    private var lastDownCheck = PacketTunnelProvider.awakeNow
-    /// Set once that's too long, so the connection ending stops the VPN.
+    private var outage: ReconnectWindow?
     private var givingUp = false
-    private var lastReconnectKick = Date.distantPast
     /// Bumped whenever a reconnect starts, so the result of an earlier one (such as a
     /// slow settings update) can't mark a newer one as done or end it.
     private var reconnectEpoch = 0
@@ -45,7 +38,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var pendingReconnect: DispatchWorkItem?
     /// The next try at rejoining the session on a new connection (see rejoin).
     private var pendingRejoin: DispatchWorkItem?
-    private var lastRejoin = Date.distantPast
+    private var lastRejoin: ContinuousClock.Instant?
     private var rejoinTries = 0
     private var server = ""
     private var user = ""
@@ -58,10 +51,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// its attempts every minute, so this isn't reached; and when its connection does
     /// end, we rejoin the session on a new one (see rejoin).
     private static let reconnectTimeout: Int32 = 30 * 60
-    /// Stop after this long unable to reach the server with a working network, so a
-    /// full tunnel can't block the internet indefinitely, say during an outage. Time
-    /// offline doesn't count. The session is kept, so the next start rejoins it.
-    private static let giveUpAfter: TimeInterval = 30 * 60
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         // Refresh the Control Center toggle whichever way this ends; otherwise it can
@@ -104,86 +93,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         log("Connecting to \(server) (\(manual ? "manual" : "auto")\(saved != nil ? ", rejoining session" : ""))")
 
         queue.async {
-            var err = [CChar](repeating: 0, count: 512)
-            var session: OpaquePointer?
-
-            // Rejoin the session from the last login if the server still has it: no
-            // password, no Duo. This is how Stay Connected comes back after iOS stops
-            // the tunnel, e.g. with no network. An automatic start tries for a while
-            // before failing, since the network may still be coming up.
-            if let saved {
-                for attempt in 1... {
-                    let (s, result) = self.resume(saved, err: &err)
-                    if let s {
-                        session = s
-                        break
-                    }
-                    if self.stopping { return done(self.failure("Cancelled.")) }
-                    if result == OCB_SESSION_ENDED {
-                        self.log("The server has ended the saved session")
-                        self.sessionStore.clear()
-                        break
-                    }
-                    if manual { break } // log in instead
-                    // Keep the session: iOS tries again later. That includes a cookie the
-                    // server refused whose candidate then got no answer (see resume): the
-                    // server may hold that key, so it isn't the session's end. Each try
-                    // here asks with both again, a few times at most, and since a session
-                    // is still saved, none of it counts as a refused start (RefusedStarts).
-                    guard attempt < 4, self.sleepUnlessStopping(Double(attempt) * 5) else {
-                        return done(self.failure(self.stopping ? "Cancelled." : String(cString: err)))
-                    }
-                }
-            }
-
-            var loggedIn = false
-            if session == nil {
-                // Started before the first unlock after a restart: the saved session can't
-                // be read yet, which doesn't mean it's gone. iOS starts it again later.
-                if saved == nil, KeychainItem.isLocked(SavedSessionItem.account) {
-                    return done(self.failure("Unlock your iPhone to reconnect the VPN."))
-                }
-                if let refusal = Self.loginRefusal(manual: manual) { return done(self.failure(refusal)) }
-                guard let password = SharedKeychain.read() else {
-                    return done(self.failure("Open ConnectAnytime and save your password."))
-                }
-                // About to log in: whatever is saved from here on is a new session, so the
-                // old login's time goes now. At worst the section is hidden, never wrong.
-                SessionClock.clear()
-                // A network just joined, such as another iPhone's hotspot, can take a few
-                // seconds to carry traffic. If the server wasn't reached, the password
-                // wasn't sent and there was no Duo push, so try again before failing.
-                for attempt in 1... {
-                    guard let s = self.newSession(server: server, user: user, password: password) else {
-                        return done(self.failure(self.stopping ? "Cancelled." : "Couldn't start the VPN client."))
-                    }
-                    let (result, timedOut) = self.connectWithDeadline(s, err: &err)
-                    if result == 0 {
-                        session = s
-                        loggedIn = true
-                        break
-                    }
-                    self.finishSession()
-                    if self.stopping { return done(self.failure("Cancelled.")) }
-                    if timedOut {
-                        return done(self.failure("The VPN server stopped answering during the login. Tap Connect to try again."))
-                    }
-                    let message = String(cString: err)
-                    guard result == OCB_UNREACHABLE, attempt < 3 else { return done(self.failure(message)) }
-                    self.log("\(message) Trying again")
-                    guard self.sleepUnlessStopping(Double(attempt) * 3) else { return done(self.failure("Cancelled.")) }
-                }
-            }
-            guard let s = session else { return done(self.failure("Couldn't start the VPN client.")) }
-            // Settings from builds that paused auto-connect after failed logins.
-            UserDefaults.standard.removeObject(forKey: "autoPausedUntil")
-            UserDefaults.standard.removeObject(forKey: "autoFailures")
-            if loggedIn {
-                // A new session: its login time is kept only once the session itself is
-                // saved, so a session never carries another login's time. Rejoins keep theirs.
-                self.saveSession(s) { SessionClock.loggedIn() }
-            } else {
-                self.saveSession(s)
+            let s: OpaquePointer
+            do {
+                s = try self.startSession(saved, manual: manual)
+            } catch {
+                return done(error)
             }
             // Stopped just as the login finished: don't bring the tunnel up. (saveSession
             // doesn't keep a session you just disconnected.)
@@ -228,6 +142,71 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.run(s)
                 }
             }
+        }
+    }
+
+    /// Try the existing session first. Only a manual start can cross into login.
+    private func startSession(_ saved: SavedSession?, manual: Bool) throws -> OpaquePointer {
+        if let saved, let resumed = try restore(saved, manual: manual) {
+            saveSession(resumed)
+            return resumed
+        }
+        if saved == nil, KeychainItem.isLocked(SavedSessionItem.account) {
+            throw failure("Unlock your iPhone to reconnect the VPN.")
+        }
+        if let refusal = Self.loginRefusal(manual: manual) { throw failure(refusal) }
+        guard let password = SharedKeychain.read() else {
+            throw failure("Open ConnectAnytime and save your password.")
+        }
+        // A new login time belongs only to the new session, once saved.
+        SessionClock.clear()
+        let fresh = try login(password: password)
+        saveSession(fresh) { SessionClock.loggedIn() }
+        return fresh
+    }
+
+    /// A refusal ends the saved session. A network failure leaves it available
+    /// for the next automatic start, even when the server might hold a newer key.
+    private func restore(_ saved: SavedSession, manual: Bool) throws -> OpaquePointer? {
+        var message = [CChar](repeating: 0, count: 512)
+        var attempt = 1
+        while true {
+            let (resumed, result) = resume(saved, err: &message)
+            if let resumed { return resumed }
+            if stopping { throw failure("Cancelled.") }
+            if result == OCB_SESSION_ENDED {
+                log("The server has ended the saved session")
+                sessionStore.clear()
+                return nil
+            }
+            if manual { return nil }
+            guard attempt < 4 else { throw failure(String(cString: message)) }
+            guard sleepUnlessStopping(Double(attempt) * 5) else { throw failure("Cancelled.") }
+            attempt += 1
+        }
+    }
+
+    /// A new network may take a few seconds to come up. Retry only if the
+    /// bridge knows it never started sending a password or Duo answer.
+    private func login(password: String) throws -> OpaquePointer {
+        var message = [CChar](repeating: 0, count: 512)
+        var attempt = 1
+        while true {
+            guard let client = newSession(server: server, user: user, password: password) else {
+                throw failure(stopping ? "Cancelled." : "Couldn't start the VPN client.")
+            }
+            let (result, timedOut) = connectWithDeadline(client, err: &message)
+            if result == 0 { return client }
+            finishSession()
+            if stopping { throw failure("Cancelled.") }
+            if timedOut {
+                throw failure("The VPN server stopped answering during the login. Tap Connect to try again.")
+            }
+            let reason = String(cString: message)
+            guard result == OCB_UNREACHABLE, attempt < 3 else { throw failure(reason) }
+            log("\(reason) Trying again")
+            guard sleepUnlessStopping(Double(attempt) * 3) else { throw failure("Cancelled.") }
+            attempt += 1
         }
     }
 
@@ -378,8 +357,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard let s = newSession(server: server, user: user, password: "") else { return (nil, -1, false) }
         let token = UUID()
         sessionLock.withLock { _resumeToken = token }
-        // After 30 s, and every second after that until ocb_resume returns: one abort may
-        // only end the attempt on one of the server's addresses (see connectWithDeadline).
         let timer = DispatchSource.makeTimerSource(queue: .global())
         timer.schedule(deadline: .now() + 30, repeating: 1)
         var logged = false
@@ -414,8 +391,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let token = UUID()
         sessionLock.withLock { _loginToken = token; _loginTimedOut = false }
         let start = DispatchTime.now()
-        // After 20 s, and every second after that until ocb_connect returns. Repeat
-        // either abort: one may only end the attempt on one of the server's addresses.
         let timer = DispatchSource.makeTimerSource(queue: .global())
         timer.schedule(deadline: start + 20, repeating: 1)
         var logged = false
@@ -450,8 +425,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// Waits, returning early (false) if the tunnel is stopping.
     private func sleepUnlessStopping(_ seconds: Double) -> Bool {
-        let until = Date().addingTimeInterval(seconds)
-        while Date() < until {
+        let until = ContinuousClock.now + .seconds(seconds)
+        while ContinuousClock.now < until {
             if stopping { return false }
             Thread.sleep(forTimeInterval: 0.25)
         }
@@ -528,8 +503,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         lastNetwork = nil
         watchdog?.cancel()
         watchdog = nil
-        reconnectingSince = nil
-        downWhileOnline = 0
+        outage = nil
         givingUp = false
         pendingReconnect?.cancel()
         pendingReconnect = nil
@@ -577,7 +551,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Rejoin right away the first time; back off while it keeps failing or dropping.
     private func scheduleRejoin() {
         pendingRejoin?.cancel()
-        if Date().timeIntervalSince(lastRejoin) > 120 { rejoinTries = 0 }
+        if let lastRejoin, ContinuousClock.now - lastRejoin > .seconds(120) { rejoinTries = 0 }
         let delay = rejoinTries == 0 ? 0 : min(5 * pow(2, Double(rejoinTries - 1)), 60)
         rejoinTries += 1
         if delay > 0 { log("Trying to rejoin again in \(Int(delay)) s") }
@@ -595,7 +569,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard !stopping, tunFD >= 0 else { return finishSession() }
         guard session == nil else { return }
         reconnecting()
-        lastRejoin = Date()
+        lastRejoin = .now
         guard let saved = savedSession() else {
             // Can't read it before the first unlock after a restart; it may still be valid.
             if KeychainItem.isLocked(SavedSessionItem.account) { return scheduleRejoin() }
@@ -645,16 +619,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let network = path.status != .satisfied ? "offline"
                 : ([path.availableInterfaces.first?.name ?? ""] + path.gateways.map { "\($0)" }.sorted()).joined(separator: ",")
             defer { self.lastNetwork = network }
-            guard let last = self.lastNetwork, last != network else { return }
+            guard let last = self.lastNetwork else {
+                // The first path may arrive after OpenConnect has already started retrying.
+                self.outage?.networkChanged(online: network != "offline")
+                return
+            }
+            guard last != network else { return }
             self.log(network == "offline" ? "Network lost" : "Network changed (\(Self.describe(path.availableInterfaces.first?.type)))")
             self.reconnecting()
+            self.pendingReconnect?.cancel()
+            self.outage?.networkChanged(online: network != "offline")
             guard network != "offline" else { return }
             // Path updates come in bursts (interface, then gateways); reconnect once,
             // after they settle. Each reconnect is a new tunnel on the server, so extra
             // ones only add churn.
-            self.pendingReconnect?.cancel()
             let work = DispatchWorkItem { [weak self] in
-                guard let self, self.tunFD >= 0, !self.stopping else { return }
+                guard let self, self.tunFD >= 0, !self.stopping, !self.givingUp else { return }
                 if let rejoin = self.pendingRejoin {
                     rejoin.cancel()
                     self.rejoinTries = 0
@@ -683,13 +663,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func reconnecting(attempt: Bool = false) {
         reasserting = true
         reconnectEpoch += 1
-        if reconnectingSince == nil {
-            reconnectingSince = Date()
-            downWhileOnline = 0
-            lastDownCheck = Self.awakeNow
-            lastReconnectKick = Date() // give the attempt underway, or about to be kicked, its minute
-        }
-        if attempt { lastReconnectKick = Date() }
+        if outage == nil { outage = ReconnectWindow(online: lastNetwork != "offline") }
+        if attempt { outage?.lastAttempt = .now }
     }
 
     /// OpenConnect is back up. The server may have assigned new tunnel settings,
@@ -705,7 +680,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // at any moment. (OpenConnect's thread saved it as the server answered; this is
         // the same save again, in case that one failed.)
         if !rejoined { saveSession(s) }
-        lastReconnectKick = Date() // it's up: don't let the watchdog drop it while settings apply
+        outage?.lastAttempt = .now // it's up: don't let the watchdog drop it while settings apply
         if let config {
             wanted = WantedSettings(key: config.key, settings: config.settings, epoch: reconnectEpoch)
         } else if !applyingSettings {
@@ -748,16 +723,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Clears "Reconnecting…" unless another reconnect has started since.
     private func finishReconnect(epoch: Int) {
         guard epoch == reconnectEpoch else { return }
-        if reconnectingSince != nil { log("Back up") }
+        if outage != nil { log("Back up") }
         reasserting = false
-        reconnectingSince = nil
-        downWhileOnline = 0
+        outage = nil
     }
 
     /// Drop the current connection and reconnect now with the existing session.
     private func kickReconnect() {
         guard let s = session else { return }
-        lastReconnectKick = Date()
+        outage?.lastAttempt = .now
         reconnectEpoch += 1
         ocb_reconnect(s)
     }
@@ -767,34 +741,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// the latest attempt started (not sooner: that would abort it). Not while offline:
     /// the network coming back starts an attempt.
     private func checkReconnect() {
-        // By the clock, since a rejoin attempt blocks `queue` and ticks are skipped. Only
-        // time awake counts: a phone asleep overnight can't reconnect until it wakes, and
-        // the hours it slept mustn't add up to giving up a session the server still has.
-        let now = Self.awakeNow
-        let elapsed = now - lastDownCheck
-        lastDownCheck = now
-        guard reconnectingSince != nil, lastNetwork != "offline", !givingUp else { return }
-        downWhileOnline += elapsed
-        if downWhileOnline >= Self.giveUpAfter {
-            log("Couldn't reach the VPN server in \(Int(Self.giveUpAfter / 60)) minutes; stopping")
+        guard let outage, !givingUp, !stopping else { return }
+        switch outage.action() {
+        case .wait: return
+        case .retry: kickReconnect()
+        case .stop:
+            log("Couldn't reach the VPN server in \(ReconnectWindow.limitMinutes) minutes; stopping")
             givingUp = true
             // Ends the connection without logging out; connectionEnded then stops.
             guard let s = session else { return giveUp() }
-            return ocb_detach(s)
+            ocb_detach(s)
         }
-        if session != nil, Date().timeIntervalSince(lastReconnectKick) >= 60 { kickReconnect() }
-    }
-
-    /// Seconds the phone has been awake since it started. Unlike Date, it stands still
-    /// while the phone sleeps (mach_absolute_time).
-    private static var awakeNow: TimeInterval {
-        TimeInterval(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
     }
 
     /// Stops the VPN, keeping the session: if the server still has it once it can be
     /// reached, Stay Connected or the next Connect rejoins it without Duo.
     private func giveUp() {
-        end("Couldn't reach the VPN server for \(Int(Self.giveUpAfter / 60)) minutes. Tap Connect to try again.")
+        end("Couldn't reach the VPN server for \(ReconnectWindow.limitMinutes) minutes. Tap Connect to try again.")
     }
 
     /// The saved session (see SavedSession), in the Keychain.
