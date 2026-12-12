@@ -6,9 +6,8 @@ Save your NetID and password once. Tap Connect and approve Duo on your phone.
 This is a standalone Kotlin / Jetpack Compose port of ConnectAnytime for iOS.
 Release package: `com.muunkk.connectanytime`. Debug package: `com.muunkk.connectanytime.debug`.
 Android 10 (API 29) or later.
-**ConnectAnytime 0.1.6 (build 7)** is the latest release, with the Session section.
-The next release is **0.1.7 (build 8)**, a version shared with iOS (see
-`../docs/releasing.md`, Shared version).
+Both apps read [the same version](../version.xcconfig).
+See [release instructions](../docs/releasing.md#shared-version).
 
 ## The app
 
@@ -89,9 +88,9 @@ SANs. Wildcards match one whole leftmost label; there is no CN or IP fallback.
 
 The login answers username, password and second password (`push`) at most once.
 A wrong password fails instead of retrying, so it cannot repeatedly count against
-your account. The seven patches in `Vendor/patches` also prevent replaying a login
-POST, handle truncated HTTP bodies, make reconnects survive changed addresses, keep
-the saved session's STRAP key current and let a live session switch tun interfaces.
+your account. Both apps use `../shared/oc-login.inc` and `../shared/patches` to guard
+against login retries after failed writes or lost replies. Android keeps its session
+key and tunnel switching patches in `Vendor/patches`.
 
 Before sending the password, a 20-second deadline aborts an unreachable attempt.
 Only this kind of failure can retry, at most three attempts with 3/6-second waits.
@@ -120,7 +119,7 @@ rather than a newer one, so the server always holds one of two keys. The saved
 session keeps both, the accepted key and that candidate. A rejoin tries the accepted
 one, and only if it gets 401, the candidate: one more CONNECT at most, never a
 password or a Duo push. `scripts/test-strap-cookie.sh`
-builds the patched OpenConnect for the Mac and runs `Vendor/tests/strap-cookie-test.c`,
+tests login writes on the Mac and runs `Vendor/tests/strap-cookie-test.c`,
 which drives the real CONNECT code over an in-memory TLS session to check both cases.
 
 Only the app button, unlocked Quick Settings tile, launcher Connect shortcut or the
@@ -425,7 +424,7 @@ verify from `android/`, then attach `ConnectAnytime-<versionName>-<versionCode>.
   PackageInstaller session and its status receiver, and their UI.
 - `app/src/main/AndroidManifest.xml`, `res/`: permissions, Android components,
   icons, shortcuts and backup exclusions.
-- `Vendor/`, `gradle/`, root Gradle files: pinned builds and the seven patches.
+- `Vendor/`, `gradle/`, root Gradle files: pinned builds and Android patches.
 - `scripts/verify-native.sh`: both ABIs' exported JNI symbols, dynamic dependency
   allowlist and APK alignment.
 - `scripts/test-strap-cookie.sh`, `Vendor/tests/strap-cookie-test.c`: the STRAP
@@ -443,8 +442,8 @@ these runtime behaviours are implemented but have not been exercised here.
 ## Licenses
 
 ConnectAnytime's own code is MIT (see LICENSE, copied from the iOS project).
-The build downloads and statically links OpenConnect (LGPL-2.1), with the five
-changes in Vendor/patches, OpenSSL (Apache-2.0), and libxml2 (MIT).
+The build downloads and statically links OpenConnect (LGPL-2.1), with
+changes in `../shared/patches` and `Vendor/patches`, OpenSSL (Apache-2.0), and libxml2 (MIT).
 If you distribute binaries, you must meet OpenConnect's LGPL terms, including the
 corresponding source, changes and a practical way to relink with a modified
 OpenConnect (for example, the required object files/build materials). This source

@@ -7,10 +7,17 @@ struct ContentView: View {
     @EnvironmentObject private var vpn: VPNController
     @Environment(\.scenePhase) private var scenePhase
     @State private var password = ""
+    @State private var starting = false
     @State private var newNetwork = ""
     @FocusState private var focused: Field?
 
     private enum Field { case netID, password, network, server }
+
+    private var active: Bool { vpn.isConnected || vpn.isBusy }
+    private var ready: Bool {
+        !vpn.netID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            (vpn.hasPassword || !password.isEmpty)
+    }
 
     var body: some View {
         NavigationStack {
@@ -26,20 +33,19 @@ struct ContentView: View {
                             .font(.headline)
                         Button {
                             focused = nil
-                            if vpn.isConnected || vpn.isBusy {
+                            if active {
                                 Task { await vpn.disconnect() }
                             } else {
-                                // Typed but not saved yet: save it, and don't log in with the old one.
-                                if !password.isEmpty, !savePassword() { return }
-                                Task { await vpn.connect() }
+                                savePassword(andConnect: true)
                             }
                         } label: {
-                            Text(vpn.isConnected || vpn.isBusy ? "Disconnect" : "Connect")
+                            Text(active ? "Disconnect" : starting ? "Connecting…" : "Connect")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                        .tint(vpn.isConnected || vpn.isBusy ? .red : .accentColor)
+                        .tint(active ? .red : .accentColor)
+                        .disabled(vpn.status == .disconnecting || (!active && (starting || !ready)))
                         if let error = vpn.lastError {
                             Text(error)
                                 .font(.footnote)
@@ -69,73 +75,70 @@ struct ContentView: View {
                             .submitLabel(.done)
                             .onSubmit { savePassword() } // Return saves
                         Button("Save") { savePassword() }
-                            .disabled(password.isEmpty)
+                            .disabled(password.isEmpty || starting)
                     }
                 } header: {
                     Text("NYU account")
                 } footer: {
-                    Text("Your password stays in this iPhone's Keychain and is only sent to the VPN server. You approve Duo on your phone; the app answers \"push\" for you.")
+                    Text("Connect saves your password in Keychain. Approve Duo if asked.")
                 }
 
                 Section {
                     Toggle("Stay Connected", isOn: $vpn.stayConnected)
                 } footer: {
-                    Text("Like Cisco's AnyConnect. After you connect, the VPN keeps your session through network changes and comes back whenever it drops, on any network, without Duo. Once the server ends the session, it waits for you to tap Connect. Disconnecting pauses this until you tap Connect again.")
+                    if vpn.stayConnected {
+                        Text("Rejoin your session on any network without another Duo prompt. Disconnect to stop.")
+                    }
+                }
+
+                if !vpn.stayConnected {
+                    Section {
+                        ForEach(vpn.autoNetworks, id: \.self) { Text($0) }
+                            .onDelete { vpn.removeAutoNetworks(at: $0) }
+                        Button("Add Current Wi-Fi") {
+                            Task {
+                                if let ssid = await vpn.currentWiFi() {
+                                    vpn.addAutoNetwork(ssid)
+                                } else {
+                                    focused = .network
+                                }
+                            }
+                        }
+                        HStack {
+                            TextField("Wi-Fi name", text: $newNetwork)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .focused($focused, equals: .network)
+                                .onSubmit(addNetwork)
+                            Button("Add", action: addNetwork)
+                                .disabled(newNetwork.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                    } header: {
+                        Text("Auto-connect")
+                    } footer: {
+                        Text("Rejoin an open session on these Wi-Fi networks. Disconnect to pause.")
+                    }
                 }
 
                 Section {
-                    ForEach(vpn.autoNetworks, id: \.self) { Text($0) }
-                        .onDelete { vpn.removeAutoNetworks(at: $0) }
-                    Button("Add Current Wi-Fi") {
-                        Task {
-                            if let ssid = await vpn.currentWiFi() { vpn.addAutoNetwork(ssid) }
-                            else { focused = .network }
-                        }
-                    }
-                    HStack {
-                        TextField("Wi-Fi name", text: $newNetwork)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .focused($focused, equals: .network)
-                            .onSubmit(addNetwork)
-                        Button("Add", action: addNetwork)
-                            .disabled(newNetwork.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
-                } header: {
-                    Text("Auto-connect")
-                } footer: {
-                    Text(vpn.stayConnected
-                         ? "Not used while Stay Connected is on, which already connects on every network. Swipe to remove."
-                         : "Joining one of these networks brings the VPN back if your session is still open. A new login, and its Duo push, only happens when you tap Connect. Disconnecting pauses auto-connect until you tap Connect again. Swipe to remove.")
-                }
-
-                Section("Server") {
                     TextField("Server", text: $vpn.server)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .focused($focused, equals: .server)
-                }
-
-                Section {
-                    NavigationLink("Activity") { ActivityView() }
+                } header: {
+                    Text("Server")
                 } footer: {
-                    Text("What the VPN did recently, such as reconnecting after a network change, and why it stopped.")
-                }
-
-                Section("About") {
-                    Text(AppConfig.buildDescription)
-                        .font(.footnote)
-                        .textSelection(.enabled)
+                    Text(AppConfig.buildDescription).textSelection(.enabled)
                 }
             }
             .navigationTitle("ConnectAnytime")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                NavigationLink("Activity") { ActivityView() }
+            }
         }
-        .task {
-            await vpn.load()
-            // So the VPN can say when the session has ended and it needs you to tap Connect.
-            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
-        }
+        .task { await vpn.load() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { vpn.refresh() } // e.g. back from approving in Duo
         }
@@ -144,12 +147,25 @@ struct ContentView: View {
         }
     }
 
-    @discardableResult
-    private func savePassword() -> Bool {
-        let saved = vpn.savePassword(password)
-        password = ""
+    private func savePassword(andConnect: Bool = false) {
+        guard !starting else { return }
         focused = nil
-        return saved
+        if !password.isEmpty {
+            let saved = vpn.savePassword(password)
+            password = ""
+            guard saved else { return } // Never fall back to the old password.
+        } else if !andConnect {
+            return
+        }
+        starting = andConnect
+        Task {
+            // Ask at setup, before approval can take the user away to Duo.
+            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            if andConnect {
+                await vpn.connect()
+                starting = false
+            }
+        }
     }
 
     private func addNetwork() {
@@ -205,7 +221,8 @@ struct SessionSection: View {
                 LabeledContent("Ends") {
                     switch SessionClock.end(loginAt: loginAt, now: context.date) {
                     case .at(let date):
-                        Text("\(SessionClock.day(of: date, now: context.date)), \(date.formatted(date: .omitted, time: .shortened))")
+                        let day = SessionClock.day(of: date, now: context.date)
+                        Text("\(day), \(date.formatted(date: .omitted, time: .shortened))")
                     // Orange marks it; the text keeps full contrast.
                     case .inMinutes(let minutes):
                         EndingSoon(text: "in \(minutes) min")
@@ -241,8 +258,8 @@ struct ActivityView: View {
     @State private var lines: [String] = []
 
     var body: some View {
-        List(lines.reversed().indices, id: \.self) { i in
-            Text(lines.reversed()[i])
+        List(lines.reversed().indices, id: \.self) { index in
+            Text(lines.reversed()[index])
                 .font(.caption.monospaced())
                 .textSelection(.enabled)
         }

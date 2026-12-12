@@ -20,8 +20,8 @@ Sister project: [ConnectAnytime for macOS](https://github.com/muunkk/connectanyt
   once the VPN is up, not while you're approving Duo, so the approval isn't held up.
   Turning the VPN on in iOS Settings counts as automatic too, so it only rejoins an open
   session; to log in, use the app, Control Center, Siri or Shortcuts.
-- **Auto-connect** when you join Wi-Fi networks you choose (not needed with Stay
-  Connected on), if your session is still open. Like Stay Connected, it never logs in
+- **Auto-connect** appears when you turn off Stay Connected. Choose Wi-Fi networks
+  where iOS can rejoin an open session. Like Stay Connected, it never logs in
   by itself: a new login, and its Duo push, only happens when you connect. It couldn't
   work anyway, since iOS holds Duo's approval while it's starting the VPN
   automatically. Disconnecting pauses auto-connect until you connect again.
@@ -30,7 +30,7 @@ Sister project: [ConnectAnytime for macOS](https://github.com/muunkk/connectanyt
   login, no new Duo push, as long as the server still holds the session. It usually
   reconnects within seconds. It keeps trying through any number of network changes and
   any time offline, and only stops once the server says the session is over (or it can't
-  reach the server for 30 minutes on a working network). Meanwhile traffic waits rather
+  reach the server for 30 awake minutes with a network). Meanwhile traffic waits rather
   than bypassing the VPN. If the server gives the phone a new VPN address when it
   reconnects, the tunnel switches to it instead of disconnecting.
 - **Session** in the app, while connected, shows how long it has been since your Duo
@@ -83,47 +83,19 @@ only if iOS also ends the extension before the next save succeeds.
 - To rejoin the VPN session without Duo, the extension keeps the server's session
   cookie in the Keychain, on this iPhone only. It's never logged, and it's deleted when
   you disconnect or the server ends the session.
-- Each login field is answered once. A wrong password fails instead of retrying, so it
-  can't lock your account.
+- The app answers each login field once. A failed write or lost reply won't
+  automatically resend the password. Tapping Connect again can start a new login.
 - Siri, Shortcuts and Control Center actions need Face ID or your passcode when the phone
   is locked.
 
-## Versioning insider builds
+## Insider builds
 
-The current insider build is **0.1.4 (build 5)**, uploaded 2026-11-30 from the
-`session-time` branch (PR #2) at `02c11cc`, tag `ios-v0.1.4`: 0.1.3 (4) plus the
-Session section (how long the session has lasted, and when the server ends it).
-0.1.3 (4) was
-built from the old `connectanytime-ios` repo's `overnight-diagnostics` branch: 0.1.2 (3)
-plus the audit fixes (PR #15) and the STRAP key kept in the saved session, so a rejoin
-after a phone restart doesn't need Duo (PR #16). 0.1.2 (3) is 0.1.1 (2) plus logging
-to find why the VPN can be off in the morning (the server's session limits, long
-sleeps, and a run of refused automatic starts counted instead of filling the log), and
-a notification when the session has ended. 0.1.1 (build 2) contains the hotspot and
-reconnect fixes merged in PR #13.
-The app shows its version under About and includes it in shared Activity logs.
-Each tunnel start also records the extension's version, so older log entries remain
-distinguishable after an update.
+The version appears below Server and in shared Activity logs. Each tunnel start
+records its own build so you can identify entries from before an update.
 
-The version comes from `version.xcconfig` at the repository root, shared with Android
-(see `../docs/releasing.md`, Shared version). It is set to **0.1.7 (build 8)**, the next
-pair for either app.
-
-For every distributed fix, set the next unused pair there, then run `xcodegen generate`
-from `ios/` before building. Use an immutable matching Git tag, such as `ios-v0.1.7` (git
-tags only—no GitHub Release; see `../docs/releasing.md`), and name the insider release
-`0.1.7 (8) — ...`. Never replace an existing tag or distribute
-different code under an already used version/build pair. All three targets inherit
-the same version settings.
-
-Insiders receive builds through the **internal** TestFlight group in App Store
-Connect (app ID `6825901619`). Archive the Release configuration and export with
-`Config/ExportOptions-TestFlight.plist`, which preserves the version/build pair
-instead of letting Xcode change it. When exporting on this Mac, put `/usr/bin`
-before Homebrew in `PATH` so Xcode's rsync subprocess uses Apple's rsync.
-Upload the IPA, add What to Test notes identifying the fixes and requested checks,
-and verify that Apple has processed the build and made it available to the internal
-group. A Git tag alone does not distribute an iOS build.
+Both apps read [the same version](../version.xcconfig). Follow the
+[internal TestFlight instructions](../docs/releasing.md#ios-internal-testflight)
+to choose a version, build, upload and verify access.
 
 ## Build
 
@@ -142,8 +114,8 @@ The bundle IDs use `com.muunkk.*`. To build under your own team, change them in
 `project.yml`, and change `tunnelBundleID` and `controlKind` in `Shared/Shared.swift` to
 match.
 
-Run `Vendor/build-deps.sh` again whenever `Vendor/patches` changes. It rebuilds
-OpenConnect only if they did. Until you do, the tunnel's build stops with an error
+Run `Vendor/build-deps.sh` again after edits to `../shared/patches` or
+`Vendor/patches`. Until you do, the tunnel's build stops with an error
 rather than link the old library.
 
 ### Tests and the Simulator
@@ -162,7 +134,8 @@ scripts/test-strap-cookie.sh
 
 This one runs on the Mac, after `Vendor/build-deps.sh` (it uses the OpenConnect
 download) and with Homebrew's `openssl@3`. It builds the patched OpenConnect for the Mac
-and checks that a saved session can be rejoined: `Vendor/tests/strap-cookie-test.c` tests
+and checks for duplicate writes after a failed login request. It also checks that a
+saved session can be rejoined. `Vendor/tests/strap-cookie-test.c` tests
 the patch above, and `Vendor/tests/bridge-session-test.c` runs the extension's own
 `Tunnel/ocbridge.c` against a local server that refuses any key but the session's
 current one, including a rejoin from what had been saved while a reconnect was still
@@ -180,7 +153,7 @@ xcodebuild build -project ConnectAnytime.xcodeproj -scheme ConnectAnytime \
 ## Licenses
 
 ConnectAnytime's own code is MIT (see `LICENSE`). The build downloads and statically links
-OpenConnect (LGPL-2.1), with the small changes in `Vendor/patches`, and OpenSSL
+OpenConnect (LGPL-2.1), with changes in `../shared/patches` and `Vendor/patches`, and OpenSSL
 (Apache-2.0). If you distribute built binaries, you must meet the LGPL's terms for
 OpenConnect.
 

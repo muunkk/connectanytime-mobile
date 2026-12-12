@@ -2,37 +2,16 @@
 
 One-tap Connect/Disconnect for the NYU Shanghai VPN on **iOS** and **Android**, without Cisco Secure Client.
 
-This monorepo combines both mobile apps with the Git history of each imported release baseline and its tags:
+Only a manual Connect may start a login. Automatic starts can rejoin an existing session without another Duo request. Disconnect stops automatic rejoins.
 
-- **[ConnectAnytime for iOS](ios/README.md)** (`ios/`) — Swift / Network Extension packet tunnel (`NEPacketTunnelProvider`) with Control Center widget, Siri/Shortcuts, and Stay Connected. Distributed via Internal TestFlight (`ios-vX.Y.Z` git tags only).
-- **[ConnectAnytime for Android](android/README.md)** (`android/`) — Kotlin / Jetpack Compose `VpnService` app with Glance home screen widget, USB/hotspot VPN sharing proxy, and verified in-app GitHub Releases updater (`android-vX.Y.Z` tags + prereleases).
+## Build and test
 
-Sister project: [ConnectAnytime for macOS](https://github.com/muunkk/connectanytime) (separate repository; drives Cisco Secure Client and shares no OpenConnect code or release flow).
+- [iOS](ios/README.md) uses a Swift packet tunnel, Control Center and Shortcuts. From `ios/`, run `Vendor/build-deps.sh`, configure `Config/Local.xcconfig` and run `xcodegen generate`.
+- [Android](android/README.md) uses Kotlin, a VPN service, a widget and USB/hotspot sharing. From `android/`, configure the SDK, run `Vendor/build-deps.sh`, then `./gradlew assembleDebug testDebugUnitTest`.
 
-## Repository layout
+Both apps use [the same login code](shared/oc-login.inc) and [OpenConnect fixes](shared/patches). Each app keeps its own tunnel and session handling. After changing shared patches, rebuild both apps’ libraries. Run `scripts/test-strap-cookie.sh` from **each** app directory on macOS to check login writes and saved session keys without a VPN account.
 
-```text
-connectanytime-mobile/
-  README.md                 # This overview
-  .gitignore                # OS noise only; each app keeps its own .gitignore
-  docs/
-    monorepo-plan.md        # Approved monorepo consolidation & cutover plan
-    releasing.md            # Verified iOS TestFlight and Android GitHub Release commands
-    history/
-      ios-commit-map        # Old-to-new SHA mapping from muunkk/connectanytime-ios
-      android-commit-map    # Old-to-new SHA mapping from muunkk/connectanytime-android
-  ios/                      # ConnectAnytime for iOS
-  android/                  # ConnectAnytime for Android
-```
-
-## Quick start
-
-Each platform builds from its own subdirectory:
-
-- **iOS (`cd ios`):** run `Vendor/build-deps.sh`, configure `Config/Local.xcconfig`, then `xcodegen generate`. See [ios/README.md](ios/README.md).
-- **Android (`cd android`):** run `Vendor/build-deps.sh`, configure `local.properties` / `keystore.properties`, then `./gradlew assembleDebug testDebugUnitTest`. See [android/README.md](android/README.md).
-
-See [docs/releasing.md](docs/releasing.md) for tag naming, build verification, and release commands.
+See [release instructions](docs/releasing.md) for TestFlight and GitHub Releases, and [repository history](docs/monorepo-plan.md) for the import and tag mapping. [ConnectAnytime for macOS](https://github.com/muunkk/connectanytime) drives Cisco Secure Client separately.
 
 ## Licenses
 

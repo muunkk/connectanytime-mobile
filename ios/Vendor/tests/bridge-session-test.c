@@ -151,6 +151,11 @@ static void hold(const unsigned char *pub, int publen)
 	fingerprint(pub, publen, held_fp);
 }
 
+static const char LOGIN_FORM[] =
+	"<?xml version=\"1.0\"?><config-auth client=\"vpn\" type=\"auth-request\">"
+	"<auth id=\"main\"><form method=\"post\" action=\"/login\">"
+	"<input type=\"password\" name=\"password\"/><input type=\"password\" name=\"secondary_password\"/>"
+	"</form></auth></config-auth>";
 static const char LOGIN_OK[] =
 	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config-auth client=\"vpn\" type=\"complete\">"
 	"<auth id=\"success\"><message>ok</message></auth>"
@@ -202,16 +207,21 @@ static void *serve(void *arg)
 		char *pub_b64 = header(req, "X-AnyConnect-STRAP-Pubkey");
 		int publen = 0;
 		unsigned char *pub = pub_b64 ? unbase64(pub_b64, &publen) : NULL;
-		if (!strncmp(req, "POST ", 5)) {
-			/* A login: the session starts with the key these requests present. */
+		if (!strncmp(req, "POST /login ", 12)) {
+			/* Only a bodyless GET may follow the login redirect. A replay gets 404. */
+			static const char redirect[] = "HTTP/1.1 302 Found\r\nLocation: /complete\r\nContent-Length: 0\r\n\r\n";
+			SSL_write(ssl, redirect, sizeof redirect - 1);
+		} else if (!strncmp(req, "POST / ", 7) ||
+			   (!strncmp(req, "GET /complete ", 14) && !strstr(req, "\r\nContent-Length:"))) {
+			const char *body = req[0] == 'P' ? LOGIN_FORM : LOGIN_OK;
 			pthread_mutex_lock(&server_lock);
 			if (pub) hold(pub, publen);
 			pthread_mutex_unlock(&server_lock);
 			char head[128];
 			snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: %zu\r\n\r\n",
-				 sizeof LOGIN_OK - 1);
+				 strlen(body));
 			SSL_write(ssl, head, (int)strlen(head));
-			SSL_write(ssl, LOGIN_OK, sizeof LOGIN_OK - 1);
+			SSL_write(ssl, body, (int)strlen(body));
 		} else if (!strncmp(req, "CONNECT ", 8)) {
 			char *sig = header(req, "X-AnyConnect-STRAP-Verify"), *cookie = header(req, "Cookie");
 			pthread_mutex_lock(&server_lock);
@@ -242,7 +252,12 @@ static void *serve(void *arg)
 			free(sig); free(cookie); free(pub); free(pub_b64); free(req);
 			if (action == LOSE_REQUEST || (ok && action == LOSE_REPLY)) goto out; /* no answer */
 			if (!ok) { SSL_write(ssl, REFUSED, sizeof REFUSED - 1); goto out; }
-			if (action == DECLINE || action == DECLINE_TAKEN) { SSL_write(ssl, UNAVAILABLE, sizeof UNAVAILABLE - 1); goto out; }
+			if (action == DECLINE || action == DECLINE_TAKEN) {
+				/* Cut one 503 short. EOF while reading headers must end the attempt. */
+				const char *reply = action == DECLINE ? "HTTP/1.1 503 Service Unavailable\r\n" : UNAVAILABLE;
+				SSL_write(ssl, reply, (int)strlen(reply));
+				goto out;
+			}
 			if (action == HOLD) { go_quiet(); goto out; }
 			if (action == HOLD_AFTER_200) {
 				SSL_write(ssl, CONNECT_OK_UNFINISHED, sizeof CONNECT_OK_UNFINISHED - 1);
@@ -473,6 +488,54 @@ static ocb_session *new_session(void)
 	return s;
 }
 
+/* A rejoin tries the pinned address and the resolver's answer. Stop while
+ * opening the first socket, as Disconnect can do during a reconnect. */
+static int sockets;
+static void stop_on_first_socket(void *ctx, int fd)
+{
+	if (++sockets == 1) ocb_detach(ctx);
+}
+
+static void login_form_test(void)
+{
+	struct oc_form_opt duo = { .type = OC_FORM_OPT_PASSWORD, .name = "secondary_password" };
+	struct oc_auth_form form = { .opts = &duo };
+	ocb_session *s = new_session();
+	ocb_cancel(s);
+	CHECK(!ocb_cancel_unless_answered(s), "a stop isn't a retryable timeout");
+	CHECK(auth_form_cb(s, &form) == OC_FORM_RESULT_CANCELLED && !duo._value,
+	      "a stop before the Duo answer cancels without submitting");
+	ocb_free(s);
+
+	s = new_session();
+	struct oc_form_opt password = { .type = OC_FORM_OPT_PASSWORD, .name = "password" };
+	struct oc_auth_form first = { .opts = &password };
+	CHECK(auth_form_cb(s, &first) == OC_FORM_RESULT_OK, "first form answered");
+	free(password._value);
+	ocb_detach(s);
+	CHECK(auth_form_cb(s, &form) == OC_FORM_RESULT_CANCELLED && !duo._value,
+	      "stopping between forms prevents a later Duo answer");
+	ocb_free(s);
+
+	s = new_session();
+	CHECK(ocb_cancel_unless_answered(s) &&
+	      auth_form_cb(s, &form) == OC_FORM_RESULT_CANCELLED && !duo._value,
+	      "deadline before the Duo answer cancels without submitting");
+	ocb_free(s);
+
+	s = new_session();
+	CHECK(auth_form_cb(s, &form) == OC_FORM_RESULT_OK && duo._value && !strcmp(duo._value, "push"),
+	      "one approval requested");
+	CHECK(!ocb_cancel_unless_answered(s), "the short deadline cannot retry after answering");
+	free(duo._value);
+	duo._value = NULL;
+	form.error = "Login failed.";
+	CHECK(auth_form_cb(s, &form) == OC_FORM_RESULT_CANCELLED && !duo._value,
+	      "a repeated form cannot request a second approval");
+	CHECK(!strcmp(s->auth_error, form.error), "report the server refusal once");
+	ocb_free(s);
+}
+
 static ocb_session *login(struct saved *after)
 {
 	char err[512] = "";
@@ -571,6 +634,8 @@ int main(int argc, char **argv)
 	struct saved after_login, v;
 	ocb_session *s, *again = NULL;
 
+	login_form_test();
+
 	/* A. The extension restarts right after a login (no reconnect in between). */
 	printf("A. login, then a fresh rejoin from what was saved\n");
 	s = login(&after_login);
@@ -578,7 +643,16 @@ int main(int argc, char **argv)
 	printf("     the server holds %s; the saved cookie carries %s\n", server, key);
 	CHECK(!strcmp(server, key), "the session saved after login carries the key the server holds");
 	ocb_free(s); /* as the process dying: no logout */
-	CHECK(resume(&after_login, after_login.cookie, NULL) == 0, "a fresh rejoin from it is accepted");
+	CHECK(resume(&after_login, after_login.cookie, &again) == 0, "a fresh rejoin from it is accepted");
+	if (again) {
+		openconnect_set_protect_socket_handler(again->vpn, stop_on_first_socket);
+		pthread_t worker = start_run(again);
+		ocb_reconnect(again);
+		end_run(worker);
+		CHECK(sockets == 1, "one stop cancels the whole address list during a live reconnect");
+		ocb_free(again);
+		again = NULL;
+	}
 	drop_saved(&after_login);
 #ifdef WITHOUT_STRAP_PATCH
 	/* The rest only makes sense once that works. */

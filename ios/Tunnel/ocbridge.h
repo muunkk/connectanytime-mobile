@@ -96,11 +96,8 @@ void ocb_reconnect(ocb_session *s);
 /// Thread-safe: aborts ocb_connect or ocb_run, logging out of the server's session.
 void ocb_cancel(ocb_session *s);
 
-/// Thread-safe: aborts ocb_connect if it hasn't started sending the password yet, e.g.
-/// because it's stuck reaching the server; it then returns OCB_UNREACHABLE and sends
-/// no password or Duo answer. A login that has started sending it (and so may send a Duo push) is left
-/// to finish. Returns whether it aborted. Call again until ocb_connect returns: a
-/// single cancel may only end the attempt on one of the server's addresses.
+/// Thread-safe. Returns true if the deadline won before either secret was
+/// submitted. Only that timeout permits a retry. A user stop never does.
 bool ocb_cancel_unless_answered(ocb_session *s);
 
 /// Thread-safe: like ocb_cancel, but leaves the server's session open, so

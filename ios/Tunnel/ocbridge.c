@@ -25,10 +25,7 @@ struct ocb_session {
     ocb_event_fn event;
     void *ctx;
     bool answered_user, answered_password, answered_second;
-    // Whether the login has started sending secrets, or been aborted for taking too long
-    // before it did. Changed only by compare-and-swap from LOGIN_IDLE, so exactly one of
-    // the two happens (see ocb_cancel_unless_answered).
-    int login_state;
+    int login_state; // accessed atomically in shared/oc-login.inc
     char auth_error[512];
     char first_error[256]; // OpenConnect's first error in ocb_connect, to say why it failed
     char *connect_url;
@@ -47,8 +44,6 @@ struct ocb_session {
     bool running; // in ocb_run's mainloop; only touched on its thread
 };
 
-enum { LOGIN_IDLE, LOGIN_SENDING_SECRETS, LOGIN_ABORTED };
-
 static void reconnected_cb(void *priv);
 static void session_changed_cb(void *priv);
 static void snapshot_saved(ocb_session *s);
@@ -56,17 +51,14 @@ static void settle_address(ocb_session *s);
 static char *dup_or_null(const char *v);
 static void wipe_free(char *p);
 
-static void logf_(struct ocb_session *s, int level, const char *fmt, ...) {
-    if (!s->log) return;
-    char buf[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    size_t n = strlen(buf);
-    while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
-    if (n) s->log(s->ctx, level, buf);
+static void log_server_limits(ocb_session *s);
+static int physical_getaddrinfo(void *priv, const char *node, const char *service,
+                                const struct addrinfo *hints, struct addrinfo **res) {
+    (void)priv;
+    return getaddrinfo(node, service, hints, res);
 }
+
+#include "../../shared/oc-login.inc"
 
 // The server's limits on the session (how long it may last, sit idle, or wait for
 // the phone to come back), from the CONNECT reply's headers, which OpenConnect keeps
@@ -86,81 +78,6 @@ static void log_server_limits(struct ocb_session *s) {
                 snprintf(s->limits_logged[i], sizeof s->limits_logged[i], "%s", opt->value);
                 logf_(s, PRG_INFO, "Server limit %s: %s", opt->option + 7, opt->value);
             }
-}
-
-// OpenConnect progress. Capped at PRG_INFO: DEBUG/TRACE dump HTTP bodies,
-// which include the submitted password.
-static void progress_cb(void *priv, int level, const char *fmt, ...) {
-    struct ocb_session *s = priv;
-    // OpenConnect has no reconnect callbacks, so watch its messages: our patch logs
-    // each attempt; a dead peer or a failed attempt's sleep mark a dropped connection.
-    // (Built without NLS, so the format strings are the English originals.)
-    if (s->event && !strcmp(fmt, "Reconnecting to the server\n"))
-        s->event(s->ctx, OCB_ATTEMPT, NULL);
-    else if (s->event && (!strncmp(fmt, "CSTP Dead Peer Detection detected dead peer", 43) ||
-                          !strncmp(fmt, "sleep %ds", 9)))
-        s->event(s->ctx, OCB_RECONNECTING, NULL);
-    if (level > PRG_INFO) return;
-    char buf[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    if (level == PRG_ERR && !s->first_error[0]) {
-        snprintf(s->first_error, sizeof s->first_error, "%s", buf);
-        size_t n = strlen(s->first_error);
-        while (n && (s->first_error[n - 1] == '\n' || s->first_error[n - 1] == '\r')) s->first_error[--n] = 0;
-    }
-    logf_(s, level, "%s", buf);
-}
-
-// Answers each login field at most once, so a wrong password fails instead of
-// being retried (and can't lock the account).
-static int auth_form_cb(void *priv, struct oc_auth_form *form) {
-    struct ocb_session *s = priv;
-    if (form->error) logf_(s, PRG_ERR, "Server: %s", form->error);
-
-    for (struct oc_form_opt *opt = form->opts; opt; opt = opt->next) {
-        if (opt->flags & OC_FORM_OPT_IGNORE) continue;
-        if (opt->type == OC_FORM_OPT_HIDDEN || opt->type == OC_FORM_OPT_SELECT) continue; // keep server defaults
-
-        const char *value = NULL;
-        bool *answered = NULL;
-        const char *what = opt->name ? opt->name : "?";
-        if (opt->type == OC_FORM_OPT_TEXT && opt->name && !strcmp(opt->name, "username")) {
-            value = s->user; answered = &s->answered_user;
-        } else if (opt->type == OC_FORM_OPT_PASSWORD && opt->name &&
-                   !strcmp(opt->name, "secondary_password")) {
-            value = s->second; answered = &s->answered_second;
-        } else if (opt->type == OC_FORM_OPT_PASSWORD && opt->name && !strcmp(opt->name, "password")) {
-            value = s->password; answered = &s->answered_password;
-        }
-
-        if (!value) {
-            snprintf(s->auth_error, sizeof s->auth_error, "The server asked for an unexpected field (%s).", what);
-            return OC_FORM_RESULT_CANCELLED;
-        }
-        if (*answered) {
-            snprintf(s->auth_error, sizeof s->auth_error,
-                     form->error ? "Login failed: %s" : "Login failed. Check your NetID and password.",
-                     form->error ? form->error : "");
-            return OC_FORM_RESULT_CANCELLED;
-        }
-        if (value != s->user) {
-            // About to send the password or the Duo answer: claim the login, unless the
-            // deadline already aborted it, in which case send nothing.
-            int idle = LOGIN_IDLE;
-            if (!__atomic_compare_exchange_n(&s->login_state, &idle, LOGIN_SENDING_SECRETS, false,
-                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) &&
-                idle != LOGIN_SENDING_SECRETS)
-                return OC_FORM_RESULT_CANCELLED;
-        }
-        *answered = true;
-        openconnect_set_option_value(opt, value);
-        logf_(s, PRG_INFO, "Answered %s", what);
-        if (value == s->second) logf_(s, PRG_INFO, "Waiting for Duo approval…");
-    }
-    return OC_FORM_RESULT_OK;
 }
 
 // OpenSSL on iOS has no CA store, so OpenConnect asks us. Verify the server's
@@ -214,20 +131,11 @@ static int validate_cert_cb(void *priv, const char *reason) {
 ocb_session *ocb_new(const char *server, const char *user, const char *password,
                      const char *second_password, ocb_log_fn log,
                      ocb_event_fn event, void *ctx) {
-    static bool ssl_ready = false;
-    if (!ssl_ready) {
-        // A write to a connection the server or the network has reset raises SIGPIPE,
-        // which would kill the extension and drop the VPN. OpenSSL writes with plain
-        // write() and OpenConnect with send(), neither with SIGPIPE turned off, and only
-        // OpenConnect's command-line tool ignores it. So do it here: the write fails with
-        // EPIPE instead, and OpenConnect reconnects as for any other failed write.
-        signal(SIGPIPE, SIG_IGN);
-        openconnect_init_ssl();
-        ssl_ready = true;
-    }
+    pthread_once(&ssl_once, init_ssl);
 
     struct ocb_session *s = calloc(1, sizeof *s);
     if (!s) return NULL;
+    s->cmd_fd = -1;
     pthread_mutex_init(&s->saved_lock, NULL);
     s->server = strdup(server);
     s->user = strdup(user);
@@ -249,70 +157,10 @@ ocb_session *ocb_new(const char *server, const char *user, const char *password,
 }
 
 int ocb_connect(ocb_session *s, char *err, size_t errlen) {
-    if (openconnect_parse_url(s->vpn, s->server)) {
-        snprintf(err, errlen, "Invalid server address.");
-        return -1;
-    }
-    s->first_error[0] = 0;
-    if (openconnect_obtain_cookie(s->vpn)) {
-        if (s->auth_error[0]) {
-            snprintf(err, errlen, "%s", s->auth_error);
-            return -1;
-        }
-        // Nothing secret sent yet, so no Duo push and nothing to lock the account:
-        // the network didn't get us to the login form. Safe to try again.
-        int state = __atomic_load_n(&s->login_state, __ATOMIC_SEQ_CST);
-        if (state == LOGIN_ABORTED) {
-            snprintf(err, errlen, "Couldn't reach the VPN server on this network (no answer in 20 s).");
-            return OCB_UNREACHABLE;
-        }
-        if (state == LOGIN_IDLE) {
-            snprintf(err, errlen, "Couldn't reach the VPN server on this network%s%s%s",
-                     s->first_error[0] ? " (" : "", s->first_error, s->first_error[0] ? ")." : ".");
-            return OCB_UNREACHABLE;
-        }
-        snprintf(err, errlen, "Login failed or was cancelled%s%s%s",
-                 s->first_error[0] ? " (" : "", s->first_error, s->first_error[0] ? ")." : ".");
-        return -1;
-    }
-    if (openconnect_make_cstp_connection(s->vpn)) {
-        snprintf(err, errlen, "Logged in, but couldn't open the VPN session.");
-        return -1;
-    }
+    int result = login_and_connect(s, err, errlen);
+    if (result) return result;
     settle_address(s);
-    snapshot_saved(s); // not the cookie from the login: that CONNECT gave the server a new key
-    log_server_limits(s);
-    // As openconnect's own client does: otherwise every reconnect retries DTLS.
-    if (openconnect_setup_dtls(s->vpn, 60)) {
-        logf_(s, PRG_INFO, "DTLS unavailable; using TLS only");
-        openconnect_disable_dtls(s->vpn);
-    }
-    return 0;
-}
-
-// Like openconnect's --resolve: send the server's name to the address the session
-// was made on, so a round-robin DNS answer can't hand the cookie to another server.
-// The normal answers follow, in case the pinned address can't be reached from this
-// network (the list is tried in order, as openconnect's own --resolve merges them).
-// The pin goes first only if this network's answers include it: one from another
-// network, e.g. a NAT64 address from cellular, can hang on Wi-Fi past the watchdog.
-static int pinned_getaddrinfo(void *priv, const char *node, const char *service,
-                              const struct addrinfo *hints, struct addrinfo **res) {
-    struct ocb_session *s = priv;
-    if (!node || !s->pin_name || !s->pin_ip || strcasecmp(node, s->pin_name))
-        return getaddrinfo(node, service, hints, res);
-    struct addrinfo *pinned = NULL, *normal = NULL;
-    int pinned_err = getaddrinfo(s->pin_ip, service, hints, &pinned);
-    int normal_err = getaddrinfo(node, service, hints, &normal);
-    if (pinned_err) { *res = normal; return normal_err; }
-    bool usable = normal_err != 0;
-    for (struct addrinfo *a = normal_err ? NULL : normal; a && !usable; a = a->ai_next)
-        usable = a->ai_addrlen == pinned->ai_addrlen && !memcmp(a->ai_addr, pinned->ai_addr, a->ai_addrlen);
-    if (!usable) { struct addrinfo *t = pinned; pinned = normal; normal = t; } // normal answers first
-    struct addrinfo *tail = pinned;
-    while (tail->ai_next) tail = tail->ai_next;
-    tail->ai_next = normal_err ? NULL : normal;
-    *res = pinned;
+    connected(s);
     return 0;
 }
 
@@ -325,29 +173,10 @@ int ocb_resume(ocb_session *s, const char *url, const char *cookie, const char *
     // Saved again as they came: this connection may be to another of the server's addresses.
     s->made_name = dup_or_null(dnsname);
     s->made_ip = dup_or_null(ip);
-    if (dnsname && *dnsname && ip && *ip) {
-        size_t n = strlen(ip);
-        bool bracketed = n > 2 && ip[0] == '[' && ip[n - 1] == ']'; // IPv6 as in a URL
-        s->pin_name = strdup(dnsname);
-        s->pin_ip = bracketed ? strndup(ip + 1, n - 2) : strdup(ip);
-        openconnect_override_getaddrinfo(s->vpn, pinned_getaddrinfo);
-    }
-    int ret = openconnect_make_cstp_connection(s->vpn);
-    if (ret) {
-        // The server answers 401 to a session it has ended (EPERM); anything else
-        // is a failure to reach it.
-        snprintf(err, errlen, ret == -EPERM ? "The VPN session has ended."
-                                             : "Couldn't reach the VPN server.");
-        return ret == -EPERM ? OCB_SESSION_ENDED : -1;
-    }
-    settle_address(s); // what a session saved without them lacks
-    snapshot_saved(s);
-    log_server_limits(s);
-    // As openconnect's own client does: otherwise every reconnect retries DTLS.
-    if (openconnect_setup_dtls(s->vpn, 60)) {
-        logf_(s, PRG_INFO, "DTLS unavailable; using TLS only");
-        openconnect_disable_dtls(s->vpn);
-    }
+    int result = rejoin(s, dnsname, ip, err, errlen);
+    if (result) return result;
+    settle_address(s);
+    connected(s);
     return 0;
 }
 
@@ -520,34 +349,6 @@ int ocb_run(ocb_session *s, int tun_fd, int reconnect_timeout) {
     // (Already saved as each happened; this is what the caller reads once more.)
     snapshot_saved(s);
     return ret;
-}
-
-void ocb_reconnect(ocb_session *s) {
-    char cmd = OC_CMD_PAUSE;
-    if (s && s->cmd_fd >= 0) (void)!write(s->cmd_fd, &cmd, 1);
-}
-
-void ocb_cancel(ocb_session *s) {
-    char cmd = OC_CMD_CANCEL;
-    if (s && s->cmd_fd >= 0) (void)!write(s->cmd_fd, &cmd, 1);
-}
-
-bool ocb_cancel_unless_answered(ocb_session *s) {
-    if (!s) return false;
-    int idle = LOGIN_IDLE;
-    if (!__atomic_compare_exchange_n(&s->login_state, &idle, LOGIN_ABORTED, false,
-                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) &&
-        idle != LOGIN_ABORTED)
-        return false; // the password is on its way: let the login finish
-    // Again on every call: OpenConnect only notices a cancel when it's waiting on the
-    // socket, and after one it can go on to try the server's next address.
-    ocb_cancel(s);
-    return true;
-}
-
-void ocb_detach(ocb_session *s) {
-    char cmd = OC_CMD_DETACH;
-    if (s && s->cmd_fd >= 0) (void)!write(s->cmd_fd, &cmd, 1);
 }
 
 static void wipe_free(char *p) {

@@ -49,7 +49,7 @@
  		for (rp = result; rp ; rp = rp->ai_next) {
  			char host[80];
  
-@@ -528,13 +546,8 @@
+@@ -528,13 +546,14 @@
  			 * don't bother falling back to it if it didn't work. */
  			if (vpninfo->peer_addr && vpninfo->peer_addrlen == rp->ai_addrlen &&
  			    match_sockaddr(vpninfo->peer_addr, rp->ai_addr)) {
@@ -63,9 +63,15 @@
 +				/* Don't free it: DTLS code reads peer_addr without a NULL check. */
 +				cached_failed = 1;
  			}
++			/* A stop applies to the whole attempt, including the cached peer. */
++			if (vpninfo->got_cancel_cmd || vpninfo->got_pause_cmd) {
++				freeaddrinfo(result);
++				ssl_sock = -EINTR;
++				goto out;
++			}
  		}
  		freeaddrinfo(result);
-@@ -544,7 +557,7 @@
+@@ -544,7 +563,7 @@
  				     _("Failed to connect to host %s\n"),
  				     vpninfo->proxy?:vpninfo->hostname);
  			ssl_sock = -EINVAL;
