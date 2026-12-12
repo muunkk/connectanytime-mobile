@@ -151,6 +151,11 @@ static void hold(const unsigned char *pub, int publen)
 	fingerprint(pub, publen, held_fp);
 }
 
+static const char LOGIN_FORM[] =
+	"<?xml version=\"1.0\"?><config-auth client=\"vpn\" type=\"auth-request\">"
+	"<auth id=\"main\"><form method=\"post\" action=\"/login\">"
+	"<input type=\"password\" name=\"password\"/><input type=\"password\" name=\"secondary_password\"/>"
+	"</form></auth></config-auth>";
 static const char LOGIN_OK[] =
 	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config-auth client=\"vpn\" type=\"complete\">"
 	"<auth id=\"success\"><message>ok</message></auth>"
@@ -202,16 +207,21 @@ static void *serve(void *arg)
 		char *pub_b64 = header(req, "X-AnyConnect-STRAP-Pubkey");
 		int publen = 0;
 		unsigned char *pub = pub_b64 ? unbase64(pub_b64, &publen) : NULL;
-		if (!strncmp(req, "POST ", 5)) {
-			/* A login: the session starts with the key these requests present. */
+		if (!strncmp(req, "POST /login ", 12)) {
+			/* Only a bodyless GET may follow the login redirect. A replay gets 404. */
+			static const char redirect[] = "HTTP/1.1 302 Found\r\nLocation: /complete\r\nContent-Length: 0\r\n\r\n";
+			SSL_write(ssl, redirect, sizeof redirect - 1);
+		} else if (!strncmp(req, "POST / ", 7) ||
+			   (!strncmp(req, "GET /complete ", 14) && !strstr(req, "\r\nContent-Length:"))) {
+			const char *body = req[0] == 'P' ? LOGIN_FORM : LOGIN_OK;
 			pthread_mutex_lock(&server_lock);
 			if (pub) hold(pub, publen);
 			pthread_mutex_unlock(&server_lock);
 			char head[128];
 			snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: %zu\r\n\r\n",
-				 sizeof LOGIN_OK - 1);
+				 strlen(body));
 			SSL_write(ssl, head, (int)strlen(head));
-			SSL_write(ssl, LOGIN_OK, sizeof LOGIN_OK - 1);
+			SSL_write(ssl, body, (int)strlen(body));
 		} else if (!strncmp(req, "CONNECT ", 8)) {
 			char *sig = header(req, "X-AnyConnect-STRAP-Verify"), *cookie = header(req, "Cookie");
 			pthread_mutex_lock(&server_lock);

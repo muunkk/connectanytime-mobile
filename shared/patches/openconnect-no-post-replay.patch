@@ -9,3 +9,18 @@
 +		 * progress on the server. Replaying it can trigger another Duo
 +		 * push. Only retry requests without a body. */
 +		rq_retry = !request_body_type;
+@@ -936,1 +936,1 @@
+-			if (rq_retry) {
++			if (rq_retry && result != -EINTR) {
+@@ -949,1 +949,1 @@
+-		if (rq_retry) {
++		if (rq_retry && result != -EINTR) {
+--- a/auth.c
++++ b/auth.c
+@@ -1650,1 +1650,5 @@
+-		result = do_https_request(vpninfo, method, request_body_type, request_body, &form_buf, NULL, 1);
++		/* Once the form is filled, neither an HTTP auth challenge nor a
++		 * redirect may send its password or Duo answer a second time. */
++		vpninfo->try_http_auth = 0;
++		result = do_https_request(vpninfo, method, request_body_type, request_body,
++					  &form_buf, NULL, HTTP_REDIRECT_TO_GET);

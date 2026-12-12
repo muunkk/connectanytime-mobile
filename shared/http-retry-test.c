@@ -3,7 +3,7 @@
 #include <config.h>
 #include "openconnect-internal.h"
 
-static int connected, writes, fail_write;
+static int connected, writes, fail_write, failure;
 #undef openconnect_https_connected
 #define openconnect_https_connected(v) connected
 #define openconnect_close_https(v, final) ((void)(connected = 0))
@@ -13,12 +13,12 @@ static int connected, writes, fail_write;
 static int send_request(struct openconnect_info *vpn, char *buf, size_t len)
 {
     writes++;
-    return fail_write ? -EIO : (int)len;
+    return fail_write ? failure : (int)len;
 }
 
 static int lose_response(struct openconnect_info *vpn, char *buf, size_t len)
 {
-    return -EIO;
+    return failure;
 }
 
 static void quiet(void *ctx, int level, const char *fmt, ...) {}
@@ -33,17 +33,22 @@ int main(void)
     struct oc_text_buf *body = buf_alloc();
     buf_append(body, "test");
     int failed = 0;
-    for (int post = 0; post <= 1; post++) {
+    const struct { const char *method; int error, expected_writes; } cases[] = {
+        { "POST", -EIO, 1 }, { "GET", -EIO, 2 }, { "GET", -EINTR, 1 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const char *method = cases[i].method;
+        failure = cases[i].error;
         for (fail_write = 0; fail_write <= 1; fail_write++) {
             char *reply = NULL;
             connected = 1;
             writes = 0;
-            int result = do_https_request(vpn, post ? "POST" : "GET",
-                post ? "application/x-www-form-urlencoded" : NULL, body, &reply, NULL, 0);
+            int result = do_https_request(vpn, method,
+                !strcmp(method, "POST") ? "application/x-www-form-urlencoded" : NULL, body, &reply, NULL, 0);
             free(reply);
-            printf("%s, lost %s: %d writes\n", post ? "POST" : "GET",
+            printf("%s, %s %s: %d writes\n", method, failure == -EINTR ? "cancelled" : "lost",
                    fail_write ? "write" : "reply", writes);
-            if (result >= 0 || writes != (post ? 1 : 2)) failed = 1;
+            if (result >= 0 || writes != cases[i].expected_writes) failed = 1;
         }
     }
     buf_free(body);

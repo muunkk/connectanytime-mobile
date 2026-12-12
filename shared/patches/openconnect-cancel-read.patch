@@ -1,0 +1,8 @@
+--- a/openssl.c
++++ b/openssl.c
+@@ -323,2 +323,3 @@
+-				ret = -EINTR;
+-				break;
++				/* A partial chunk length isn't a line. Returning its length
++				 * would start another blocking read after consuming the stop. */
++				return -EINTR;
