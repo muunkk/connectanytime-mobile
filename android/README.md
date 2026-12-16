@@ -374,9 +374,10 @@ uses the local debug key. Release updates must use the release key above.
 ## Updates
 
 Starting with 0.1.5, Android checks `muunkk/connectanytime-mobile` GitHub releases
-for updates (`Updates.kt`, `UpdateSection.kt`). Builds up to 0.1.4 check the legacy
-`muunkk/connectanytime-android` repo and won't find 0.1.5 on their own: install it once
-with `adb install -r` or an approved bridge release (see `../docs/monorepo-plan.md`, 3B).
+for updates (`Updates.kt`, `UpdateSection.kt`). Builds 0.1.2–0.1.4 check the legacy
+`muunkk/connectanytime-android` repo, now archived; their **Check for updates** still finds
+its last release, 0.1.5, the same APK as here, which moves them to this repo's feed. 0.1.0
+and 0.1.1 have no updater: install a current APK over them by hand.
 
 - **When it checks.** On opening the app, at most every 6 hours after the last
   check that worked, while **Check automatically** (under About) is on. A failed check is
