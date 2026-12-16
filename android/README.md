@@ -270,12 +270,12 @@ Vendor/build-deps.sh
 scripts/verify-native.sh
 ```
 
-The script verifies pinned SHA-256s and builds static OpenSSL **3.5.9**,
-OpenConnect **9.21** and libxml2 **2.14.6**, independently for **arm64-v8a** and
+The script verifies pinned SHA-256s and builds static OpenSSL **3.5.10**,
+OpenConnect **9.21** and libxml2 **2.15.4**, independently for **arm64-v8a** and
 **x86_64**, into `Vendor/out/<abi>/{include,lib}`. Tarballs and build trees stay in
 ignored `Vendor/src`. OpenSSL/OpenConnect checksums match the iOS recipe; libxml2's
-checksum was checked against its [upstream checksum file](https://download.gnome.org/sources/libxml2/2.14/libxml2-2.14.6.sha256sum).
-libxml2 has no Python, HTTP, lzma, ICU or iconv; FTP was removed upstream in 2.14.
+checksum was checked against its [upstream checksum file](https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.sha256sum).
+libxml2 has no Python, ICU or iconv; upstream removed FTP in 2.14 and HTTP and lzma in 2.15.
 zlib comes from Android's NDK sysroot. Recipe/patch stamps trigger rebuilds.
 CMake statically links the dependencies into libconnectanytime.so; only Android
 system libraries remain dynamically required. APK and ELF support 16 KB pages.
