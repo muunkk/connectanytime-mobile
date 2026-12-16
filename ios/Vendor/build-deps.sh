@@ -7,11 +7,11 @@
 # Simulator builds. A VPN can't run there, but everything compiles and links.
 set -euo pipefail
 cd "${0:A:h}"
-OPENSSL=openssl-3.5.9
+OPENSSL=openssl-3.5.10
 OPENCONNECT=openconnect-9.21
 # Pinned checksums. OpenSSL's matches its published .sha256; OpenConnect's tarball
 # was checked against David Woodhouse's GPG signature (key 63762CDA67E2F359).
-OPENSSL_SHA256=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 OPENCONNECT_SHA256=5b32369467db6e5f317aa1ed12cfcbb81ed00bdbc765450b6bfcbdc300944a58
 MIN_IOS=18.4
 case "${1:-device}" in
@@ -33,20 +33,23 @@ fetch() { # url file sha256
 }
 
 # --- OpenSSL ---------------------------------------------------------------
-if [[ ! -f "$OUT/lib/libssl.a" ]]; then
+# Rebuild when the version changes.
+SSL_STAMP="$OUT/lib/openssl.version"
+if [[ ! -f "$OUT/lib/libssl.a" || "$(cat "$SSL_STAMP" 2>/dev/null)" != "$OPENSSL" ]]; then
   fetch "https://github.com/openssl/openssl/releases/download/$OPENSSL/$OPENSSL.tar.gz" "$OPENSSL.tar.gz" "$OPENSSL_SHA256"
   rm -rf "src/$OPENSSL" && tar -xzf "src/$OPENSSL.tar.gz" -C src
   (cd "src/$OPENSSL" &&
     ./Configure $OPENSSL_TARGET no-shared no-tests no-apps no-docs no-engine no-async no-module \
       --prefix="$OUT" --openssldir=/var/empty $OPENSSL_MIN &&
     make -j"$JOBS" build_libs >/dev/null && make install_dev >/dev/null)
+  echo "$OPENSSL" > "$SSL_STAMP"
 fi
 
 # --- OpenConnect -----------------------------------------------------------
-# Rebuild when either shared or iOS patches change.
+# Rebuild when the OpenSSL or OpenConnect version, or shared or iOS patches, change.
 source ../../shared/patches.sh
 STAMP="$OUT/lib/openconnect-patches.sha256"
-PATCH_SUM=$(cat "${PATCHES[@]}" </dev/null | shasum -a 256 | awk '{print $1}')
+PATCH_SUM=$({ echo "$OPENSSL $OPENCONNECT"; cat "${PATCHES[@]}" </dev/null; } | shasum -a 256 | awk '{print $1}')
 if [[ ! -f "$OUT/lib/libopenconnect.a" || "$(cat "$STAMP" 2>/dev/null)" != "$PATCH_SUM" ]]; then
   fetch "https://www.infradead.org/openconnect/download/$OPENCONNECT.tar.gz" "$OPENCONNECT.tar.gz" "$OPENCONNECT_SHA256"
   rm -rf "src/$OPENCONNECT" && tar -xzf "src/$OPENCONNECT.tar.gz" -C src

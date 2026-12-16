@@ -9,18 +9,18 @@ TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/darwin-x86_64"
 CMAKE="$SDK/cmake/3.22.1/bin/cmake"
 export PATH="$TOOLCHAIN/bin:$PATH"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
-OPENSSL=openssl-3.5.9
+OPENSSL=openssl-3.5.10
 OPENCONNECT=openconnect-9.21
-XML=libxml2-2.14.6
+XML=libxml2-2.15.4
 fetch() {
   test -f "src/$2" || curl -fL --retry 3 "$1" -o "src/$2"
   test "$(shasum -a 256 "src/$2" | awk '{print $1}')" = "$3" || { echo "Checksum mismatch: $2"; exit 1; }
 }
 mkdir -p src out
-fetch "https://github.com/openssl/openssl/releases/download/$OPENSSL/$OPENSSL.tar.gz" "$OPENSSL.tar.gz" 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+fetch "https://github.com/openssl/openssl/releases/download/$OPENSSL/$OPENSSL.tar.gz" "$OPENSSL.tar.gz" 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 fetch "https://www.infradead.org/openconnect/download/$OPENCONNECT.tar.gz" "$OPENCONNECT.tar.gz" 5b32369467db6e5f317aa1ed12cfcbb81ed00bdbc765450b6bfcbdc300944a58
-# Verified against https://download.gnome.org/sources/libxml2/2.14/libxml2-2.14.6.sha256sum
-fetch "https://download.gnome.org/sources/libxml2/2.14/$XML.tar.xz" "$XML.tar.xz" 7ce458a0affeb83f0b55f1f4f9e0e55735dbfc1a9de124ee86fb4a66b597203a
+# Verified against https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.sha256sum
+fetch "https://download.gnome.org/sources/libxml2/2.15/$XML.tar.xz" "$XML.tar.xz" 98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821
 # Include this recipe as well as all patches, so flag and dependency changes rebuild.
 source ../../shared/patches.sh
 SUM=$(cat build-deps.sh "${PATCHES[@]}" | shasum -a 256 | awk '{print $1}')
@@ -41,13 +41,13 @@ for ABI in arm64-v8a x86_64; do
     ANDROID_NDK_ROOT="$NDK" ./Configure "$SSL_TARGET" -D__ANDROID_API__=29 no-shared no-tests no-apps no-docs no-engine no-async no-module --prefix="$OUT" --openssldir=/var/empty -fPIC
     make -j"$JOBS" build_libs
     make install_dev)
-  # FTP was removed upstream in libxml2 2.14; HTTP is explicitly disabled.
+  # libxml2 removed FTP in 2.14 and HTTP and lzma in 2.15.
   "$CMAKE" -S "$WORK/$XML" -B "$WORK/xml-build" \
     -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI="$ABI" -DANDROID_PLATFORM=29 -DCMAKE_INSTALL_PREFIX="$OUT" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-    -DBUILD_SHARED_LIBS=OFF -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_HTTP=OFF \
-    -DLIBXML2_WITH_LZMA=OFF -DLIBXML2_WITH_ICU=OFF -DLIBXML2_WITH_ICONV=OFF \
+    -DBUILD_SHARED_LIBS=OFF -DLIBXML2_WITH_PYTHON=OFF \
+    -DLIBXML2_WITH_ICU=OFF -DLIBXML2_WITH_ICONV=OFF \
     -DLIBXML2_WITH_ZLIB=OFF -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_TESTS=OFF
   "$CMAKE" --build "$WORK/xml-build" -j "$JOBS"
   "$CMAKE" --install "$WORK/xml-build"
