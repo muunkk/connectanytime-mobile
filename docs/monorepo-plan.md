@@ -1,6 +1,6 @@
 # Plan: Combine ConnectAnytime iOS & Android into One Repo (Lean Revision)
 
-**Status:** Phases 1–3 are complete. iOS shipped `0.1.4 (5)` to Internal TestFlight from `ios/`. Android shipped `0.1.5 (6)` as the updater switch, published on both repos, then `0.1.6 (7)` on this repo only. Both apps now share one version counter (see [releasing.md](releasing.md)). On 2026-12-16 the open issues of both legacy repos were moved here, the legacy Android PRs were ported or closed (#7 → this repo's #6, #10 → this repo's #15; #9, battery measurement, dropped), and `muunkk/connectanytime-ios` and `muunkk/connectanytime-android` were archived. Phase 4 is partly done in a different shape: #7 here moved the common OpenConnect patches, login code and host tests to `shared/`, while each app keeps its platform-specific patches in `Vendor/patches/`.
+**Status:** Phases 1 and 2 are complete and the Phase 3 cutover is closed. iOS shipped `0.1.4 (5)` to Internal TestFlight from `ios/`, built from PR #2's branch at `02c11cc` (tag `ios-v0.1.4`) before #2 merged. Android shipped `0.1.5 (6)` as the updater switch, published on both repos, then `0.1.6 (7)` on this repo only. Both apps now share one version counter (see [releasing.md](releasing.md)). On 2026-12-16 the open issues of both legacy repos were moved here, the legacy Android PRs were ported or closed (#7 → this repo's #6, #10 → this repo's #15; #9, battery measurement, dropped), and `muunkk/connectanytime-ios` and `muunkk/connectanytime-android` were archived. Phase 4 is partly done in a different shape: [this repo's #7](https://github.com/muunkk/connectanytime-mobile/pull/7) moved the common OpenConnect patches, the login code, the host-test script and the HTTP retry test to `shared/`. Each app keeps its own patches in `Vendor/patches/` and its own tests in `Vendor/tests/`.
 **Target repo:** `muunkk/connectanytime-mobile` (public; name is final before Android's switch release).
 **Out of scope:** The Mac app (`muunkk/connectanytime`), which drives Cisco Secure Client and shares no OpenConnect code or release flow.
 
@@ -53,7 +53,7 @@ Why each app builds unchanged inside `ios/` and `android/`:
 - **Android:** The imported source is [`main` at `v0.1.4`](https://github.com/muunkk/connectanytime-android/tree/v0.1.4) (`f9c571b`). At import, defer [#7 audit fixes](https://github.com/muunkk/connectanytime-android/pull/7), [#9 battery measurement](https://github.com/muunkk/connectanytime-android/pull/9), and [#10 widget hotspot state](https://github.com/muunkk/connectanytime-android/pull/10) until the monorepo updater passes its phone test. The #7 branch was based on `0.1.3 (4)` and changes the updater and storage. Preserve the monorepo release version and feed changes when porting it. #9 and #10 are separate branches based on `0.1.4 (5)`.
 - **History:** The platform directories at import commit `e363259` match those legacy trees exactly. The eight prefixed Git tags also match their original app trees. Commit maps cover the selected branch and tag ancestry. Deferred branch and GitHub-generated pull request commits are outside that history. Phase 2 updated the platform READMEs and Android verification notes.
 - **Validation:** Phase 1 built both native dependency trees at the canonical checkout, ran the iOS tests and signed export, and checked Android JVM tests, lint, native outputs, release APK alignment and signing. Keep using the existing iOS team and Android signing key. Store local config and generated outputs outside published history.
-- **GitHub:** `muunkk/connectanytime-mobile` was published with `main`, the eight prefixed tags and the platform labels. GitHub Releases are reserved for Android from Phase 3B onward. Legacy issues, repositories and releases were kept in place until the cutover closed.
+- **GitHub:** `muunkk/connectanytime-mobile` was published with `main`, the eight prefixed tags and the platform labels. GitHub Releases are reserved for Android from Phase 3B onward. Legacy issues and repositories stayed in place until the cutover closed. The legacy releases remain on the archived repos.
 
 ### Phase 3 — First real release of each app from the monorepo
 
@@ -99,9 +99,9 @@ Confirm the installed Android baseline reports `0.1.4 (5)` and can connect befor
 
 ### Phase 4 — Shared `engine/` (separate follow-up after Phase 3)
 
-> **Original proposal, partly done another way.** #7 moved the common OpenConnect patches, login code and host tests to `shared/` instead of `engine/`. That covers the `free-cert-chain`, `unset-cmd-pipe` and `no-post-replay` items in 4b. Still split: `openconnect-strap-cookie.patch`, one per app. `switch-tun` stays Android-only.
+> **Original proposal, partly done another way.** [this repo's #7](https://github.com/muunkk/connectanytime-mobile/pull/7) moved the common OpenConnect patches, the login code, the host-test script and the HTTP retry test to `shared/` instead of `engine/`. That covers the `free-cert-chain`, `unset-cmd-pipe` and `no-post-replay` items in 4b. Still split: `openconnect-strap-cookie.patch` and `strap-cookie-test.c`, one of each per app. `switch-tun` stays Android-only and `bridge-session-test.c` stays iOS-only.
 
-Only starts after both apps have shipped cleanly from the monorepo.
+The original plan scheduled this after both apps had shipped from the monorepo.
 
 ```text
 engine/
@@ -132,5 +132,5 @@ Build flags stay in `ios/Vendor/build-deps.sh` and `android/Vendor/build-deps.sh
 ## Summary checklist
 - [x] **Phase 1:** `git filter-repo` (HTTPS) into `/Users/mini/Master/code/connectanytime-mobile`; clean `build-deps.sh` runs; verify trees/tags, iOS signed entitlements + tests, and Android build + `verify-release.py` + cert fingerprint.
 - [x] **Phase 2:** Push `main` + `ios-v*`/`android-v*` tags to `muunkk/connectanytime-mobile`, create labels, add T3 project, update docs.
-- [x] **Phase 3:** Cutover closed. iOS 0.1.4 (5) went to TestFlight and Android shipped 0.1.5 (6), the `REPO` switch published as a bridge prerelease, then 0.1.6 (7) from this repo only. Issues moved and both legacy repos are archived. The iPhone smoke test and the in-app update from this repo aren't recorded here.
-- [ ] **Phase 4:** Partly done: common patches, login code and host tests are in `shared/` (#7). Remaining: unify `openconnect-strap-cookie.patch` (`switch-tun` stays Android-only).
+- [x] **Phase 3:** Cutover closed. iOS 0.1.4 (5) went to TestFlight and Android shipped 0.1.5 (6), the `REPO` switch, here and as a bridge prerelease on the legacy repo, then 0.1.6 (7) from this repo only. Issues moved and both legacy repos are archived. Device checks aren't recorded here: the iPhone and Android smoke tests, and the in-app update from this repo.
+- [ ] **Phase 4:** Partly done: common patches, login code, the host-test script and the HTTP retry test are in `shared/` (this repo's #7). Remaining: unify `openconnect-strap-cookie.patch` and `strap-cookie-test.c`. `switch-tun` stays Android-only and `bridge-session-test.c` stays iOS-only.
