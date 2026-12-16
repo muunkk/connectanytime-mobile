@@ -278,9 +278,10 @@ internal fun macOffCommand(port: Int) = ("port=$port; n=0; ok=1; d=; " +
     "if [ §n -eq 0 ]; then echo \"No network service uses this proxy. Nothing to turn off.\"; " +
     "elif [ §ok = 1 ]; then echo \"Proxies turned off on §d\"; else echo \"Couldn't change the proxies on §d.\"; fi").replace('§', '$')
 
-/** Android's tethering screen; not a public action everywhere, so fall back to network settings. */
-internal fun openTethering(context: Context) {
+/** Android's tethering screen; not a public action everywhere, so fall back to network settings.
+ *  False when neither opened. */
+internal fun openTethering(context: Context): Boolean =
     // Its own task: from the widget's ShortcutActivity, Settings mustn't land in that hidden task.
     runCatching { context.startActivity(Intent("android.settings.TETHER_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-        .onFailure { runCatching { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }
-}
+        .recoverCatching { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        .isSuccess
