@@ -77,7 +77,7 @@ class ScreensTest {
     }
     @Test fun missingTetheringAndWirelessSettingsDoesNotThrow() {
         shadowOf(app).checkActivities(true)
-        openTethering(app)
+        assertFalse(openTethering(app))
     }
 
     @Test fun mainStates() {
