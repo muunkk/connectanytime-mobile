@@ -49,11 +49,11 @@ Why each app builds unchanged inside `ios/` and `android/`:
 
 ### Import and publication record
 
-- **iOS:** The imported source is [`overnight-diagnostics` at `v0.1.3`](https://github.com/muunkk/connectanytime-ios/tree/v0.1.3) (`669fc96`). It includes PRs #15 and #16. Legacy `main` remains at `v0.1.1`. Record the seven unique commits on `hotspot-investigation` for follow-up.
+- **iOS:** The imported source is [`overnight-diagnostics` at `v0.1.3`](https://github.com/muunkk/connectanytime-ios/tree/v0.1.3) (`669fc96`). It includes PRs #15 and #16. Legacy `main` has the `v0.1.1` app code (plus the README notice added before archiving). Record the seven unique commits on `hotspot-investigation` for follow-up.
 - **Android:** The imported source is [`main` at `v0.1.4`](https://github.com/muunkk/connectanytime-android/tree/v0.1.4) (`f9c571b`). At import, defer [#7 audit fixes](https://github.com/muunkk/connectanytime-android/pull/7), [#9 battery measurement](https://github.com/muunkk/connectanytime-android/pull/9), and [#10 widget hotspot state](https://github.com/muunkk/connectanytime-android/pull/10) until the monorepo updater passes its phone test. The #7 branch was based on `0.1.3 (4)` and changes the updater and storage. Preserve the monorepo release version and feed changes when porting it. #9 and #10 are separate branches based on `0.1.4 (5)`.
 - **History:** The platform directories at import commit `e363259` match those legacy trees exactly. The eight prefixed Git tags also match their original app trees. Commit maps cover the selected branch and tag ancestry. Deferred branch and GitHub-generated pull request commits are outside that history. Phase 2 updated the platform READMEs and Android verification notes.
 - **Validation:** Phase 1 built both native dependency trees at the canonical checkout, ran the iOS tests and signed export, and checked Android JVM tests, lint, native outputs, release APK alignment and signing. Keep using the existing iOS team and Android signing key. Store local config and generated outputs outside published history.
-- **GitHub:** `muunkk/connectanytime-mobile` was published with `main`, the eight prefixed tags and the platform labels. GitHub Releases are reserved for Android from Phase 3B onward. Keep legacy issues, repositories and releases in place until each platform passes its device checks.
+- **GitHub:** `muunkk/connectanytime-mobile` was published with `main`, the eight prefixed tags and the platform labels. GitHub Releases are reserved for Android from Phase 3B onward. Legacy issues, repositories and releases were kept in place until the cutover closed.
 
 ### Phase 3 — First real release of each app from the monorepo
 
@@ -93,11 +93,13 @@ Confirm the installed Android baseline reports `0.1.4 (5)` and can connect befor
 - Ship the next small Android bump *only* to `muunkk/connectanytime-mobile`. Tap **Check for updates** in the app (bypasses the 6-hour auto-check throttle) and confirm the app finds, verifies, and installs it from the monorepo feed.
 - Once confirmed: transfer open Android issues (`gh issue transfer`), add a "Moved" notice to `connectanytime-android`'s README, and archive `muunkk/connectanytime-android` (never delete its old releases).
 
-*Android Rollback (roll forward only):* Re-drafting a release stops future downloads (Option B was used for 0.1.5; that release is on the archived repo, which would have to be unarchived to re-draft it), but it cannot recall an APK already in `Ready` or installed, and Android refuses `versionCode` downgrades. Always reserve every exposed `versionCode` (including withdrawn ones) and roll forward: build known-good code + `muunkk/connectanytime-mobile` with a higher `versionCode`, and either publish it on the monorepo (if the updater works) or install it with `adb install -r`.
+*Android Rollback (roll forward only):* Re-drafting a release stops future downloads (Option B was used, so 0.1.5 is published on both repos: re-draft both, unarchiving the legacy Android repo first), but it cannot recall an APK already in `Ready` or installed, and Android refuses `versionCode` downgrades. Always reserve every exposed `versionCode` (including withdrawn ones) and roll forward: build known-good code + `muunkk/connectanytime-mobile` with a higher `versionCode`, and either publish it on the monorepo (if the updater works) or install it with `adb install -r`.
 
 ---
 
 ### Phase 4 — Shared `engine/` (separate follow-up after Phase 3)
+
+> **Original proposal, partly done another way.** #7 moved the common OpenConnect patches, login code and host tests to `shared/` instead of `engine/`. That covers the `free-cert-chain`, `unset-cmd-pipe` and `no-post-replay` items in 4b. Still split: `openconnect-strap-cookie.patch`, one per app. `switch-tun` stays Android-only.
 
 Only starts after both apps have shipped cleanly from the monorepo.
 
@@ -130,5 +132,5 @@ Build flags stay in `ios/Vendor/build-deps.sh` and `android/Vendor/build-deps.sh
 ## Summary checklist
 - [x] **Phase 1:** `git filter-repo` (HTTPS) into `/Users/mini/Master/code/connectanytime-mobile`; clean `build-deps.sh` runs; verify trees/tags, iOS signed entitlements + tests, and Android build + `verify-release.py` + cert fingerprint.
 - [x] **Phase 2:** Push `main` + `ios-v*`/`android-v*` tags to `muunkk/connectanytime-mobile`, create labels, add T3 project, update docs.
-- [x] **Phase 3:** Ship iOS TestFlight from `ios/` → verify on iPhone → transfer iOS issues & archive old iOS repo. Ship Android `REPO` switch (`adb install -r` or bridge prerelease) → prove next monorepo-only in-app update → transfer Android issues & archive old Android repo.
-- [ ] **Phase 4:** Partly done: common patches, login code and host tests are in `shared/` (#7). Reconcile the remaining platform-specific patches one PR at a time.
+- [x] **Phase 3:** Cutover closed. iOS 0.1.4 (5) went to TestFlight and Android shipped 0.1.5 (6), the `REPO` switch published as a bridge prerelease, then 0.1.6 (7) from this repo only. Issues moved and both legacy repos are archived. The iPhone smoke test and the in-app update from this repo aren't recorded here.
+- [ ] **Phase 4:** Partly done: common patches, login code and host tests are in `shared/` (#7). Remaining: unify `openconnect-strap-cookie.patch` (`switch-tun` stays Android-only).
