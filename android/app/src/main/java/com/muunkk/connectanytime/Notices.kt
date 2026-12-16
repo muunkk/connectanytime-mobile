@@ -10,6 +10,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 
+/**
+ * The app as the launcher opens it, so Android brings its task forward instead of stacking a
+ * second MainActivity. Launchers start it without a package; Android 10–13 compare that too.
+ */
+fun launcherIntent(c: Context): Intent =
+    (c.packageManager.getLaunchIntentForPackage(c.packageName) ?: Intent(c, MainActivity::class.java)).setPackage(null)
+
 object Notices {
     const val ONGOING = 1
     const val ENDED = 2
@@ -36,7 +43,7 @@ object Notices {
         value == "Connected" -> c.getString(R.string.status_connected, (c.applicationContext as ConnectApp).store.server)
         else -> c.getString(R.string.status_connecting)
     }
-    private fun open(c: Context) = PendingIntent.getActivity(c, 0, c.packageManager.getLaunchIntentForPackage(c.packageName) ?: Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    private fun open(c: Context) = PendingIntent.getActivity(c, 0, launcherIntent(c), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     fun ongoing(c: Context, status: String): Notification {
         val disconnect = PendingIntent.getService(c, 1, Intent(c, ConnectVpnService::class.java).setAction(ConnectVpnService.DISCONNECT), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         // Android already shows the app name in the header; lead with the state.

@@ -77,9 +77,6 @@ class ProxyProtocolTest {
             "http://example.org?" to "/?", "http://example.org?x=/y" to "/?x=/y", "http://example.org/a%20b?c=%41&d=/e?f" to "/a%20b?c=%41&d=/e?f",
             "http://example.org//a/../b" to "//a/../b", "http://example.org:8080/p;q=1" to "/p;q=1")
         for ((target, path) in cases) {
-            // The rebuild used before only the authority went through java.net.URI.
-            val uri = java.net.URI(target)
-            assertEquals(target, path, uri.rawPath.ifEmpty { "/" } + (uri.rawQuery?.let { "?$it" } ?: ""))
             assertEquals(target, "GET $path HTTP/1.1", http("GET $target HTTP/1.1\r\n\r\n").head.first)
         }
         for ((target, host) in listOf("http://example.org:80/x" to "example.org", "http://example.org:/x" to "example.org",
