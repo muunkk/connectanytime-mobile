@@ -68,9 +68,11 @@ targets:
           cd "$SRCROOT/Vendor"
           if [[ "$PLATFORM_NAME" == iphonesimulator ]]; then out=out-sim arg=" simulator"; else out=out arg=""; fi
           source ../../shared/patches.sh
-          eval "$(grep -E '^(OPENSSL|OPENCONNECT)=' build-deps.sh)" # the same stamp as build-deps.sh
+          eval "$(grep -E '^(OPENSSL|OPENCONNECT)=' build-deps.sh)" # the same stamps as build-deps.sh
+          if [[ -z "$OPENSSL" || -z "$OPENCONNECT" ]]; then echo "error: couldn't read the versions in Vendor/build-deps.sh."; exit 1; fi
           want=$({ echo "$OPENSSL $OPENCONNECT"; cat "${PATCHES[@]}" </dev/null; } | shasum -a 256 | awk '{print $1}')
-          if [[ "$(cat "$out/lib/openconnect-patches.sha256" 2>/dev/null)" != "$want" ]]; then
+          if [[ "$(cat "$out/lib/openssl.version" 2>/dev/null)" != "$OPENSSL" ||
+                "$(cat "$out/lib/openconnect-patches.sha256" 2>/dev/null)" != "$want" ]]; then
             echo "error: Vendor/$out was built from other OpenSSL/OpenConnect versions or patches. Run Vendor/build-deps.sh$arg."
             exit 1
           fi

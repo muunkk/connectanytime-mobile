@@ -115,8 +115,9 @@ The bundle IDs use `com.muunkk.*`. To build under your own team, change them in
 match.
 
 Run `Vendor/build-deps.sh` again after edits to `../shared/patches` or
-`Vendor/patches`. Until you do, the tunnel's build stops with an error
-rather than link the old library.
+`Vendor/patches`, or after pulling an OpenSSL or OpenConnect version change. Until you
+do, the tunnel's build stops with an error rather than link the old library. Run
+`xcodegen generate` again after pulling changes to `project.yml`, which holds that check.
 
 ### Tests and the Simulator
 

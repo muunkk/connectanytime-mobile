@@ -33,9 +33,12 @@ fetch() { # url file sha256
 }
 
 # --- OpenSSL ---------------------------------------------------------------
-# Rebuild when the version changes.
+# Rebuild when the version changes. Both stamps go first and come back only after a build
+# that finished, so an interrupted one can't leave a stamp beside other libraries.
 SSL_STAMP="$OUT/lib/openssl.version"
+STAMP="$OUT/lib/openconnect-patches.sha256"
 if [[ ! -f "$OUT/lib/libssl.a" || "$(cat "$SSL_STAMP" 2>/dev/null)" != "$OPENSSL" ]]; then
+  rm -f "$SSL_STAMP" "$STAMP"
   fetch "https://github.com/openssl/openssl/releases/download/$OPENSSL/$OPENSSL.tar.gz" "$OPENSSL.tar.gz" "$OPENSSL_SHA256"
   rm -rf "src/$OPENSSL" && tar -xzf "src/$OPENSSL.tar.gz" -C src
   (cd "src/$OPENSSL" &&
@@ -48,9 +51,9 @@ fi
 # --- OpenConnect -----------------------------------------------------------
 # Rebuild when the OpenSSL or OpenConnect version, or shared or iOS patches, change.
 source ../../shared/patches.sh
-STAMP="$OUT/lib/openconnect-patches.sha256"
 PATCH_SUM=$({ echo "$OPENSSL $OPENCONNECT"; cat "${PATCHES[@]}" </dev/null; } | shasum -a 256 | awk '{print $1}')
 if [[ ! -f "$OUT/lib/libopenconnect.a" || "$(cat "$STAMP" 2>/dev/null)" != "$PATCH_SUM" ]]; then
+  rm -f "$STAMP"
   fetch "https://www.infradead.org/openconnect/download/$OPENCONNECT.tar.gz" "$OPENCONNECT.tar.gz" "$OPENCONNECT_SHA256"
   rm -rf "src/$OPENCONNECT" && tar -xzf "src/$OPENCONNECT.tar.gz" -C src
   for p in "${PATCHES[@]}"; do patch -d "src/$OPENCONNECT" -p1 --forward < "$p"; done
