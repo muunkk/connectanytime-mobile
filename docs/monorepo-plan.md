@@ -1,6 +1,6 @@
 # Plan: Combine ConnectAnytime iOS & Android into One Repo (Lean Revision)
 
-**Status:** Phases 1 and 2 are complete. Phase 3 code prep (Android updater switch to this repo, iOS `0.1.4 (5)` and Android `0.1.5 (6)` version bumps) is ready. Releases, device checks, and legacy repo archival are still pending and need separate approval. The cutover covers Internal TestFlight on iOS and the GitHub Releases updater on Android.
+**Status:** Phases 1–3 are complete. iOS shipped `0.1.4 (5)` to Internal TestFlight from `ios/`. Android shipped `0.1.5 (6)` as the updater switch, published on both repos, then `0.1.6 (7)` on this repo only. Both apps now share one version counter (see [releasing.md](releasing.md)). On 2026-12-16 the open issues of both legacy repos were moved here, the legacy PRs were closed or ported (Android #7 → #6, #10 → #15; battery measurement #9 dropped), and `muunkk/connectanytime-ios` and `muunkk/connectanytime-android` were archived. Phase 4 has not started.
 **Target repo:** `muunkk/connectanytime-mobile` (public; name is final before Android's switch release).
 **Out of scope:** The Mac app (`muunkk/connectanytime`), which drives Cisco Secure Client and shares no OpenConnect code or release flow.
 
@@ -130,5 +130,5 @@ Build flags stay in `ios/Vendor/build-deps.sh` and `android/Vendor/build-deps.sh
 ## Summary checklist
 - [x] **Phase 1:** `git filter-repo` (HTTPS) into `/Users/mini/Master/code/connectanytime-mobile`; clean `build-deps.sh` runs; verify trees/tags, iOS signed entitlements + tests, and Android build + `verify-release.py` + cert fingerprint.
 - [x] **Phase 2:** Push `main` + `ios-v*`/`android-v*` tags to `muunkk/connectanytime-mobile`, create labels, add T3 project, update docs.
-- [ ] **Phase 3:** Ship iOS TestFlight from `ios/` → verify on iPhone → transfer iOS issues & archive old iOS repo. Ship Android `REPO` switch (`adb install -r` or bridge prerelease) → prove next monorepo-only in-app update → transfer Android issues & archive old Android repo.
+- [x] **Phase 3:** Ship iOS TestFlight from `ios/` → verify on iPhone → transfer iOS issues & archive old iOS repo. Ship Android `REPO` switch (`adb install -r` or bridge prerelease) → prove next monorepo-only in-app update → transfer Android issues & archive old Android repo.
 - [ ] **Phase 4:** Extract `engine/openconnect/patches/` (4a, with forced clean iOS rebuild), then reconcile patch drift one PR at a time (4b).
