@@ -1,4 +1,5 @@
 import Accessibility
+import Network
 import NetworkExtension
 import SwiftUI
 import UserNotifications
@@ -8,6 +9,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var password = ""
     @State private var starting = false
+    @State private var hotspotProxy = false
     @State private var newNetwork = ""
     @FocusState private var focused: Field?
 
@@ -31,6 +33,11 @@ struct ContentView: View {
                             .accessibilityHidden(true) // the status text says it
                         Text(statusText)
                             .font(.headline)
+                        if hotspotProxy && (!active || vpn.status == .connecting) {
+                            Text("\(HotspotProxy.title). \(HotspotProxy.advice)")
+                                .font(.footnote)
+                                .multilineTextAlignment(.center)
+                        }
                         Button {
                             focused = nil
                             if active {
@@ -139,6 +146,13 @@ struct ContentView: View {
             }
         }
         .task { await vpn.load() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            for await path in NWPathMonitor() {
+                hotspotProxy = path.usesInterfaceType(.wifi) && HotspotProxy.matches(HotspotProxy.settings)
+                if !hotspotProxy { HotspotProxy.clearNotification() }
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { vpn.refresh() } // e.g. back from approving in Duo
         }

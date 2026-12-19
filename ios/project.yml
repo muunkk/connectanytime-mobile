@@ -124,6 +124,7 @@ targets:
       - Tunnel/RefusedStarts.swift
       - Tunnel/SavedSession.swift
       - Shared/Shared.swift
+      - Shared/HotspotProxy.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.muunkk.connectanytime.tests

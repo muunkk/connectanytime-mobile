@@ -1,13 +1,28 @@
 import AppIntents
 import SwiftUI
+import UserNotifications
 
 @main
 struct ConnectAnytimeApp: App {
+    init() {
+        UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environmentObject(VPNController.shared)
         }
+    }
+}
+
+// Show the warning even when Connect was tapped in the foreground.
+private final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NotificationDelegate()
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification)
+        async -> UNNotificationPresentationOptions {
+        notification.request.identifier == HotspotProxy.notificationID ? [.banner, .list, .sound] : []
     }
 }
 

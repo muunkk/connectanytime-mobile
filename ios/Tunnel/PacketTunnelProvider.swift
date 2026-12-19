@@ -1,5 +1,6 @@
 import Network
 import NetworkExtension
+import UserNotifications
 import os
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
@@ -128,6 +129,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 self.log("Connected")
                 RefusedStarts.clearNotification()
+                HotspotProxy.clearNotification()
                 self.sessionLock.withLock { if !self._stopping { RunMarker.set() } } // see stopTunnel
                 done(nil)
                 // The toggle says "Connecting…" until it reads the VPN as up, which iOS may
@@ -189,6 +191,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// A new network may take a few seconds to come up. Retry only if the
     /// bridge knows it never started sending a password or Duo answer.
     private func login(password: String) throws -> OpaquePointer {
+        // Start login immediately. If it ends quickly, give iOS up to one second
+        // from submission to accept the alert before the extension can be torn down.
+        let deadline = DispatchTime.now() + 1
+        var notificationAdded: DispatchSemaphore?
+        if !stopping, let warning = HotspotProxy.notification(for: HotspotProxy.settings) {
+            log("\(warning.content.title). \(warning.content.body)")
+            let added = DispatchSemaphore(value: 0)
+            notificationAdded = added
+            UNUserNotificationCenter.current().add(warning) { _ in added.signal() }
+        }
+        defer { _ = notificationAdded?.wait(timeout: deadline) }
+
         var message = [CChar](repeating: 0, count: 512)
         var attempt = 1
         while true {

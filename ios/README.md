@@ -41,6 +41,24 @@ Sister project: [ConnectAnytime for macOS](https://github.com/muunkk/connectanyt
   when reporting a problem.
 - **Full tunnel**, like NYU's Cisco setup. IPv6 is dropped rather than bypassing the VPN.
 
+## Connecting from an Android hotspot
+
+If you used the Android app's **Share over hotspot** feature, the iPhone can
+keep its proxy setting after sharing stops. ConnectAnytime reaches the VPN
+server directly, but a proxy that is no longer available can keep other apps
+from getting online, including Duo. Rejoining an existing session skips Duo.
+
+To run the VPN on the iPhone with Android sharing off, join the hotspot and
+open **Settings → Wi-Fi → ⓘ next to the hotspot → Configure Proxy**. If Manual
+or Automatic points to the Android sharing proxy, select **Off** and tap
+**Save**. Then tap Connect in ConnectAnytime.
+
+When the Wi-Fi settings match the Android proxy, the app shows a warning
+before and during connection. Each fresh login also adds the warning to Activity and sends
+one local notification if allowed, including from Control Center or Shortcuts.
+Network retries and saved-session rejoins don't send another notification.
+The app can't tell whether sharing is on and never changes the proxy setting.
+
 ## How it works
 
 The app ships its own VPN, a Network Extension packet tunnel built on
