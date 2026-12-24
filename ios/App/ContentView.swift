@@ -33,6 +33,7 @@ struct ContentView: View {
                             .accessibilityHidden(true) // the status text says it
                         Text(statusText)
                             .font(.headline)
+                            .multilineTextAlignment(.center)
                         if hotspotProxy && (!active || vpn.status == .connecting) {
                             Text("\(HotspotProxy.title). \(HotspotProxy.advice)")
                                 .font(.footnote)
@@ -46,7 +47,7 @@ struct ContentView: View {
                                 savePassword(andConnect: true)
                             }
                         } label: {
-                            Text(active ? "Disconnect" : starting ? "Connecting…" : "Connect")
+                            Text(buttonTitle)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
@@ -165,9 +166,10 @@ struct ContentView: View {
         guard !starting else { return }
         focused = nil
         if !password.isEmpty {
-            let saved = vpn.savePassword(password)
+            // Keep the draft on failure so the next Connect retries the save
+            // instead of silently using the previously saved password.
+            guard vpn.savePassword(password) else { return }
             password = ""
-            guard saved else { return } // Never fall back to the old password.
         } else if !andConnect {
             return
         }
@@ -187,11 +189,17 @@ struct ContentView: View {
         newNetwork = ""
     }
 
+    private var buttonTitle: String {
+        if vpn.status == .connecting { return "Cancel" }
+        if active { return "Disconnect" }
+        return starting ? "Connecting…" : "Connect"
+    }
+
     private var symbol: String {
         switch vpn.status {
         case .connected: "network"
         case .connecting, .reasserting, .disconnecting: "network.badge.shield.half.filled"
-        default: "network.slash"
+        default: starting ? "network.badge.shield.half.filled" : "network.slash"
         }
     }
 
@@ -202,7 +210,7 @@ struct ContentView: View {
         case .connecting: "Connecting… approve Duo if asked"
         case .reasserting: "Reconnecting…"
         case .disconnecting: "Disconnecting…"
-        default: "Not connected"
+        default: starting ? "Preparing to connect…" : "Not connected"
         }
     }
 }
