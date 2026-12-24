@@ -16,14 +16,13 @@ The connection status fills the top of the screen: **Not connected**, **Connecti
 **Couldn’t connect** with the reason. **VPN session ended** means the server ended
 the session and Connect will log in again. One button connects or disconnects.
 
-Under it, while the VPN is connected or sharing is turned on, the **Sharing** card shows
-whether the VPN is being shared and with whom:
-- whether the phone is online **via mobile data**, **Wi‑Fi** or Ethernet (the VPN, and so
-  everything shared, goes out over it);
-- for USB tethering and the hotspot, each with its own switch: off, waiting for
-  tethering, on at its address, or why it can't start;
-- while a link is sharing, the devices on it (by address), their open connections, and
-  the data down and up since it started sharing.
+After setup, the **Sharing** card stays under the connection status even with both switches off.
+Use **Turn both on** to enable USB and hotspot sharing together, or **Turn both off** to stop both.
+
+- The card shows whether the phone is online **via mobile data**, **Wi‑Fi** or Ethernet.
+- Each switch shows whether sharing is off, waiting for tethering, or active at an address.
+  If sharing can't start, the switch explains why.
+- Each active link shows device addresses, open connections and data usage since sharing started.
 
 A device counts once a connection of its has gone through the VPN, while that is open, and
 for a minute after its last traffic. Refused attempts don't count.

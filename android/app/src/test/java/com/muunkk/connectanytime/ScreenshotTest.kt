@@ -230,7 +230,7 @@ class ScreenshotTest(private val dark: Boolean) {
     @Test fun sharingCardQuickToggleTurnsOnTheSameSwitchAsBelow() {
         account()
         home(VpnState("Connected", busy = true, connected = true))
-        compose.onNodeWithText("Not sharing. Turn on a connection below", substring = true).assertExists()
+        compose.onNodeWithText("USB and hotspot sharing are off.").assertExists()
         save("home-sharing-card-off")
         compose.onNodeWithTag("sharing-hotspot").performClick()
         compose.waitForIdle()
@@ -240,9 +240,31 @@ class ScreenshotTest(private val dark: Boolean) {
             androidx.compose.ui.semantics.SemanticsProperties.ToggleableState, androidx.compose.ui.state.ToggleableState.On))
         app.store.shareOverHotspot = false
     }
-    @Test fun sharingCardHiddenWhenIdleAndOff() {
+    @Test fun sharingCardStaysAvailableWithBothSwitchesOff() {
         account(); home(VpnState())
+        compose.onNodeWithTag("sharing-card").assertIsDisplayed()
+        compose.onNodeWithTag("sharing-usb").performClick()
+        compose.onNodeWithTag("sharing-hotspot").assertIsOff()
+        compose.onNodeWithText("Turn both on").performClick()
+        compose.onNodeWithTag("sharing-usb").assertIsOn()
+        compose.onNodeWithTag("sharing-hotspot").assertIsOn()
+        compose.onNodeWithTag("sharing-card").assert(hasAnyDescendant(hasText("Starts once the VPN is connected.")))
+        assertTrue(app.store.hotspotExplained)
+        save("home-sharing-both-enabled")
+        compose.onNodeWithText("Turn both off").performClick()
+        compose.onNodeWithTag("sharing-usb").assertIsOff()
+        compose.onNodeWithTag("sharing-hotspot").assertIsOff()
+        compose.onNodeWithText("Turn both on").assertIsDisplayed()
+        compose.onNodeWithTag("share-hotspot").performScrollTo().assertIsOff()
+        compose.onNodeWithTag("share").performScrollTo().assertIsOff()
+    }
+    @Test fun firstRunKeepsAccountSetupInView() {
+        home(VpnState())
         compose.onNodeWithTag("sharing-card").assertDoesNotExist()
+        compose.onNodeWithTag("share").performScrollTo().performClick()
+        compose.onNodeWithTag("sharing-usb").performScrollTo().assertIsOn().performClick()
+        compose.onNodeWithTag("sharing-usb").assertIsOff()
+        compose.onNodeWithTag("sharing-card").assertIsDisplayed()
     }
     @Test fun manualStaysTheDefault() {
         account(); app.store.shareOverHotspot = true
