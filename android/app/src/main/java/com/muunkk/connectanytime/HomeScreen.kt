@@ -91,7 +91,7 @@ fun HomeScreen(store: Store, state: VpnState, notificationDenied: Boolean, onCon
                 SessionSection(store, state)
                 // A ready update is a one-off prompt, so it comes before the standing sharing card.
                 UpdateBanner(update, state, restarts, onInstallUpdate)
-                SharingCard(store, state, modifier)
+                SharingCard(store, state, hasPassword || store.hasSession, modifier)
             }
             val settings = @Composable {
                 Settings(store, state, user, { user = it; store.user = it }, server, { server = it; store.server = it },
