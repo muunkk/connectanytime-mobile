@@ -28,6 +28,22 @@ class NotificationDeniedTest {
             .putString("password", "test-presence").commit()
     }
 
+    @Test fun allowingNotificationsInSettingsClearsTheNoteOnResume() {
+        ShadowVpnService.setPrepareResult(null)
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            compose.onNodeWithTag("primary").performClick()
+            val note = app.getString(R.string.notification_denied)
+            compose.onNodeWithText(note).assertIsDisplayed()
+            activity.pause().stop()
+            shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+            activity.restart().start().resume().visible()
+            compose.onNodeWithText(note).assertDoesNotExist()
+        } finally {
+            activity.pause().stop().destroy()
+        }
+    }
+
     @Test fun notificationDeniedNoteSurvivesRecreation() {
         ShadowVpnService.setPrepareResult(null)
         var activity = Robolectric.buildActivity(MainActivity::class.java).setup()
