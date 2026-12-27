@@ -157,6 +157,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             throw failure("Unlock your iPhone to reconnect the VPN.")
         }
         if let refusal = Self.loginRefusal(manual: manual) { throw failure(refusal) }
+        // Disconnect records the user's intent before iOS delivers stopTunnel.
+        // This start may have been queued, or trying to rejoin, when they tapped it.
+        guard !ConnectIntent.disconnected else { throw failure("Cancelled.") }
         guard let password = SharedKeychain.read() else {
             throw failure("Open ConnectAnytime and save your password.")
         }
@@ -206,6 +209,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var message = [CChar](repeating: 0, count: 512)
         var attempt = 1
         while true {
+            // Check again after preparing the login and after each retry delay.
+            guard !ConnectIntent.disconnected else { throw failure("Cancelled.") }
             guard let client = newSession(server: server, user: user, password: password) else {
                 throw failure(stopping ? "Cancelled." : "Couldn't start the VPN client.")
             }
