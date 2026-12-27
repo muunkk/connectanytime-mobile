@@ -52,18 +52,24 @@ class MainActivity : ComponentActivity() {
         val prepare = VpnService.prepare(this)
         if (prepare == null) Controls.connect(this) else consent.launch(prepare)
     }
+    private fun notificationsOff() = Build.VERSION.SDK_INT >= 33 &&
+        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+
     private fun connect() {
         val prefs = (application as ConnectApp).store.prefs
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-            !prefs.getBoolean("askedNotifications", false)) {
+        val denied = notificationsOff()
+        if (denied && !prefs.getBoolean("askedNotifications", false)) {
             prefs.edit().putBoolean("askedNotifications", true).apply()
             notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            notificationDenied = Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            notificationDenied = denied
             requestVpn()
         }
+    }
+    override fun onResume() {
+        super.onResume()
+        // Permission can change in Settings without Android recreating the activity.
+        if (notificationDenied && !notificationsOff()) notificationDenied = false
     }
     override fun onStart() {
         super.onStart()
@@ -99,8 +105,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         confirmHotspot = savedInstanceState?.getBoolean(Controls.EXTRA_CONFIRM_HOTSPOT) ?: false
         // Only while it's still denied: it may have been allowed in Settings meanwhile.
-        notificationDenied = savedInstanceState?.getBoolean(STATE_NOTIFICATION_DENIED) == true && Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        notificationDenied = savedInstanceState?.getBoolean(STATE_NOTIFICATION_DENIED) == true && notificationsOff()
         if (savedInstanceState == null) takeConfirmHotspot(intent)
         enableEdgeToEdge()
         setContent {
