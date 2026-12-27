@@ -167,7 +167,9 @@
     <string name="share_stopped_help_auto">Not sharing now. A device set to Automatic should go direct. If one can\'t browse, set its proxy to Off; on a Mac, paste this into Terminal.</string>
     <!-- The sharing status card under the connection status (SharingCard.kt). -->
     <string name="sharing_title">Sharing</string>
-    <string name="sharing_summary_off">Not sharing. Turn on a connection below to share the VPN with another device.</string>
+    <string name="sharing_summary_off">USB and hotspot sharing are off.</string>
+    <string name="sharing_both_on">Turn both on</string>
+    <string name="sharing_both_off">Turn both off</string>
     <string name="sharing_summary_vpn_off">Starts once the VPN is connected.</string>
     <string name="sharing_summary_paused">Paused until the VPN reconnects.</string>
     <string name="sharing_summary_ready">Ready. No devices are using it yet.</string>

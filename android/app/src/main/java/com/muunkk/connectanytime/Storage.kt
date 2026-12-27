@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.core.content.edit
 import org.json.JSONObject
 import java.io.File
 import java.security.KeyStore
@@ -68,6 +69,14 @@ class Store(private val context: Context) {
     var shareOverHotspot: Boolean
         get() = prefs.getBoolean("shareOverHotspot", false)
         set(v) { prefs.edit().putBoolean("shareOverHotspot", v).apply() }
+    /** Publish one change so the service and widget always see the two final values together. */
+    fun setBothShares(on: Boolean) {
+        prefs.edit {
+            putBoolean("shareWithTether", on)
+            putBoolean("shareOverHotspot", on)
+            if (on) putBoolean("hotspotExplained", true)
+        }
+    }
     var proxySetup: ProxySetup
         get() = runCatching { ProxySetup.valueOf(prefs.getString("proxySetup", null).orEmpty()) }.getOrDefault(ProxySetup.Manual)
         set(v) { prefs.edit().putString("proxySetup", v.name).apply() }

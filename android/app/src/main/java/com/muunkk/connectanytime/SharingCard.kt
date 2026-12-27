@@ -50,18 +50,19 @@ internal fun rememberShares(store: Store, link: TetherLink): Boolean {
 
 /**
  * Under the connection status: whether the VPN is being shared, with whom, and a switch for
- * each link, so you can see at a glance that a device is really using it. Shown while the VPN
- * is up or sharing is turned on; set-up details stay in the Share section below.
+ * each link. Keep first-time account setup in reach until there's a saved login or the
+ * user has touched a sharing switch. Turning the last switch off keeps the card in place.
  */
 @Composable
-internal fun SharingCard(store: Store, vpn: VpnState, modifier: Modifier = Modifier) {
+internal fun SharingCard(store: Store, vpn: VpnState, hasLogin: Boolean, modifier: Modifier = Modifier) {
     val share by ConnectApp.tetherShare.collectAsState()
     val usage by ConnectApp.tetherUsage.collectAsState()
     val uplink by ConnectApp.uplink.collectAsState()
     val usbOn = rememberShares(store, TetherLink.Usb)
     val hotspotOn = rememberShares(store, TetherLink.Hotspot)
     val motion = MaterialTheme.motionScheme
-    AnimatedVisibility(vpn.connected || usbOn || hotspotOn, modifier,
+    val show = hasLogin || vpn.connected || ConnectApp.SHARE_KEYS.any(store.prefs::contains)
+    AnimatedVisibility(show, modifier,
         enter = expandVertically(motion.defaultSpatialSpec()) + fadeIn(motion.defaultEffectsSpec()),
         exit = shrinkVertically(motion.fastSpatialSpec()) + fadeOut(motion.fastEffectsSpec())) {
         // While the VPN service isn't running nothing is published; read the switches instead.
@@ -101,6 +102,11 @@ internal fun SharingCard(store: Store, vpn: VpnState, modifier: Modifier = Modif
                     LinkRow(TetherLink.Hotspot, hotspotOn, shown, usage.hotspot, 1) {
                         store.setShares(TetherLink.Hotspot, it); if (it) store.hotspotExplained = true
                     }
+                }
+                val bothOn = usbOn && hotspotOn
+                FilledTonalButton(onClick = { store.setBothShares(!bothOn) }, shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text(stringResource(if (bothOn) R.string.sharing_both_off else R.string.sharing_both_on))
                 }
             }
         }
