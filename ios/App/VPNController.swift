@@ -238,7 +238,11 @@ final class VPNController: ObservableObject {
         let name = ssid.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty, !autoNetworks.contains(name) else { return }
         autoNetworks.append(name)
-        inOrder { await self.applyOnDemand() }
+        inOrder {
+            // With no networks, auto-connect was off. A session that's already
+            // connected won't get a new status event to turn the first rule on.
+            if await self.applyOnDemand() { self.armOnDemandIfConnected() }
+        }
     }
 
     func removeAutoNetworks(at offsets: IndexSet) {
