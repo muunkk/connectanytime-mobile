@@ -195,13 +195,36 @@ enum ActivityLog {
 
     private static func save() {
         guard !pending.isEmpty else { return }
-        let lines = read() + pending
+        let value = appending(pending, to: KeychainItem.read(account) ?? "")
         pending = []
-        KeychainItem.save(lines.suffix(maxLines).joined(separator: "\n"), as: account)
+        KeychainItem.save(value, as: account)
+    }
+
+    static func appending(_ entries: [String], to history: String) -> String {
+        // Each pending entry counts once, even if its message contains newlines.
+        let saved = entries.count >= maxLines ? [] : lines(in: history)
+        return (saved + entries).suffix(maxLines).joined(separator: "\n")
     }
 
     static func read() -> [String] {
-        (KeychainItem.read(account) ?? "").split(separator: "\n").map(String.init)
+        lines(in: KeychainItem.read(account) ?? "")
+    }
+
+    static func lines(in history: String) -> [String] {
+        // LF is a single UTF-8 byte. Swift's Character split treats CRLF as
+        // one character, so keep those pairs intact and skip empty fields.
+        var history = history
+        return history.withUTF8 { bytes in
+            var result: [String] = []
+            var start = 0
+            for i in bytes.indices where bytes[i] == 10 {
+                if i > start && bytes[i - 1] == 13 { continue }
+                if i > start { result.append(String(decoding: bytes[start..<i], as: UTF8.self)) }
+                start = i + 1
+            }
+            if start < bytes.count { result.append(String(decoding: bytes[start...], as: UTF8.self)) }
+            return result
+        }
     }
 
     static func clear() { KeychainItem.delete(account) }
