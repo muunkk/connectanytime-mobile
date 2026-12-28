@@ -102,6 +102,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         return cm.allNetworks.mapNotNull { cm.getLinkProperties(it)?.interfaceName }.toSet()
     }
     private fun bindings(): Set<Binding> {
+        if (tethered?.isEmpty() == true) return emptySet()
         val before = upstream()
         val found = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             .filter { it.isUp && !it.isLoopback && !it.isPointToPoint }
