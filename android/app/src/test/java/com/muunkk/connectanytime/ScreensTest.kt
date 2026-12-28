@@ -42,6 +42,35 @@ class ScreensTest {
     private fun status(prefix: String) =
         compose.onNodeWithTag("status").assert(hasContentDescription("$prefix. ", substring = true))
 
+    @Test fun sessionRefreshesLoginOnTicksAndImmediatelyWhenStartedAgain() {
+        val owner = object : androidx.lifecycle.LifecycleOwner {
+            override val lifecycle = androidx.lifecycle.LifecycleRegistry(this)
+        }
+        fun login(hours: Int) {
+            app.store.prefs.edit().putLong("loginAt", System.currentTimeMillis() - hours * 3_600_000L - 30_000).commit()
+        }
+        fun duration(value: String) = compose.onNodeWithTag("sessionTime").assertContentDescriptionEquals("Duration, $value")
+        owner.lifecycle.currentState = androidx.lifecycle.Lifecycle.State.STARTED
+        login(30)
+        compose.setContent {
+            CompositionLocalProvider(androidx.lifecycle.compose.LocalLifecycleOwner provides owner) {
+                ConnectTheme { HomeScreen(app.store, VpnState("Connected", true, true), false, {}, {}, {}, {}) }
+            }
+        }
+        duration("1 day, 6 hours")
+        login(31)
+        compose.mainClock.advanceTimeBy(1_500)
+        duration("1 day, 7 hours")
+        compose.runOnIdle { owner.lifecycle.currentState = androidx.lifecycle.Lifecycle.State.CREATED }
+        login(32)
+        compose.mainClock.advanceTimeBy(1_500)
+        duration("1 day, 7 hours")
+        compose.runOnIdle { owner.lifecycle.currentState = androidx.lifecycle.Lifecycle.State.STARTED }
+        duration("1 day, 8 hours")
+        compose.onNodeWithTag("sessionTime").performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick)
+        compose.onNodeWithTag("sessionTime").assertContentDescriptionEquals("Remaining, 1 day, 15 hours, 59 minutes")
+    }
+
     @Test fun sessionShowsOnlyWhileUpWithAKnownLoginTime() {
         var state by mutableStateOf(VpnState("Connected", busy = true, connected = true))
         compose.setContent { ConnectTheme { HomeScreen(app.store, state, false, {}, {}, {}, {}) } }

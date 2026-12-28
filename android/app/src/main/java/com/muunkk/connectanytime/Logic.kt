@@ -264,6 +264,12 @@ object SessionClock {
     /** The server ends a session this long after the login (its Session-Timeout). */
     const val LIMIT_MS = 72 * 3_600_000L
 
+    /** Round time left up to the next second before dropping seconds for day-long spans. */
+    fun displayMillis(elapsed: Long, remaining: Boolean): Long {
+        val seconds = (if (remaining) LIMIT_MS - elapsed + 999 else elapsed).coerceAtLeast(0) / 1000
+        return if (seconds >= 86_400) seconds / 60 * 60_000 else seconds * 1000
+    }
+
     /** `0:14:07` under a day, so it never reads as a time of day; then `2d 23h 13m`,
      *  leaving out zero parts. */
     fun span(ms: Long): String {
