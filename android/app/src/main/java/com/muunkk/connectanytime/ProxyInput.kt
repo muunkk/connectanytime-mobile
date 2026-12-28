@@ -76,3 +76,22 @@ internal class ProxyInput private constructor(private val socket: Metered) :
         }
     }
 }
+
+// Leave room for a handshake without keeping 16 KiB per direction on quiet tunnels.
+// Forward short reads immediately and grow just once for sustained traffic.
+internal fun InputStream.relayTunnel(output: OutputStream) {
+    if (forwardTunnelPrefix(output)) copyTo(output, 16384)
+}
+
+// Return before allocating the bulk buffer so the small array can be reclaimed.
+private fun InputStream.forwardTunnelPrefix(output: OutputStream): Boolean {
+    val buffer = ByteArray(1024)
+    var fullReads = 0
+    while (fullReads < 8) {
+        val count = read(buffer)
+        if (count < 0) return false
+        output.write(buffer, 0, count)
+        if (count == buffer.size) fullReads++
+    }
+    return true
+}

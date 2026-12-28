@@ -149,6 +149,26 @@ class TetherProxyInputTest {
         } finally { workers.shutdownNow() }
     }
 
+    @Test fun tunnelUsesOneSmallBufferThroughHandshakeThenReusesOneBulkBuffer() {
+        val payload = ByteArray(1024 * 1024 + 17) { (it xor (it shr 12)).toByte() }
+        val buffers = mutableListOf<ByteArray>()
+        val source = object : FilterInputStream(payload.inputStream()) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                buffers.add(b)
+                return super.read(b, off, len)
+            }
+        }
+        val output = ByteArrayOutputStream()
+        var counted = 0
+        ProxyInput.tunnel(source) { counted += it }.relayTunnel(output)
+        assertArrayEquals(payload, output.toByteArray())
+        assertEquals(payload.size, counted)
+        assertEquals(1024, buffers.first().size)
+        assertEquals(16384, buffers.last().size)
+        buffers.take(8).forEach { assertSame(buffers.first(), it) }
+        buffers.drop(8).forEach { assertSame(buffers.last(), it) }
+    }
+
     @Test fun loopbackTunnelForwardsBeforeFinAndKeepsUploadingAfterServerFin() {
         val worker = Executors.newSingleThreadExecutor()
         try {
@@ -170,7 +190,7 @@ class TetherProxyInputTest {
                     server.shutdownOutput()
                     var down = 0
                     val incoming = ProxyInput.tunnel(remote.getInputStream()) { down += it }
-                    incoming.copyTo(local.getOutputStream(), 16384)
+                    incoming.relayTunnel(local.getOutputStream())
                     local.shutdownOutput()
                     assertEquals(42, client.getInputStream().read())
                     assertEquals(-1, client.getInputStream().read())
@@ -207,7 +227,7 @@ class TetherProxyInputTest {
                 input.unread(input.read())
                 assertTrue(ProxyProtocol.http(input).connect)
                 val forwarded = ByteArrayOutputStream()
-                val upload = worker.submit { input.copyTo(forwarded, 16384) }
+                val upload = worker.submit { input.relayTunnel(forwarded) }
                 assertTrue(refill.await(3, TimeUnit.SECONDS))
                 local.close()
                 val failure = assertThrows(ExecutionException::class.java) { upload.get(3, TimeUnit.SECONDS) }
@@ -233,7 +253,7 @@ class TetherProxyInputTest {
                 val out = ByteArrayOutputStream()
                 server.getOutputStream().write(byteArrayOf(1, 2, 3))
                 val download = worker.submit {
-                    if (tunnel) ProxyInput.tunnel(source) { counted += it }.copyTo(out, 16384)
+                    if (tunnel) ProxyInput.tunnel(source) { counted += it }.relayTunnel(out)
                     else {
                         val head = ProxyProtocol.Head("HTTP/1.1 200 OK", listOf("Content-Length" to "32768"))
                         ProxyProtocol.body(ProxyInput(source) { counted += it }, out, head)
@@ -249,7 +269,11 @@ class TetherProxyInputTest {
         } finally { worker.shutdownNow() }
     }
 
-    @Test fun chunkBackpressureStopsRefillsUntilWriteIsCancelled() {
+    @Test fun chunkAndTunnelBackpressureStopRefillsUntilWriteIsCancelled() {
+        for (tunnel in listOf(false, true)) checkBlockedWrite(tunnel)
+    }
+
+    private fun checkBlockedWrite(tunnel: Boolean) {
         val worker = Executors.newSingleThreadExecutor()
         val writing = CountDownLatch(1)
         val cancel = CountDownLatch(1)
@@ -264,8 +288,10 @@ class TetherProxyInputTest {
             val head = ProxyProtocol.Head("HTTP/1.1 200 OK", listOf("Transfer-Encoding" to "chunked"))
             val source = ("4000\r\n" + "a".repeat(16384) + "\r\n0\r\n\r\n").byteInputStream()
             var counted = 0
-            val input = ProxyInput(source) { counted += it }
-            val download = worker.submit { input.body(out, head) }
+            val download = worker.submit {
+                if (tunnel) ProxyInput.tunnel(source) { counted += it }.relayTunnel(out)
+                else ProxyInput(source) { counted += it }.body(out, head)
+            }
             assertTrue(writing.await(3, TimeUnit.SECONDS))
             assertEquals(1024, counted)
             cancel.countDown()
