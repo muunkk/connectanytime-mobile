@@ -353,17 +353,19 @@ final class VPNController: ObservableObject {
 
     /// The tunnel writes it at login, before it reports connected.
     private func readLoginTime() {
-        loginAt = [.connected, .reasserting].contains(status) ? SessionClock.loginAt : nil
+        let next = [.connected, .reasserting].contains(status) ? SessionClock.loginAt : nil
+        if loginAt != next { loginAt = next }
     }
 
     private func statusChanged() {
         guard let m = manager else { return }
         let old = status
-        status = m.connection.status
+        let next = m.connection.status
+        if old != next { status = next }
         readLoginTime()
         // Up again, e.g. by Stay Connected: an earlier drop's error is over. Only as it
         // comes up, so an error about something else (a failed password save) stays.
-        if status == .connected, old != .connected { lastError = nil }
+        if status == .connected, old != .connected, lastError != nil { lastError = nil }
         if status != .connecting, rulesSavePending {
             rulesSavePending = false
             inOrder { await self.applyOnDemand() }
