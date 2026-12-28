@@ -127,8 +127,9 @@ data class TunnelConfig(
      *  ordered, because the order is their priority. */
     fun needsNewInterface(installed: TunnelConfig?) = installed == null ||
         address != installed.address || mask != installed.mask || address6 != installed.address6 ||
-        dns != installed.dns || domains != installed.domains ||
-        includes.toSet() != installed.includes.toSet() || excludes.toSet() != installed.excludes.toSet() ||
+        dns != installed.dns || (domain != installed.domain && domains != installed.domains) ||
+        (includes != installed.includes && includes.toSet() != installed.includes.toSet()) ||
+        (excludes != installed.excludes && excludes.toSet() != installed.excludes.toSet()) ||
         interfaceMtu < installed.interfaceMtu
 
     /** What changed since [previous], for the activity log: field names only, never the
@@ -147,7 +148,7 @@ data class TunnelConfig(
         if (mask != previous.mask) add("netmask changed")
         if (address6 != previous.address6) add("IPv6 address changed")
         list("DNS servers", dns, previous.dns)
-        list("search domains", domains, previous.domains)
+        if (domain != previous.domain) list("search domains", domains, previous.domains)
         if (gateway != previous.gateway) add("server address changed")
         list("split-include routes", includes, previous.includes)
         list("split-exclude routes", excludes, previous.excludes)
