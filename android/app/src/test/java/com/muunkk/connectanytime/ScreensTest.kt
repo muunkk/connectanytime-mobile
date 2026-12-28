@@ -141,6 +141,31 @@ class ScreensTest {
         assertEquals("08:00:00", groups[0].second[0].time)
         assertEquals(null, groups[0].second[1].time)
     }
+    @Test fun netIdEditsUpdateReadinessAndConnectWithLatestAccount() {
+        app.store.prefs.edit().putString("password", "test-presence").commit()
+        var connectedAs: String? = null
+        compose.setContent {
+            ConnectTheme { HomeScreen(app.store, VpnState(), false, { connectedAs = app.store.user }, {}, {}, {}) }
+        }
+        val netId = compose.onNode(hasSetTextAction() and hasText("NetID"))
+        val primary = compose.onNodeWithTag("primary")
+        fun checkStatus(detail: Int) = compose.onNodeWithTag("status")
+            .assert(hasContentDescription(app.getString(detail), substring = true))
+
+        checkStatus(R.string.status_setup)
+        netId.performScrollTo().performTextInput("ab")
+        checkStatus(R.string.status_idle)
+        netId.performTextInput("123")
+        assertEquals("ab123", app.store.user)
+        primary.performScrollTo().assertIsEnabled().performClick()
+        assertEquals("ab123", connectedAs)
+
+        netId.performScrollTo().performTextReplacement("   ")
+        checkStatus(R.string.status_setup)
+        assertEquals("", app.store.user)
+        primary.performScrollTo().assertIsEnabled().performClick()
+        compose.onNodeWithText(app.getString(R.string.missing_user)).assertExists()
+    }
     @Test fun accountValidationAndPasswordVisibility() {
         home()
         compose.onNodeWithTag("primary").performClick()
