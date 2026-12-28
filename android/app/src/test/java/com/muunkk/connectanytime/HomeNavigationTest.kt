@@ -3,6 +3,7 @@ package com.muunkk.connectanytime
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ApplicationProvider
+import java.io.File
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -19,6 +20,19 @@ class HomeNavigationTest {
     @Before fun reset() {
         app.store.prefs.edit().clear().putBoolean("autoUpdate", false)
             .putBoolean("shareWithTether", true).commit()
+    }
+
+    @Test fun activityLoadsPersistedHistoryOnlyWhenOpened() {
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            compose.waitForIdle()
+            // A snapshot taken during application or home startup would miss this entry.
+            File(app.filesDir, "activity.txt").writeText("01-02 03:04:05 previous entry")
+            compose.onNodeWithText(app.getString(R.string.activity)).performScrollTo().performClick()
+            compose.onNodeWithText("previous entry", substring = true).assertExists()
+        } finally {
+            activity.pause().stop().destroy()
+        }
     }
 
     @Test fun homeNetworkDraftSurvivesActivityRoundTrip() {
