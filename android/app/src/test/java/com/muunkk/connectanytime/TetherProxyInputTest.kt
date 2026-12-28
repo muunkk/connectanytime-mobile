@@ -132,7 +132,7 @@ class TetherProxyInputTest {
                     server.getOutputStream().write(42)
                     server.shutdownOutput()
                     var down = 0
-                    val incoming = ProxyInput(remote.getInputStream(), parse = false) { down += it }
+                    val incoming = ProxyInput.tunnel(remote.getInputStream()) { down += it }
                     incoming.copyTo(local.getOutputStream(), 16384)
                     local.shutdownOutput()
                     assertEquals(42, client.getInputStream().read())
@@ -181,10 +181,72 @@ class TetherProxyInputTest {
         } finally { worker.shutdownNow() }
     }
 
+    @Test fun tunnelAndFixedDownloadsForwardShortReadsBeforeCancellation() {
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            for (tunnel in listOf(true, false)) socketPair { server, remote ->
+                val waiting = CountDownLatch(1)
+                var counted = 0
+                val source = object : FilterInputStream(remote.getInputStream()) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (counted == 3) waiting.countDown()
+                        return super.read(b, off, len)
+                    }
+                }
+                val out = ByteArrayOutputStream()
+                server.getOutputStream().write(byteArrayOf(1, 2, 3))
+                val download = worker.submit {
+                    if (tunnel) ProxyInput.tunnel(source) { counted += it }.copyTo(out, 16384)
+                    else {
+                        val head = ProxyProtocol.Head("HTTP/1.1 200 OK", listOf("Content-Length" to "32768"))
+                        ProxyProtocol.body(ProxyInput(source) { counted += it }, out, head)
+                    }
+                }
+                assertTrue(waiting.await(3, TimeUnit.SECONDS))
+                assertArrayEquals(byteArrayOf(1, 2, 3), out.toByteArray())
+                remote.close()
+                val failure = assertThrows(ExecutionException::class.java) { download.get(3, TimeUnit.SECONDS) }
+                assertTrue(failure.cause is SocketException)
+                assertEquals(3, counted)
+            }
+        } finally { worker.shutdownNow() }
+    }
+
+    @Test fun chunkBackpressureStopsRefillsUntilWriteIsCancelled() {
+        val worker = Executors.newSingleThreadExecutor()
+        val writing = CountDownLatch(1)
+        val cancel = CountDownLatch(1)
+        val out = object : ByteArrayOutputStream() {
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                writing.countDown()
+                check(cancel.await(5, TimeUnit.SECONDS))
+                throw SocketException("closed")
+            }
+        }
+        try {
+            val head = ProxyProtocol.Head("HTTP/1.1 200 OK", listOf("Transfer-Encoding" to "chunked"))
+            val source = ("4000\r\n" + "a".repeat(16384) + "\r\n0\r\n\r\n").byteInputStream()
+            var counted = 0
+            val input = ProxyInput(source) { counted += it }
+            val download = worker.submit { input.body(out, head) }
+            assertTrue(writing.await(3, TimeUnit.SECONDS))
+            assertEquals(1024, counted)
+            cancel.countDown()
+            val failure = assertThrows(ExecutionException::class.java) { download.get(3, TimeUnit.SECONDS) }
+            assertTrue(failure.cause is SocketException)
+            assertEquals(1024, counted)
+        } finally {
+            cancel.countDown()
+            worker.shutdownNow()
+        }
+    }
+
     @Test fun onlyProtocolParsingReadsAheadAndItsBufferIsBounded() {
         for (parse in listOf(true, false)) {
             var counted = 0
-            val input = ProxyInput(ByteArray(8192).inputStream(), parse) { counted += it }
+            val source = ByteArray(8192).inputStream()
+            val input = if (parse) ProxyInput(source) { counted += it }
+                else ProxyInput.tunnel(source) { counted += it }
             assertEquals(0, input.read())
             assertEquals(if (parse) 1024 else 1, counted)
         }

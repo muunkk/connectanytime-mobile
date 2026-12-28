@@ -7,11 +7,15 @@ import java.io.PushbackInputStream
 import java.util.function.IntConsumer
 
 /** Keep read-ahead, protocol detection and body forwarding on the same stream. */
-internal class ProxyInput private constructor(private val socket: Metered, parse: Boolean) :
-    PushbackInputStream(if (parse) socket.buffered(1024) else socket, 1) {
+internal class ProxyInput private constructor(private val socket: Metered) :
+    PushbackInputStream(socket.buffered(1024), 1) {
 
-    constructor(source: InputStream, parse: Boolean = true, onRead: IntConsumer) :
-        this(Metered(source, onRead), parse)
+    constructor(source: InputStream, onRead: IntConsumer) : this(Metered(source, onRead))
+
+    companion object {
+        // Raw CONNECT/SOCKS downloads never parse headers or need pushback.
+        fun tunnel(source: InputStream, onRead: IntConsumer): InputStream = Metered(source, onRead)
+    }
 
     // Count below the buffer so read-ahead counts once. Drain before *every*
     // socket read, including bulk reads that bypass the input buffer.

@@ -289,7 +289,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         }
         @Synchronized fun register(socket: Socket) { if (ended) { socket.close(); throw ProxyFailure() }; sockets.add(socket) }
         /** Counts what's read: from the client is upload, from the remote end download. */
-        private fun input(socket: Socket, up: Boolean, parse: Boolean = true) = ProxyInput(socket.getInputStream(), parse) { n ->
+        private fun traffic(up: Boolean, n: Int) {
             val now = System.nanoTime()
             activity = now
             meter.traffic(link, device, up, n, now)
@@ -297,7 +297,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         fun run() {
             var socks = false; var tunnel = false; var replied = false
             try {
-                val input = input(client, up = true)
+                val input = ProxyInput(client.getInputStream()) { traffic(true, it) }
                 val first = input.read(); if (first < 0) return
                 socks = first == 5
                 val http: ProxyProtocol.Http?
@@ -324,9 +324,10 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                         uploadProxyRequest(input, remote, if (tunnel) null else http!!.head)
                     } catch (_: Exception) { close() } finally { uploadDone.countDown() }
                 }
-                val incoming = input(remote, up = false, parse = !tunnel)
-                if (tunnel) incoming.copyTo(client.getOutputStream(), 16384)
-                else {
+                if (tunnel) {
+                    ProxyInput.tunnel(remote.getInputStream()) { traffic(false, it) }.copyTo(client.getOutputStream(), 16384)
+                } else {
+                    val incoming = ProxyInput(remote.getInputStream()) { traffic(false, it) }
                     var response: ProxyProtocol.Head
                     do {
                         response = ProxyProtocol.head(incoming)
@@ -337,7 +338,8 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                     } while (code in 100..199)
                     val code = response.first.substring(9, 12).toInt()
                     if (!http!!.head.first.startsWith("HEAD ") && code != 204 && code != 304) {
-                        if (response.chunked() || response.length() != null) incoming.body(client.getOutputStream(), response)
+                        if (response.chunked()) incoming.body(client.getOutputStream(), response)
+                        else if (response.length() != null) ProxyProtocol.body(incoming, client.getOutputStream(), response)
                         else incoming.copyTo(client.getOutputStream(), 16384)
                     }
                 }
