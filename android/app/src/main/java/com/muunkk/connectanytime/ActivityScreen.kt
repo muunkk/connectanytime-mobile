@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -100,13 +99,20 @@ fun ActivityScreen(log: ActivityLog, onBack: () -> Unit, onShare: (List<String>)
         }
         // At large font sizes the time sits above its line instead of in a column.
         val stacked = LocalDensity.current.fontScale >= 1.5f
+        val firstKey = rememberFirstActivityKey(log, lines)
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp)) {
+            var next = firstKey + lines.size
             groups.forEachIndexed { g, (day, entries) ->
-                if (day != null) item(key = "day$g") {
+                val newest = next - 1
+                next -= entries.size
+                // Keep the first slot pinned to the live edge, even across midnight.
+                if (day != null) item(key = if (g == 0) "top" else "day$newest") {
                     Text(dayLabel(day), style = MaterialTheme.typography.titleSmallEmphasized, color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(top = if (g == 0) 8.dp else 20.dp, bottom = 6.dp).semantics { heading() })
                 }
-                items(entries) { line -> Entry(line, stacked) }
+                items(entries.size, key = { index ->
+                    if (day == null && index == 0) "top" else newest - index
+                }) { index -> Entry(entries[index], stacked) }
             }
         }
     }
