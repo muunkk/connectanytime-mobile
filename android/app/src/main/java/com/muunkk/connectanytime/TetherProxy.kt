@@ -47,15 +47,17 @@ sealed interface TetherShare {
 
 // Meter socket reads below the buffer so read-ahead counts once, even across the
 // handoff from parsing to body or tunnel forwarding. Keep using this same stream.
-internal inline fun proxyInput(source: InputStream, crossinline onRead: (Int) -> Unit): InputStream {
-    return object : FilterInputStream(source) {
+internal inline fun proxyInput(source: InputStream, parse: Boolean = true, crossinline onRead: (Int) -> Unit): InputStream {
+    val metered = object : FilterInputStream(source) {
         override fun read(): Int = super.read().also { if (it >= 0) onRead(1) }
         override fun read(b: ByteArray, off: Int, len: Int): Int =
             `in`.read(b, off, len).also { if (it > 0) onRead(it) }
 
         // Let the buffer return a short read immediately without probing the socket for more.
         override fun available() = 0
-    }.buffered()
+    }
+    // Bound read-ahead for small requests. Tunnel downloads never parse a header.
+    return if (parse) metered.buffered(2048) else metered
 }
 
 /** One controller per service, serialized reconciliation; accepted sockets belong to a binding. */
@@ -304,7 +306,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         }
         @Synchronized fun register(socket: Socket) { if (ended) { socket.close(); throw ProxyFailure() }; sockets.add(socket) }
         /** Counts what's read: from the client is upload, from the remote end download. */
-        private fun input(socket: Socket, up: Boolean): InputStream = proxyInput(socket.getInputStream()) { n ->
+        private fun input(socket: Socket, up: Boolean, parse: Boolean = true): InputStream = proxyInput(socket.getInputStream(), parse) { n ->
             val now = System.nanoTime()
             activity = now
             meter.traffic(link, device, up, n, now)
@@ -339,7 +341,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                         uploadProxyRequest(input, remote, if (tunnel) null else http!!.head)
                     } catch (_: Exception) { close() } finally { uploadDone.countDown() }
                 }
-                val incoming = input(remote, up = false)
+                val incoming = input(remote, up = false, parse = !tunnel)
                 if (tunnel) incoming.copyTo(client.getOutputStream(), 16384)
                 else {
                     var response: ProxyProtocol.Head

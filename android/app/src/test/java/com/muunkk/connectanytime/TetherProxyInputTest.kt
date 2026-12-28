@@ -1,9 +1,14 @@
 package com.muunkk.connectanytime
 
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.EOFException
 import java.io.PushbackInputStream
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -33,6 +38,66 @@ class TetherProxyInputTest {
             assertTrue(remote.halfClosed)
             assertArrayEquals(payload, forwarded.toByteArray())
             assertEquals(prefix.size + payload.size, reads.sum())
+        }
+    }
+
+    private fun socketPair(block: (Socket, Socket) -> Unit) {
+        val loopback = InetAddress.getLoopbackAddress()
+        ServerSocket(0, 1, loopback).use { listener ->
+            Socket(loopback, listener.localPort).use { peer ->
+                listener.accept().use { proxy ->
+                    peer.soTimeout = 5000
+                    proxy.soTimeout = 5000
+                    block(peer, proxy)
+                }
+            }
+        }
+    }
+
+    @Test fun loopbackTunnelForwardsBeforeFinAndKeepsUploadingAfterServerFin() {
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            socketPair { client, local ->
+                socketPair { server, remote ->
+                    val header = "CONNECT example.org:443 HTTP/1.1\r\n\r\n".toByteArray()
+                    val first = byteArrayOf(22, 3, 1)
+                    client.getOutputStream().write(header + first)
+                    var up = 0
+                    val input = PushbackInputStream(proxyInput(local.getInputStream()) { up += it })
+                    input.unread(input.read())
+                    assertTrue(ProxyProtocol.http(input).connect)
+                    val upload = worker.submit { uploadProxyRequest(input, remote, null) }
+
+                    // Neither peer sends more until these bytes arrive.
+                    val received = DataInputStream(server.getInputStream())
+                    assertArrayEquals(first, ByteArray(first.size).also { received.readFully(it) })
+                    server.getOutputStream().write(42)
+                    server.shutdownOutput()
+                    var down = 0
+                    val incoming = proxyInput(remote.getInputStream(), parse = false) { down += it }
+                    incoming.copyTo(local.getOutputStream(), 16384)
+                    local.shutdownOutput()
+                    assertEquals(42, client.getInputStream().read())
+                    assertEquals(-1, client.getInputStream().read())
+                    assertEquals(1, down)
+
+                    val tail = ByteArray(32769) { it.toByte() }
+                    client.getOutputStream().write(tail)
+                    client.shutdownOutput()
+                    assertArrayEquals(tail, received.readBytes())
+                    upload.get(5, TimeUnit.SECONDS)
+                    assertEquals(header.size + first.size + tail.size, up)
+                }
+            }
+        } finally { worker.shutdownNow() }
+    }
+
+    @Test fun onlyProtocolParsingReadsAheadAndItsBufferIsBounded() {
+        for (parse in listOf(true, false)) {
+            var counted = 0
+            val input = proxyInput(ByteArray(8192).inputStream(), parse) { counted += it }
+            assertEquals(0, input.read())
+            assertEquals(if (parse) 2048 else 1, counted)
         }
     }
 
