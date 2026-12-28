@@ -407,6 +407,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return (true, false)
             }
             guard current else { return timer.cancel() } // ocb_connect returned
+            if !aborted && !late {
+                // A login that started sending secrets or was stopped can't return to idle.
+                // Skip further short checks, then keep retrying cancellation once a second.
+                timer.schedule(deadline: start + 180, repeating: 1)
+            }
             if aborted, !logged {
                 self.log("The VPN server didn't answer within 20 s")
                 logged = true
