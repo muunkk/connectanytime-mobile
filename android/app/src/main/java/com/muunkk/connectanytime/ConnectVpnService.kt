@@ -27,6 +27,7 @@ class ConnectVpnService : VpnService() {
     @Volatile private var logout = false
     @Volatile private var manualRequested = false
     private var launched = false // on Android's main thread only
+    private var startRefused = false // main thread only
     private val native = NativeBridge()
     private val app get() = application as ConnectApp
     private val store get() = app.store
@@ -118,6 +119,7 @@ class ConnectVpnService : VpnService() {
         finished = false
         if (manual) store.disconnected = false
         val refusal = StartRule.refusal(manual, store.hasSession, store.disconnected)
+        startRefused = refusal != null
         if (refusal != null) {
             RefusedStarts(this, store, app.log).note()
             ConnectApp.mutableState.value = VpnState(error = refusal)
@@ -536,7 +538,7 @@ class ConnectVpnService : VpnService() {
         log(getString(R.string.applied_settings))
         return replacement
     }
-    private fun requestStop(logOut: Boolean) {
+    private fun requestStop(logOut: Boolean, finishRun: Boolean = true) {
         synchronized(sessionLock) {
             stopping = true
             logout = logout || logOut
@@ -546,7 +548,7 @@ class ConnectVpnService : VpnService() {
         tetherProxy?.state(false, false)
         // When the queue is idle (between connections), no native run will
         // deliver connectionEnded. Cancel the scheduled rejoin and finish here.
-        queue.execute { if (session == 0L) finish(null) }
+        if (finishRun) queue.execute { if (session == 0L) finish(null) }
     }
     private fun finish(error: String?) {
         if (finished) return
@@ -593,7 +595,8 @@ class ConnectVpnService : VpnService() {
     override fun onRevoke() { requestStop(false); super.onRevoke() }
     override fun onDestroy() {
         destroyed = true
-        if (!queue.isShutdown) requestStop(false)
+        // A refused start has no run to finish. Keep its error and avoid logging a fictitious stop.
+        if (!queue.isShutdown) requestStop(false, finishRun = !startRefused)
         // Don't free native state here: the blocking call must return first.
         if (!queue.isShutdown) queue.execute { if (session == 0L) { deadlines.shutdown(); queue.shutdown() } }
         super.onDestroy()
