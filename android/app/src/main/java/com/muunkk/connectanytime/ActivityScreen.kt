@@ -33,8 +33,19 @@ data class LogLine(val day: String?, val time: String?, val text: String)
 
 private val stamp = Regex("""^(\d\d-\d\d) (\d\d:\d\d:\d\d) (.*)$""")
 
+private val lineBreaks = charArrayOf('\n', '\r', '\u000B', '\u000C', '\u0085', '\u2028', '\u2029')
+
+private fun String.twoDigitsAt(i: Int) = this[i] in '0'..'9' && this[i + 1] in '0'..'9'
+
+// Leave Unicode digits and line endings (including a final newline) to the platform regex.
+private fun String.hasSimpleStamp(): Boolean =
+    length >= 15 && twoDigitsAt(0) && this[2] == '-' && twoDigitsAt(3) && this[5] == ' ' &&
+        twoDigitsAt(6) && this[8] == ':' && twoDigitsAt(9) && this[11] == ':' && twoDigitsAt(12) && this[14] == ' ' &&
+        lineBreaks.none { indexOf(it, 15) >= 0 }
+
 fun parseLogLine(line: String): LogLine =
-    stamp.find(line)?.destructured?.let { (day, time, text) -> LogLine(day, time, text) } ?: LogLine(null, null, line)
+    if (line.hasSimpleStamp()) LogLine(line.substring(0, 5), line.substring(6, 14), line.substring(15))
+    else stamp.find(line)?.destructured?.let { (day, time, text) -> LogLine(day, time, text) } ?: LogLine(null, null, line)
 
 /** Newest first, grouped by day; lines without a stamp stay with the day above them. */
 fun groupLogLines(lines: List<String>): List<Pair<String?, List<LogLine>>> {
