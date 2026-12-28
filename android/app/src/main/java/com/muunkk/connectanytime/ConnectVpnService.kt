@@ -16,6 +16,14 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
+// API 33+ Builder replaces a route at its original position for the same destination.
+// Keep the first exact spelling per list. Exclusions must still override inclusions.
+internal fun parseRoutes(raw: List<String>): List<Prefix> {
+    if (Build.VERSION.SDK_INT < 33 || raw.size < 2) return raw.map(Prefix::parse)
+    val seen = HashSet<String>()
+    return raw.mapNotNull { if (seen.add(it)) Prefix.parse(it) else null }
+}
+
 class ConnectVpnService : VpnService() {
     private val queue = Executors.newSingleThreadScheduledExecutor()
     // Deadline timers cannot use queue: it blocks waiting for Duo or TLS.
@@ -604,12 +612,4 @@ class ConnectVpnService : VpnService() {
         const val AUTOMATIC = "com.muunkk.connectanytime.AUTOMATIC"
         const val ARM = "com.muunkk.connectanytime.ARM"
     }
-}
-
-// API 33+ Builder replaces a route at its original position for the same destination.
-// Keep the first exact spelling per list. Exclusions must still override inclusions.
-internal fun parseRoutes(raw: List<String>): List<Prefix> {
-    if (Build.VERSION.SDK_INT < 33 || raw.size < 2) return raw.map(Prefix::parse)
-    val seen = HashSet<String>()
-    return raw.mapNotNull { if (seen.add(it)) Prefix.parse(it) else null }
 }
