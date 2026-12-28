@@ -10,6 +10,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// use `queue`: that's blocked while logging in (waiting for Duo).
     private let sessionLock = NSLock()
     private var _stopping = false
+    /// The single retry wait on `queue`, under sessionLock.
+    private var _retryWait: DispatchSemaphore?
     /// The rejoin under way, so a timer can abort it if it hangs (under sessionLock).
     private var _resumeToken: UUID?
     /// Likewise the login under way (see connectWithDeadline), and whether it ran out of time.
@@ -218,6 +220,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         log("Stopping (\(Self.describe(reason))\(logOut ? "" : ", keeping the session"))")
         sessionLock.withLock {
             _stopping = true
+            _retryWait?.signal()
             if let s = session { logOut ? ocb_cancel(s) : ocb_detach(s) }
             RunMarker.clear() // under the lock, so startTunnel can't set it again after
         }
@@ -426,10 +429,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Waits, returning early (false) if the tunnel is stopping.
     private func sleepUnlessStopping(_ seconds: Double) -> Bool {
         let until = ContinuousClock.now + .seconds(seconds)
-        while ContinuousClock.now < until {
-            if stopping { return false }
-            Thread.sleep(forTimeInterval: 0.25)
+        let wait = DispatchSemaphore(value: 0)
+        // Register before checking stopping so a concurrent stop can't be missed.
+        sessionLock.withLock { _retryWait = wait }
+        defer { sessionLock.withLock { _retryWait = nil } }
+        if stopping { return false }
+
+        // A dispatch timeout pauses during device sleep. Keep the continuous
+        // deadline and let either it or stopTunnel wake this synchronous queue.
+        let timer = Task.detached {
+            try await ContinuousClock().sleep(until: until, tolerance: .zero)
+            wait.signal()
         }
+        wait.wait()
+        timer.cancel()
         return !stopping
     }
 
