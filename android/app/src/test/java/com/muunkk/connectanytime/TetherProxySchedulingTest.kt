@@ -1,5 +1,6 @@
 package com.muunkk.connectanytime
 
+import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -151,6 +152,43 @@ class TetherProxySchedulingTest {
             replacement.state(true, false)
             replacement.drain()
             assertEquals(TetherShare.Active(0, TetherShare.Link.Waiting), ConnectApp.tetherShare.value)
+        }
+    }
+
+    @Test fun vpnWatchdogRecoversSuppressedEnableWithoutAnotherProxyEvent() {
+        val app = ApplicationProvider.getApplicationContext<ConnectApp>()
+        app.store.shareWithTether = false
+        app.store.shareOverHotspot = false
+        val service = Robolectric.buildService(ConnectVpnService::class.java).get()
+        val tick = ConnectVpnService::class.java.getDeclaredMethod("checkReconnect").apply { isAccessible = true }
+        val binding = TetherProxy.Binding("usb0", TetherLink.Usb, InetAddress.getByName("127.0.0.1"), 24)
+        TetherProxy(service, app, 0) { setOf(binding) }.use { proxy ->
+            ConnectVpnService::class.java.getDeclaredField("tetherProxy").apply { isAccessible = true }.set(service, proxy)
+            proxy.state(true, false)
+            proxy.drain()
+            tick.invoke(service)
+            proxy.drain()
+            assertNull(proxy.field("rescan"))
+
+            val listener = proxy.field("prefsListener") as SharedPreferences.OnSharedPreferenceChangeListener
+            app.store.prefs.unregisterOnSharedPreferenceChangeListener(listener)
+            app.store.shareWithTether = true
+            proxy.drain()
+            assertNull(proxy.field("rescan"))
+            assertEquals(TetherShare.Off, ConnectApp.tetherShare.value)
+
+            tick.invoke(service)
+            proxy.drain()
+            val resumed = proxy.field("rescan") as ScheduledFuture<*>
+            assertEquals(TetherShare.Active(0, TetherShare.Link.Sharing("127.0.0.1")), ConnectApp.tetherShare.value)
+            tick.invoke(service)
+            proxy.drain()
+            assertSame(resumed, proxy.field("rescan"))
+
+            proxy.close()
+            tick.invoke(service)
+            assertTrue(resumed.isCancelled)
+            assertNull(proxy.field("rescan"))
         }
     }
 

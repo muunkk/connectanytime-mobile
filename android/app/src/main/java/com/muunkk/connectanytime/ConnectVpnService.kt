@@ -461,6 +461,7 @@ class ConnectVpnService : VpnService() {
         lastAwake = now
         lastElapsed = elapsed
         accountDown(now)
+        if (!stopping) tetherProxy?.recoverMissedEnable()
         if (!down || !online || stopping || givingUp) return
         if (downOnline >= 1_800_000) {
             givingUp = true

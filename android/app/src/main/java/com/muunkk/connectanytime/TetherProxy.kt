@@ -50,7 +50,7 @@ sealed interface TetherShare {
 internal class TetherProxy(private val service: ConnectVpnService, private val app: ConnectApp, private val port: Int = 1080,
     private val bindingSource: (() -> Set<Binding>)? = null) : AutoCloseable {
     private val timer = Executors.newSingleThreadScheduledExecutor()
-    private var rescan: ScheduledFuture<*>? = null
+    @Volatile private var rescan: ScheduledFuture<*>? = null
     private val workers = ThreadPoolExecutor(0, 512, 30, TimeUnit.SECONDS, SynchronousQueue())
     private val listeners = mutableMapOf<Binding, Listener>()
     private val sessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Session>()
@@ -95,6 +95,14 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     fun state(connected: Boolean, reconnecting: Boolean) {
         this.connected = connected; this.reconnecting = reconnecting
         if (!closed.get()) runCatching { timer.execute { reconcile() } }
+    }
+    // The VPN watchdog only reads the timer handle. Keep preference and shutdown
+    // failures local so they cannot stop the service's reconnect checks.
+    fun recoverMissedEnable() {
+        if (closed.get() || rescan?.isDone == false) return
+        runCatching {
+            if (app.store.sharing) timer.execute { reconcile() }
+        }
     }
     internal data class Binding(val name: String, val link: TetherLink, val address: InetAddress, val prefix: Int)
     /** Interfaces of the phone's own networks. Throws if unreadable: then nothing is shared. */
