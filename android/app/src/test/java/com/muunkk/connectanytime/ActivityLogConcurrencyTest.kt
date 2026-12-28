@@ -105,6 +105,41 @@ class ActivityLogConcurrencyTest {
         assertEquals(listOf("later"), saved.last())
     }
 
+    @Test fun firstObserverDuringWriteCanFlushInlineOnAddAndClear() {
+        val log = blockedLog()
+        val registered = CountDownLatch(1)
+        val flushing = CountDownLatch(1)
+        val observed = mutableListOf<List<String>>()
+        val observer = pool.submit {
+            runBlocking {
+                launch(Dispatchers.Unconfined) {
+                    log.state.take(3).collect { lines ->
+                        observed.add(lines.map { it.substringAfterLast(' ') })
+                        if (observed.size > 1) {
+                            flushing.countDown()
+                            log.flush()
+                        }
+                    }
+                }
+                registered.countDown()
+            }
+        }
+        assertTrue(registered.await(5, SECONDS))
+        val adding = pool.submit { log.add("second") }
+        assertTrue(flushing.await(5, SECONDS))
+        assertFalse(adding.isDone)
+        val clearing = pool.submit { log.clear() }
+        release.countDown()
+        adding.get(5, SECONDS)
+        clearing.get(5, SECONDS)
+        observer.get(5, SECONDS)
+
+        val expected = listOf(listOf("first"), listOf("first", "second"), emptyList())
+        assertEquals(expected, observed)
+        assertEquals(expected, saved)
+        assertTrue(log.state.value.isEmpty())
+    }
+
     @Test fun inlineObserverCanWaitForConcurrentFlushAndFlushAgain() = runBlocking {
         val log = ActivityLog(ApplicationProvider.getApplicationContext<ConnectApp>()) { _, snapshot ->
             saved.add(snapshot)
