@@ -24,11 +24,13 @@ object Notices {
     const val CONFIRM_INSTALL = 4
     fun channels(c: Context) {
         val manager = c.getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel("vpn", c.getString(R.string.vpn_channel), NotificationManager.IMPORTANCE_LOW))
-        manager.createNotificationChannel(NotificationChannel("session-ended", c.getString(R.string.session_ended), NotificationManager.IMPORTANCE_DEFAULT))
-        manager.createNotificationChannel(NotificationChannel("updates", c.getString(R.string.updates_channel), NotificationManager.IMPORTANCE_LOW))
-        // Waiting on you, so it makes a sound, unlike the "updated" note.
-        manager.createNotificationChannel(NotificationChannel("update-confirm", c.getString(R.string.update_confirm_channel), NotificationManager.IMPORTANCE_DEFAULT))
+        manager.createNotificationChannels(listOf(
+            NotificationChannel("vpn", c.getString(R.string.vpn_channel), NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel("session-ended", c.getString(R.string.session_ended), NotificationManager.IMPORTANCE_DEFAULT),
+            NotificationChannel("updates", c.getString(R.string.updates_channel), NotificationManager.IMPORTANCE_LOW),
+            // Waiting on you, so it makes a sound, unlike the "updated" note.
+            NotificationChannel("update-confirm", c.getString(R.string.update_confirm_channel), NotificationManager.IMPORTANCE_DEFAULT),
+        ))
     }
     // Service status strings are internal protocol values; localize at display boundaries.
     fun status(c: Context, value: String): String = c.getString(when {
