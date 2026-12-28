@@ -7,7 +7,6 @@ import android.provider.Settings
 import androidx.compose.animation.*
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateIntAsState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,6 +19,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.autofill.ContentType
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -238,7 +239,16 @@ private fun StatusBadge(phase: Phase, look: Look) {
     }
     val morph = remember(from, to) { Morph(from, to) }
     val badge by animateColorAsState(look.badge, MaterialTheme.motionScheme.defaultEffectsSpec(), label = "badge")
-    Box(Modifier.size(size).testTag("badge").background(badge, MorphShape(morph, progress.value)), contentAlignment = Alignment.Center) {
+    // The effect can reset progress before the new morph is composed. Keep the outgoing
+    // morph at its last position for that draw, including when interrupted mid-spring.
+    val outgoingProgress = if (target !== to) progress.value else null
+    // Read animation ticks outside composition and retain background's shape semantics.
+    Box(Modifier.size(size).testTag("badge")
+        .semantics { shape = MorphShape(morph, outgoingProgress ?: progress.value) }
+        .drawBehind {
+            val outline = MorphShape(morph, outgoingProgress ?: progress.value).createOutline(this.size, layoutDirection, this)
+            drawOutline(outline, badge)
+        }, contentAlignment = Alignment.Center) {
         Icon(painterResource(when (phase) {
             Phase.Connected -> R.drawable.ic_shield_check
             Phase.Failed -> R.drawable.ic_error

@@ -6,10 +6,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -107,6 +109,19 @@ class ScreensTest {
 
         state = VpnState(error = StartRule.REFUSAL)
         status("VPN session ended")
+    }
+    @Test fun badgeKeepsSizeAndShapeSemanticsAcrossInterruptedMorphs() {
+        var state by mutableStateOf(VpnState())
+        compose.setContent { ConnectTheme { HomeScreen(app.store, state, false, {}, {}, {}, {}) } }
+        compose.waitForIdle()
+        compose.mainClock.autoAdvance = false
+        for (next in listOf(VpnState("Connected", busy = true, connected = true), VpnState(error = "Failed"), VpnState())) {
+            state = next
+            compose.mainClock.advanceTimeBy(96)
+            compose.onNodeWithTag("badge").assertWidthIsEqualTo(88.dp).assertHeightIsEqualTo(88.dp)
+                .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Shape))
+                .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.ContentDescription))
+        }
     }
     @Test fun reducedMotionUsesStaticBadge() {
         Settings.Global.putFloat(app.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
