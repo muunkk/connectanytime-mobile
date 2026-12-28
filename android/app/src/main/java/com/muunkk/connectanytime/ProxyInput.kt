@@ -1,0 +1,74 @@
+package com.muunkk.connectanytime
+
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.PushbackInputStream
+import java.util.function.IntConsumer
+
+/** Keep read-ahead, protocol detection and body forwarding on the same stream. */
+internal class ProxyInput private constructor(private val socket: Metered, parse: Boolean) :
+    PushbackInputStream(if (parse) socket.buffered(1024) else socket, 1) {
+
+    constructor(source: InputStream, parse: Boolean = true, onRead: IntConsumer) :
+        this(Metered(source, onRead), parse)
+
+    // Count below the buffer so read-ahead counts once. Drain before *every*
+    // socket read, including bulk reads that bypass the input buffer.
+    private class Metered(source: InputStream, val onRead: IntConsumer) : FilterInputStream(source) {
+        var pending: ChunkOutput? = null
+
+        override fun read(): Int {
+            pending?.drain()
+            return super.read().also { if (it >= 0) onRead.accept(1) }
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            pending?.drain()
+            return `in`.read(b, off, len).also { if (it > 0) onRead.accept(it) }
+        }
+
+        // Return a short read immediately without probing the socket for more.
+        override fun available() = 0
+    }
+
+    fun body(output: OutputStream, head: ProxyProtocol.Head) {
+        if (!head.chunked()) return ProxyProtocol.body(this, output, head)
+        val chunks = ChunkOutput(output)
+        socket.pending = chunks
+        try {
+            ProxyProtocol.body(this, chunks, head)
+        } finally {
+            socket.pending = null
+            // Also forward the accepted prefix if framing fails between socket reads.
+            chunks.drain()
+        }
+    }
+
+    // Protocol-level flushes between chunk parts can wait until the next socket
+    // read. Never wait for another packet to fill this buffer.
+    private class ChunkOutput(private val socket: OutputStream) : OutputStream() {
+        private val buffer = ByteArray(1024)
+        private var used = 0
+
+        override fun write(b: Int) {
+            if (used == buffer.size) drain()
+            buffer[used++] = b.toByte()
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (len > buffer.size - used) drain()
+            if (len >= buffer.size) return socket.write(b, off, len)
+            b.copyInto(buffer, used, off, off + len)
+            used += len
+        }
+
+        fun drain() {
+            if (used == 0) return
+            val size = used
+            used = 0 // A failed socket write may have sent a prefix. Never retry it.
+            socket.write(buffer, 0, size)
+            socket.flush()
+        }
+    }
+}

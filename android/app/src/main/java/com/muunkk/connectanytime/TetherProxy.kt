@@ -10,8 +10,6 @@ import android.net.DnsResolver
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.CancellationSignal
-import java.io.FilterInputStream
-import java.io.InputStream
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -43,21 +41,6 @@ sealed interface TetherShare {
         /** [prefix]: the link's subnet, for Automatic setup's overlap warning. */
         data class Sharing(val address: String, val prefix: Int = 24) : Link
     }
-}
-
-// Meter socket reads below the buffer so read-ahead counts once, even across the
-// handoff from parsing to body or tunnel forwarding. Keep using this same stream.
-internal inline fun proxyInput(source: InputStream, parse: Boolean = true, crossinline onRead: (Int) -> Unit): InputStream {
-    val metered = object : FilterInputStream(source) {
-        override fun read(): Int = super.read().also { if (it >= 0) onRead(1) }
-        override fun read(b: ByteArray, off: Int, len: Int): Int =
-            `in`.read(b, off, len).also { if (it > 0) onRead(it) }
-
-        // Let the buffer return a short read immediately without probing the socket for more.
-        override fun available() = 0
-    }
-    // Bound read-ahead for small requests. Tunnel downloads never parse a header.
-    return if (parse) metered.buffered(1024) else metered
 }
 
 /** One controller per service, serialized reconciliation; accepted sockets belong to a binding. */
@@ -306,7 +289,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         }
         @Synchronized fun register(socket: Socket) { if (ended) { socket.close(); throw ProxyFailure() }; sockets.add(socket) }
         /** Counts what's read: from the client is upload, from the remote end download. */
-        private fun input(socket: Socket, up: Boolean, parse: Boolean = true): InputStream = proxyInput(socket.getInputStream(), parse) { n ->
+        private fun input(socket: Socket, up: Boolean, parse: Boolean = true) = ProxyInput(socket.getInputStream(), parse) { n ->
             val now = System.nanoTime()
             activity = now
             meter.traffic(link, device, up, n, now)
@@ -314,7 +297,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         fun run() {
             var socks = false; var tunnel = false; var replied = false
             try {
-                val input = java.io.PushbackInputStream(input(client, up = true), 1)
+                val input = input(client, up = true)
                 val first = input.read(); if (first < 0) return
                 socks = first == 5
                 val http: ProxyProtocol.Http?
@@ -354,7 +337,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                     } while (code in 100..199)
                     val code = response.first.substring(9, 12).toInt()
                     if (!http!!.head.first.startsWith("HEAD ") && code != 204 && code != 304) {
-                        if (response.chunked() || response.length() != null) ProxyProtocol.body(incoming, client.getOutputStream(), response)
+                        if (response.chunked() || response.length() != null) incoming.body(client.getOutputStream(), response)
                         else incoming.copyTo(client.getOutputStream(), 16384)
                     }
                 }
