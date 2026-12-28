@@ -214,15 +214,18 @@ class ActivityLog(context: Context) {
     private val file = File(context.filesDir, "activity.txt")
     private val writes = Executors.newSingleThreadScheduledExecutor()
     private val lines = ArrayDeque<String>(if (file.exists()) file.readLines().takeLast(1500) else emptyList())
-    private val mutable = MutableStateFlow(lines.toList())
-    val state = mutable.asStateFlow()
+    // Skip snapshots until the first reader. Initialize under the same lock as add and clear.
+    private var mutable: MutableStateFlow<List<String>>? = null
+    val state by lazy(this) {
+        MutableStateFlow(lines.toList()).also { mutable = it }.asStateFlow()
+    }
     private var pending = false
     @Synchronized fun add(message: String) {
         LogLines.filter(message)?.lineSequence()?.forEach {
             lines.addLast(SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date()) + " " + it)
             while (lines.size > 1500) lines.removeFirst()
         } ?: return
-        mutable.value = lines.toList()
+        mutable?.value = lines.toList()
         if (!pending) {
             pending = true
             writes.schedule({ flush() }, 1, TimeUnit.SECONDS)
@@ -240,5 +243,5 @@ class ActivityLog(context: Context) {
             pending = false
         }
     }
-    @Synchronized fun clear() { lines.clear(); mutable.value = emptyList(); pending = true; flush() }
+    @Synchronized fun clear() { lines.clear(); mutable?.value = emptyList(); pending = true; flush() }
 }
