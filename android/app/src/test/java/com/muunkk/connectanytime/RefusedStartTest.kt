@@ -1,13 +1,17 @@
 package com.muunkk.connectanytime
 
 import android.Manifest
+import android.app.Application
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.os.Build
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.WorkManager
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -20,11 +24,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
-import org.robolectric.annotation.SQLiteMode
 
 @RunWith(RobolectricTestRunner::class)
-// Avoid loading native SQLite on a background WorkManager thread across SDK changes.
-@SQLiteMode(SQLiteMode.Mode.LEGACY)
 @Config(sdk = [29, 35], shadows = [RefusedStartTest.NoNativeLoad::class])
 class RefusedStartTest {
     @Implements(NativeBridge::class, isInAndroidSdk = false)
@@ -35,6 +36,14 @@ class RefusedStartTest {
     }
 
     private val app: ConnectApp get() = ApplicationProvider.getApplicationContext()
+
+    @After fun awaitWorkManagerStartup() {
+        // Drain background SQLite startup before Robolectric switches SDKs.
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        if (application is Configuration.Provider) {
+            WorkManager.getInstance(application).getWorkInfosByTag("startup-test").get(10, TimeUnit.SECONDS)
+        }
+    }
 
     private fun refuse(next: String? = null, sticky: Boolean = false) {
         val controller = Robolectric.buildService(ConnectVpnService::class.java).create()
