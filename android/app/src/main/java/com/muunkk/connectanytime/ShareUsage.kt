@@ -26,12 +26,17 @@ data class TetherUsage(val usb: LinkUsage = LinkUsage(), val hotspot: LinkUsage 
  * reconnects as its old record expires is never counted on a record that was just removed.
  */
 internal class UsageMeter(private val recent: Long = TimeUnit.SECONDS.toNanos(60)) {
-    private class Device { val open = AtomicInteger(); @Volatile var last = 0L }
+    private class Device(val address: String, val order: Long) {
+        val open = AtomicInteger()
+        @Volatile var last = 0L
+    }
     private class Counts { val devices = ConcurrentHashMap<String, Device>(); val down = AtomicLong(); val up = AtomicLong() }
     private val links = mapOf(TetherLink.Usb to Counts(), TetherLink.Hotspot to Counts())
 
     fun opened(link: TetherLink, address: String, now: Long) {
-        links.getValue(link).devices.compute(address) { _, device -> (device ?: Device()).apply { open.incrementAndGet(); last = now } }
+        links.getValue(link).devices.compute(address) { key, device ->
+            (device ?: Device(key, addressOrder(key))).apply { open.incrementAndGet(); last = now }
+        }
     }
     fun closed(link: TetherLink, address: String, now: Long) {
         links.getValue(link).devices.computeIfPresent(address) { _, device -> device.apply { open.decrementAndGet(); last = now } }
@@ -52,7 +57,10 @@ internal class UsageMeter(private val recent: Long = TimeUnit.SECONDS.toNanos(60
             for (address in counts.devices.keys.toList()) counts.devices.computeIfPresent(address) { _, device ->
                 device.takeUnless { it.open.get() <= 0 && now - it.last > recent }
             }
-            val devices = counts.devices.keys.sortedBy(::addressOrder)
+            // Keep the sort key with the address even if the map changes during the sort.
+            val devices = counts.devices.values
+                .sortedWith { a, b -> a.order.compareTo(b.order) }
+                .map { it.address }
             return LinkUsage(devices, counts.devices.values.sumOf { maxOf(0, it.open.get()) }, counts.down.get(), counts.up.get())
         }
         return TetherUsage(of(TetherLink.Usb), of(TetherLink.Hotspot))

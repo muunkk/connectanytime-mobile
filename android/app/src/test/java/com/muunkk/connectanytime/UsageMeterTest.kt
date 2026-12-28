@@ -2,6 +2,7 @@ package com.muunkk.connectanytime
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
 class UsageMeterTest {
@@ -41,5 +42,43 @@ class UsageMeterTest {
         // A session closing after the reset doesn't go negative or come back.
         meter.closed(TetherLink.Hotspot, "10.84.137.9", 3 * s)
         assertEquals(LinkUsage(), meter.snapshot(4 * s, both).hotspot)
+    }
+
+    @Test fun snapshotsKeepNumericOrderAcrossExpiryAndReconnection() {
+        val meter = UsageMeter(recent = 1)
+        val link = TetherLink.Hotspot
+        val addresses = listOf("10.0.0.9", "10.0.0.10", "10.0.1.2", "192.168.0.1")
+        for (address in addresses.reversed()) meter.opened(link, address, 0)
+        val first = meter.snapshot(0, both)
+        meter.closed(link, addresses[1], 1)
+        assertEquals(addresses, meter.snapshot(2, both).hotspot.devices)
+        assertEquals(addresses - addresses[1], meter.snapshot(3, both).hotspot.devices)
+        meter.opened(link, addresses[1], 4)
+        assertEquals(LinkUsage(addresses, 4), meter.snapshot(4, both).hotspot)
+        assertEquals(addresses, first.hotspot.devices)
+    }
+
+    @Test fun snapshotsStaySortedWhileDevicesReconnect() {
+        val meter = UsageMeter(recent = 0)
+        val link = TetherLink.Hotspot
+        val addresses = (1..32).map { "10.0.0.$it" }
+        val stable = listOf(addresses.first(), addresses.last())
+        for (address in stable) meter.opened(link, address, 0)
+        val churn = FutureTask {
+            repeat(100) {
+                for (address in addresses.reversed()) {
+                    meter.opened(link, address, 0)
+                    meter.closed(link, address, 0)
+                }
+            }
+        }
+        Thread(churn).start()
+        repeat(100) {
+            val devices = meter.snapshot(1, both).hotspot.devices
+            assertEquals(stable, devices.filter { it in stable })
+            assertEquals(addresses.filter { it in devices }, devices)
+        }
+        churn.get(5, TimeUnit.SECONDS)
+        assertEquals(LinkUsage(stable, 2), meter.snapshot(1, both).hotspot)
     }
 }
