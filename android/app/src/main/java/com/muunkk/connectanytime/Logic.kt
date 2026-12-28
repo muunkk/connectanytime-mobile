@@ -16,7 +16,16 @@ data class Prefix(val address: BigInteger, val bits: Int, val width: Int) {
         raw.copyInto(bytes, bytes.size - count, raw.size - count)
         return InetAddress.getByAddress(bytes).hostAddress!! + "/$bits"
     }
-    fun contains(other: Prefix) = width == other.width && bits <= other.bits && other.network.and(mask) == network
+    fun contains(other: Prefix): Boolean {
+        if (width != other.width || bits > other.bits) return false
+        val hostBits = width - bits
+        if (width == 32) {
+            // Drop host bits on both addresses. Long permits the full 32-bit shift for /0.
+            return (address.toLong() ushr hostBits) == (other.address.toLong() ushr hostBits)
+        }
+        // IPv6 addresses match when every differing bit is a host bit.
+        return address.xor(other.address).bitLength() <= hostBits
+    }
     fun subtract(exclude: Prefix): List<Prefix> {
         if (exclude.contains(this)) return emptyList()
         if (!contains(exclude)) return listOf(copy(address = network))
