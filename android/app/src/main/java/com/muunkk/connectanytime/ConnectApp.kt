@@ -25,14 +25,13 @@ class ConnectApp : Application() {
     private lateinit var tetherPreferenceListener: android.content.SharedPreferences.OnSharedPreferenceChangeListener
     lateinit var store: Store
     private val widgets = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
-    lateinit var log: ActivityLog
+    val log by lazy { ActivityLog(this) }
     val updater by lazy { Updater(this) }
     internal lateinit var hotspot: HotspotWatch
         private set
     override fun onCreate() {
         super.onCreate()
         store = Store(this)
-        log = ActivityLog(this)
         fun refreshTetherState() {
             if (!state.value.connected && state.value.status != "Reconnecting…")
                 mutableTetherShare.value = if (store.sharing) TetherShare.VpnNotConnected else TetherShare.Off
