@@ -270,15 +270,21 @@ class TetherProxyInputTest {
     }
 
     @Test fun chunkAndTunnelBackpressureStopRefillsUntilWriteIsCancelled() {
-        for (tunnel in listOf(false, true)) checkBlockedWrite(tunnel)
+        checkBlockedWrite(tunnel = false)
+        checkBlockedWrite(tunnel = true)
+        // Fail partway through the last small write and the first bulk write.
+        checkBlockedWrite(tunnel = true, beforeWrite = 7 * 1024)
+        checkBlockedWrite(tunnel = true, beforeWrite = 8 * 1024)
     }
 
-    private fun checkBlockedWrite(tunnel: Boolean) {
+    private fun checkBlockedWrite(tunnel: Boolean, beforeWrite: Int = 0) {
         val worker = Executors.newSingleThreadExecutor()
         val writing = CountDownLatch(1)
         val cancel = CountDownLatch(1)
         val out = object : ByteArrayOutputStream() {
             override fun write(b: ByteArray, off: Int, len: Int) {
+                if (size() < beforeWrite) return super.write(b, off, len)
+                if (tunnel) super.write(b, off, 17)
                 writing.countDown()
                 check(cancel.await(5, TimeUnit.SECONDS))
                 throw SocketException("closed")
@@ -286,18 +292,22 @@ class TetherProxyInputTest {
         }
         try {
             val head = ProxyProtocol.Head("HTTP/1.1 200 OK", listOf("Transfer-Encoding" to "chunked"))
-            val source = ("4000\r\n" + "a".repeat(16384) + "\r\n0\r\n\r\n").byteInputStream()
+            val payload = ByteArray(32768) { (it xor (it shr 10)).toByte() }
+            val source = if (tunnel) payload.inputStream()
+                else ("4000\r\n" + "a".repeat(16384) + "\r\n0\r\n\r\n").byteInputStream()
+            val expectedRead = beforeWrite + if (beforeWrite == 8 * 1024) 16384 else 1024
             var counted = 0
             val download = worker.submit {
                 if (tunnel) ProxyInput.tunnel(source) { counted += it }.relayTunnel(out)
                 else ProxyInput(source) { counted += it }.body(out, head)
             }
             assertTrue(writing.await(3, TimeUnit.SECONDS))
-            assertEquals(1024, counted)
+            assertEquals(expectedRead, counted)
             cancel.countDown()
             val failure = assertThrows(ExecutionException::class.java) { download.get(3, TimeUnit.SECONDS) }
             assertTrue(failure.cause is SocketException)
-            assertEquals(1024, counted)
+            assertEquals(expectedRead, counted)
+            if (tunnel) assertArrayEquals(payload.copyOf(beforeWrite + 17), out.toByteArray())
         } finally {
             cancel.countDown()
             worker.shutdownNow()
