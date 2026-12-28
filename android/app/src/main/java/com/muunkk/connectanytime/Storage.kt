@@ -119,6 +119,15 @@ class Store(private val context: Context) {
     var updatingFrom: String?
         get() = prefs.getString("updatingFrom", null)
         set(v) { prefs.edit().apply { if (v == null) remove("updatingFrom") else putString("updatingFrom", v) }.commit() }
+
+    /** Restore treats an absent session and the old NO_SESSION sentinel alike. */
+    fun clearAbandonedUpdate() {
+        // A wrongly typed session also needs clearing.
+        if (!prefs.contains("pendingUpdate") && !prefs.contains("updatingFrom") &&
+            runCatching { installSession }.getOrNull() == Updater.NO_SESSION) return
+        prefs.edit().remove("pendingUpdate").remove("installSession").remove("updatingFrom").commit()
+    }
+
     var stayConnected: Boolean
         get() = prefs.getBoolean("stayConnected", true)
         set(v) { prefs.edit().putBoolean("stayConnected", v).apply() }

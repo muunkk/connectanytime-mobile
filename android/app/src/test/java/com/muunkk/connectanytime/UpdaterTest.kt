@@ -184,6 +184,37 @@ class UpdaterTest {
         assertEquals(ready.release.sha256, sha(kept.readBytes()))
     }
 
+    @Test fun emptyRestoreCleansUpWithoutWritingASession() {
+        dir.mkdirs()
+        File(dir, "download.apk").writeText("partial")
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        Notices.confirmInstall(app, "1.0", Intent("confirm").setPackage("com.android.packageinstaller"), 12)
+        assertTrue(Notices.confirmInstallShowing(app))
+
+        assertEquals(UpdateState.Idle, updater().state.value)
+        assertTrue(dir.list().isNullOrEmpty())
+        assertFalse(Notices.confirmInstallShowing(app))
+        assertFalse(app.store.prefs.contains("installSession"))
+    }
+
+    @Test fun restoreClearsBrokenOrOrphanedMarkers() {
+        app.store.pendingUpdate = "{"
+        updater()
+        assertNull(app.store.pendingUpdate)
+
+        app.store.installSession = 12
+        updater()
+        assertEquals(Updater.NO_SESSION, app.store.installSession)
+
+        app.store.updatingFrom = "old build"
+        updater()
+        assertNull(app.store.updatingFrom)
+
+        app.store.prefs.edit().putString("installSession", "broken").commit()
+        updater()
+        assertEquals(Updater.NO_SESSION, app.store.installSession)
+    }
+
     @Test fun restoreDropsStaleOrMissingDownloads() {
         val old = Release("0.0.1", current, url("x"), 3, sha("abc".toByteArray()), "p")
         dir.mkdirs(); File(dir, old.fileName).writeBytes("abc".toByteArray())
