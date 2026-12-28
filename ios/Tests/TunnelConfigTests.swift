@@ -35,3 +35,67 @@ final class TunnelConfigTests: XCTestCase {
         XCTAssertEqual(snapshot.mtu, 1380)
     }
 }
+
+final class ReconnectSettingsTests: XCTestCase {
+    private func config(_ key: String) -> TunnelConfig {
+        var cfg = ocb_config()
+        cfg.key = strdup(key)
+        defer { free(cfg.key) }
+        return TunnelConfig(cfg, server: "vpn.invalid")
+    }
+
+    func testReturnToInstalledConfigWaitsForPendingApply() {
+        var settings = ReconnectSettings()
+        settings.installedKey = "A"
+        guard case .finish(1) = settings.received(config("A"), epoch: 1),
+              case .apply(_, 2) = settings.received(config("B"), epoch: 2),
+              case .wait = settings.received(config("A"), epoch: 3),
+              case .apply(let next, 3) = settings.completed(key: "B", epoch: 2, error: nil, connected: true)
+        else { return XCTFail("A must be reapplied after B succeeds") }
+        XCTAssertEqual(next.key, "A")
+        XCTAssertEqual(settings.installedKey, "B")
+        guard case .finish(3) = settings.completed(key: "A", epoch: 3, error: nil, connected: true)
+        else { return XCTFail("Only the latest reconnect should finish") }
+        XCTAssertEqual(settings.installedKey, "A")
+    }
+
+    func testFailedSupersededApplyLeavesOriginalConfigInstalled() {
+        var settings = ReconnectSettings()
+        settings.installedKey = "A"
+        let error = NSError(domain: "test", code: 1)
+        guard case .apply = settings.received(config("B"), epoch: 1),
+              case .wait = settings.received(config("A"), epoch: 2),
+              case .finish(2) = settings.completed(key: "B", epoch: 1, error: error, connected: true)
+        else { return XCTFail("Failed B should neither detach nor reapply A") }
+        XCTAssertEqual(settings.installedKey, "A")
+    }
+
+    func testMissingConfigPreservesLatestRequestAndAdvancesEpoch() {
+        var settings = ReconnectSettings()
+        guard case .finish(1) = settings.received(nil, epoch: 1),
+              case .apply = settings.received(config("A"), epoch: 2),
+              case .wait = settings.received(config("B"), epoch: 3),
+              case .wait = settings.received(nil, epoch: 4),
+              case .apply(let next, 4) = settings.completed(key: "A", epoch: 2, error: nil, connected: true)
+        else { return XCTFail("Expected the newest available config") }
+        XCTAssertEqual(next.key, "B")
+    }
+
+    func testLateSuccessAfterTeardownCannotRestoreInstalledKey() {
+        var settings = ReconnectSettings()
+        guard case .apply = settings.received(config("A"), epoch: 1) else { return XCTFail() }
+        settings = ReconnectSettings()
+        guard case .wait = settings.completed(key: "A", epoch: 1, error: nil, connected: false)
+        else { return XCTFail("Unexpected action after teardown") }
+        XCTAssertNil(settings.installedKey)
+    }
+
+    func testCompletionBetweenConnectionsWaitsForRejoin() {
+        var settings = ReconnectSettings()
+        guard case .apply = settings.received(config("A"), epoch: 1),
+              case .wait = settings.received(config("B"), epoch: 2),
+              case .wait = settings.completed(key: "A", epoch: 1, error: nil, connected: false),
+              case .finish(3) = settings.received(config("A"), epoch: 3)
+        else { return XCTFail("Rejoin should use the last confirmed key") }
+    }
+}

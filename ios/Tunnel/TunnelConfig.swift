@@ -26,3 +26,40 @@ struct TunnelConfig: Sendable {
         mtu = cfg.mtu
     }
 }
+
+/// Used only on the provider queue. Compare against the confirmed key when an
+/// apply can start, since an in-flight apply can change it in either direction.
+struct ReconnectSettings {
+    enum Action {
+        case wait
+        case apply(TunnelConfig, epoch: Int)
+        case finish(epoch: Int)
+        case failed(Error, epoch: Int)
+    }
+
+    var installedKey: String?
+    private var wanted: (config: TunnelConfig, epoch: Int)?
+
+    mutating func received(_ config: TunnelConfig?, epoch: Int) -> Action {
+        if let pending = wanted {
+            // An unavailable config keeps the latest request but advances its epoch.
+            wanted = (config ?? pending.config, epoch)
+            return .wait
+        }
+        guard let config, config.key != installedKey else { return .finish(epoch: epoch) }
+        wanted = (config, epoch)
+        return .apply(config, epoch: epoch)
+    }
+
+    mutating func completed(key: String, epoch: Int, error: Error?, connected: Bool) -> Action {
+        guard let latest = wanted else { return .wait } // session already torn down
+        if error == nil { installedKey = key }
+        wanted = nil
+        guard connected else { return .wait } // the rejoin supplies its own settings
+        if latest.epoch != epoch || latest.config.key != key {
+            return received(latest.config, epoch: latest.epoch)
+        }
+        if let error { return .failed(error, epoch: epoch) }
+        return .finish(epoch: epoch)
+    }
+}

@@ -25,15 +25,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Bumped whenever a reconnect starts, so the result of an earlier one (such as a
     /// slow settings update) can't mark a newer one as done or end it.
     private var reconnectEpoch = 0
-    /// Tunnel settings: the last ones iOS confirmed, and the newest the server sent.
-    private var installedKey: String?
-    private var wanted: WantedSettings?
-    private var applyingSettings = false
-
-    private struct WantedSettings {
-        let config: TunnelConfig
-        let epoch: Int // the reconnect that produced them
-    }
+    private var reconnectSettings = ReconnectSettings()
     private var pendingReconnect: DispatchWorkItem?
     /// The next try at rejoining the session on a new connection (see rejoin).
     private var pendingRejoin: DispatchWorkItem?
@@ -115,7 +107,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             let key = config.key
             self.setTunnelNetworkSettings(Self.networkSettings(config)) { error in
-                self.queue.async { if error == nil { self.installedKey = key } }
+                self.queue.async { if error == nil { self.reconnectSettings.installedKey = key } }
                 if let error {
                     self.queue.async { self.finishSession() }
                     return done(self.failure("Couldn't apply VPN settings: \(error.localizedDescription)"))
@@ -508,9 +500,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pendingRejoin?.cancel()
         pendingRejoin = nil
         endReason = nil
-        installedKey = nil
-        wanted = nil
-        applyingSettings = false
+        reconnectSettings = ReconnectSettings()
         tunFD = -1
         freeSession()
     }
@@ -678,45 +668,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // the same save again, in case that one failed.)
         if !rejoined { saveSession(s) }
         outage?.lastAttempt = .now // it's up: don't let the watchdog drop it while settings apply
-        if let config {
-            wanted = WantedSettings(config: config, epoch: reconnectEpoch)
-        } else if !applyingSettings {
-            return finishReconnect(epoch: reconnectEpoch) // couldn't read settings; keep the current ones
-        } else if let w = wanted {
-            wanted = WantedSettings(config: w.config, epoch: reconnectEpoch)
-        }
-        if !applyingSettings { applyWantedSettings() }
+        handleSettings(reconnectSettings.received(config, epoch: reconnectEpoch))
     }
 
-    private func applyWantedSettings() {
-        guard session != nil, let want = wanted else { return }
-        let key = want.config.key
-        guard key != installedKey else {
-            wanted = nil
-            return finishReconnect(epoch: want.epoch)
-        }
-        // stopTunnel runs off queue and can cancel while a large route list is built.
-        guard !stopping else { return }
-        log("Applying new tunnel settings from the server")
-        let settings = Self.networkSettings(want.config)
-        guard !stopping else { return }
-        applyingSettings = true
-        setTunnelNetworkSettings(settings) { [epoch = want.epoch] error in
-            self.queue.async {
-                self.applyingSettings = false
-                if error == nil { self.installedKey = key }
-                guard let s = self.session else { return } // between connections: the rejoin applies its own
-                if let newer = self.wanted, newer.epoch != epoch || newer.config.key != key {
-                    return self.applyWantedSettings() // the server sent newer settings meanwhile
-                }
-                self.wanted = nil
-                guard epoch == self.reconnectEpoch else { return } // a newer reconnect will apply its own
-                if let error {
-                    // Try again on a new connection, keeping the session.
-                    self.endReason = "couldn't apply new VPN settings: \(error.localizedDescription)"
-                    ocb_detach(s)
-                } else {
-                    self.finishReconnect(epoch: epoch)
+    private func handleSettings(_ action: ReconnectSettings.Action) {
+        switch action {
+        case .wait: return
+        case .finish(let epoch): finishReconnect(epoch: epoch)
+        case .failed(let error, let epoch):
+            guard epoch == reconnectEpoch, let s = session else { return }
+            // Try again on a new connection, keeping the session.
+            endReason = "couldn't apply new VPN settings: \(error.localizedDescription)"
+            ocb_detach(s)
+        case .apply(let config, let epoch):
+            // stopTunnel runs off queue and can cancel while a large route list is built.
+            guard !stopping else { return }
+            log("Applying new tunnel settings from the server")
+            let settings = Self.networkSettings(config)
+            guard !stopping else { return }
+            setTunnelNetworkSettings(settings) { [key = config.key] error in
+                self.queue.async {
+                    guard !self.stopping else { return } // stopTunnel already cancelled or detached
+                    let next = self.reconnectSettings.completed(key: key, epoch: epoch, error: error,
+                                                               connected: self.session != nil)
+                    self.handleSettings(next)
                 }
             }
         }
