@@ -21,7 +21,16 @@ int fail_copy(struct openconnect_info *v, struct pkt_q *q, void *buf, int len)
 #else
 enum { RECORDS = 4000 };
 #endif
-static int records, requests, replies, compressed;
+enum traffic { PLAIN, LZS, ALTERNATING, BOUNDARY };
+static enum traffic traffic;
+static int records, requests, replies, cancel_fd = -1;
+
+enum { THRESHOLD = (16384 + sizeof(struct pkt)) / 2 };
+
+static int payload_size(int i)
+{
+    return traffic == BOUNDARY ? THRESHOLD + i % 3 - 1 : PAYLOAD;
+}
 
 int SSL_read(SSL *ssl, void *buf, int size)
 {
@@ -36,13 +45,14 @@ int SSL_read(SSL *ssl, void *buf, int size)
         return 8;
     }
 
-    unsigned char data[PAYLOAD];
-    memset(data, ++records, sizeof(data));
-    store_be32(data, records);
-    int len = PAYLOAD;
-    if (compressed) {
+    unsigned char data[THRESHOLD + 1];
+    int len = payload_size(++records);
+    memset(data, records, len);
+    data[0] = 0x45;
+    store_be32(data + 1, records);
+    if (traffic == LZS || (traffic >= ALTERNATING && records % 2)) {
         p[6] = AC_PKT_COMPRESSED;
-        len = lzs_compress(p + 8, size - 8, data, PAYLOAD);
+        len = lzs_compress(p + 8, size - 8, data, len);
         assert(len > 0);
     } else {
         p[6] = AC_PKT_DATA;
@@ -62,14 +72,91 @@ int SSL_write(SSL *ssl, const void *buf, int size)
 {
     assert(size == 8 && ((const unsigned char *)buf)[6] == AC_PKT_DPD_RESP);
     replies++;
+    if (cancel_fd >= 0) {
+        char cmd = OC_CMD_CANCEL;
+        assert(write(cancel_fd, &cmd, 1) == 1);
+    }
     return size;
 }
 
 static void quiet(void *ctx, int level, const char *fmt, ...) {}
 
-static void run(int use_lzs)
+static void cycle(struct openconnect_info *v)
 {
-    int pair[2], timeout = 1000;
+    int timeout = 1000;
+    records = requests = replies = 0;
+
+    assert(cstp_mainloop(v, &timeout, 1) == 1);
+    assert(requests == 1 && replies == 1 && v->incoming_queue.count == RECORDS);
+    size_t bytes = 0;
+    int eligible = 0;
+    for (int i = 1; i <= RECORDS; i++) {
+        struct pkt *pkt = dequeue_packet(&v->incoming_queue);
+        assert(pkt && pkt->len == payload_size(i));
+        assert(pkt->data[0] == 0x45 && load_be32(pkt->data + 1) == (unsigned)i);
+        for (int j = 5; j < pkt->len; j++)
+            assert(pkt->data[j] == (unsigned char)i);
+        assert(pkt->alloc_len >= 2048);
+        if (i <= v->max_qlen || pkt->len >= THRESHOLD)
+            assert(pkt->alloc_len >= 16384);
+        else
+            eligible++;
+        bytes += pkt->alloc_len;
+        free_pkt(v, pkt);
+    }
+    assert(v->cstp_pkt && v->cstp_pkt->alloc_len >= 2 * THRESHOLD);
+    size_t retained = v->cstp_pkt->alloc_len;
+    for (struct pkt *pkt = v->free_queue.head; pkt; pkt = pkt->next)
+        retained += pkt->alloc_len;
+    assert(!v->incoming_queue.count && v->free_queue.count <= 2 * v->max_qlen);
+    assert(retained <= (2 * v->max_qlen + 1) * (16384 + sizeof(struct pkt)));
+    static const char *names[] = {"plain", "LZS", "alternating", "boundary"};
+    printf("CSTP %s: %d packets, %zu queued bytes, %zu retained after drain\n",
+           names[traffic], RECORDS, bytes, retained);
+#ifdef queue_new_packet
+    assert(attempts == eligible);
+    attempts = 0;
+#else
+    assert(eligible > 0);
+    if (traffic == PLAIN || traffic == LZS)
+        assert(bytes < RECORDS * 2400);
+    else if (traffic == ALTERNATING)
+        /* A plain copy can reuse the preceding decompression buffer. */
+        assert(bytes < RECORDS * 10000);
+    else
+        assert(bytes < RECORDS * 14500);
+#endif
+}
+
+/* Cancel from the DPD response with a full TUN. Leave the entire queue
+ * to session teardown, including any reused receive buffers. */
+static void cancel_backlog(struct openconnect_info *v)
+{
+    int tun[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, tun));
+    assert(!openconnect_setup_tun_fd(v, tun[0]));
+    char fill[1024] = {0};
+    while (write(tun[0], fill, sizeof(fill)) > 0) {}
+    while (write(tun[0], fill, 1) > 0) {}
+    assert(errno == EAGAIN || errno == ENOBUFS || errno == EWOULDBLOCK);
+    cancel_fd = openconnect_setup_cmd_pipe(v);
+    assert(cancel_fd >= 0);
+    const struct vpn_proto *original = v->proto;
+    struct vpn_proto proto = *original;
+    proto.vpn_close_session = NULL;
+    v->proto = &proto;
+    records = requests = replies = 0;
+    assert(openconnect_mainloop(v, 0, 0) == -EINTR);
+    assert(replies == 1 && v->incoming_queue.count == RECORDS);
+    v->proto = original;
+    cancel_fd = -1;
+    close(tun[0]);
+    close(tun[1]);
+}
+
+static void run(enum traffic mode)
+{
+    int pair[2];
     struct openconnect_info *v = openconnect_vpninfo_new(NULL, NULL, NULL, NULL, quiet, NULL);
     assert(v && !socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     v->ssl_fd = pair[0];
@@ -79,38 +166,22 @@ static void run(int use_lzs)
     v->https_ssl = SSL_new(v->https_ctx);
     assert(v->https_ssl);
     v->ip_info.mtu = PAYLOAD;
-    v->cstp_compr = use_lzs ? COMPR_LZS : 0;
-    compressed = use_lzs;
-    records = requests = replies = 0;
-
-    assert(cstp_mainloop(v, &timeout, 1) == 1);
-    assert(requests == 1 && replies == 1 && v->incoming_queue.count == RECORDS);
-    size_t bytes = 0;
-    for (int i = 1; i <= RECORDS; i++) {
-        struct pkt *pkt = dequeue_packet(&v->incoming_queue);
-        assert(pkt && pkt->len == PAYLOAD && load_be32(pkt->data) == (unsigned)i);
-        for (int j = 4; j < PAYLOAD; j++)
-            assert(pkt->data[j] == (unsigned char)i);
-        assert(pkt->alloc_len >= 2048);
-        if (i <= v->max_qlen)
-            assert(pkt->alloc_len >= 16384);
-        bytes += pkt->alloc_len;
-        free_pkt(v, pkt);
-    }
-    printf("CSTP %s: %d packets, %zu queued bytes\n", use_lzs ? "LZS" : "plain", RECORDS, bytes);
-#ifdef queue_new_packet
-    assert(attempts == RECORDS - v->max_qlen);
-    attempts = 0;
-#else
-    assert(bytes < RECORDS * 2300);
-#endif
+    v->cstp_compr = mode == PLAIN ? 0 : COMPR_LZS;
+    traffic = mode;
+    for (int i = 0; i < 3; i++)
+        cycle(v);
+    if (mode == ALTERNATING)
+        cancel_backlog(v);
     openconnect_vpninfo_free(v);
     close(pair[1]);
 }
 
 int main(void)
 {
-    run(0);
-    run(1);
+    alarm(20);
+    run(PLAIN);
+    run(LZS);
+    run(BOUNDARY);
+    run(ALTERNATING);
     return 0;
 }
