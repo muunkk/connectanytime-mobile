@@ -101,8 +101,12 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         @Suppress("DEPRECATION")
         return cm.allNetworks.mapNotNull { cm.getLinkProperties(it)?.interfaceName }.toSet()
     }
-    private fun bindings(): Set<Binding> {
-        if (tethered?.isEmpty() == true) return emptySet()
+    private fun bindings(usbOn: Boolean, hotspotOn: Boolean): Set<Binding> {
+        val listed = tethered
+        if (listed?.isEmpty() == true) return emptySet()
+        // Keep the full rescan during teardown so a concurrent change cannot
+        // evict a live listener based on an earlier preference snapshot.
+        if (listeners.isEmpty() && bindFailures.isEmpty() && !needsTetherScan(listed, usbOn, hotspotOn)) return emptySet()
         val before = upstream()
         val found = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             .filter { it.isUp && !it.isLoopback && !it.isPointToPoint }
@@ -149,7 +153,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         val hotspotOn = app.store.shareOverHotspot
         val enabled = usbOn || hotspotOn
         val wanted = if (enabled && (connected || reconnecting))
-            runCatching { bindingSource?.invoke() ?: bindings() }.getOrDefault(emptySet()).filter { app.store.shares(it.link) }.toSet() else emptySet()
+            runCatching { bindingSource?.invoke() ?: bindings(usbOn, hotspotOn) }.getOrDefault(emptySet()).filter { app.store.shares(it.link) }.toSet() else emptySet()
         for (key in listeners.keys.toList()) if (key !in wanted) listeners.remove(key)?.close()
         bindFailures.retainAll(wanted)
         // Retain binding ownership across reconnects. When not taking clients (acceptsNow), close

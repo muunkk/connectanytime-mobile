@@ -182,6 +182,22 @@ class ProxyProtocolTest {
         listOf("usb0", "rndis0", "rndis12", "ncm0").forEach { assertTrue(it, usbTetherName(it)) }
         listOf("wlan0", "rmnet0", "tun0", "lo", "eth0", "bt-pan", "usb", "rndis0.1", "xusb0").forEach { assertFalse(it, usbTetherName(it)) }
     }
+    @Test fun idleScanRequiresAPossibleEnabledLinkWhenAndroidProvidesAList() {
+        assertTrue(needsTetherScan(null, usbOn = true, hotspotOn = false))
+        assertTrue(needsTetherScan(null, usbOn = false, hotspotOn = true))
+        assertFalse(needsTetherScan(emptySet(), usbOn = true, hotspotOn = true))
+        val unsupported = setOf("bt-pan", "eth0", "usb", "rndis0.1", "xusb0", "wlan", "xwlan0", "wlan0.1")
+        assertFalse(needsTetherScan(unsupported, usbOn = true, hotspotOn = true))
+
+        val wifi = unsupported + "ap_br_softap0"
+        assertFalse(needsTetherScan(wifi, usbOn = true, hotspotOn = false))
+        assertTrue(needsTetherScan(wifi, usbOn = false, hotspotOn = true))
+        val usb = unsupported + "ncm12"
+        assertFalse(needsTetherScan(usb, usbOn = false, hotspotOn = true))
+        assertTrue(needsTetherScan(usb, usbOn = true, hotspotOn = false))
+        assertTrue(needsTetherScan(wifi + usb, usbOn = true, hotspotOn = false))
+        assertTrue(needsTetherScan(usb + wifi, usbOn = false, hotspotOn = true))
+    }
     @Test fun hotspotNeedsAndroidsTetherListAndNeverThePhonesOwnNetworks() {
         val none = emptySet<String>()
         // Android lists the hotspot: shared, whatever the Wi-Fi tether name.
