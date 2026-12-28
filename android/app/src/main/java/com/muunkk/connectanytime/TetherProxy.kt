@@ -20,6 +20,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -49,6 +50,7 @@ sealed interface TetherShare {
 internal class TetherProxy(private val service: ConnectVpnService, private val app: ConnectApp, private val port: Int = 1080,
     private val bindingSource: (() -> Set<Binding>)? = null) : AutoCloseable {
     private val timer = Executors.newSingleThreadScheduledExecutor()
+    private var rescan: ScheduledFuture<*>? = null
     private val workers = ThreadPoolExecutor(0, 512, 30, TimeUnit.SECONDS, SynchronousQueue())
     private val listeners = mutableMapOf<Binding, Listener>()
     private val sessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Session>()
@@ -88,7 +90,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             else service.registerReceiver(tetherReceiver, filter)
         }.getOrNull()
         synchronized(tetherLock) { if (!heardBroadcast) tethered = activeTethers(sticky) }
-        timer.scheduleWithFixedDelay({ reconcile() }, 0, 2, TimeUnit.SECONDS)
+        timer.execute { reconcile() }
     }
     fun state(connected: Boolean, reconnecting: Boolean) {
         this.connected = connected; this.reconnecting = reconnecting
@@ -147,6 +149,14 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         val usbOn = app.store.shareWithTether
         val hotspotOn = app.store.shareOverHotspot
         val enabled = usbOn || hotspotOn
+        // Events always reconcile, including the last disable that tears down listeners.
+        // Only enabled links need recurring discovery, retries and session expiry.
+        if (!enabled) {
+            rescan?.cancel(false)
+            rescan = null
+        } else if (rescan?.isDone != false) {
+            rescan = timer.scheduleWithFixedDelay({ reconcile() }, 2, 2, TimeUnit.SECONDS)
+        }
         val wanted = if (enabled && (connected || reconnecting))
             runCatching { bindingSource?.invoke() ?: bindings() }.getOrDefault(emptySet()).filter { app.store.shares(it.link) }.toSet() else emptySet()
         for (key in listeners.keys.toList()) if (key !in wanted) listeners.remove(key)?.close()
@@ -363,6 +373,8 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         if (!closed.compareAndSet(false, true)) return
         app.store.prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
         runCatching { service.unregisterReceiver(tetherReceiver) }
+        rescan?.cancel(false)
+        rescan = null
         timer.shutdown()
         // reconcile uses this same monitor; a timed executor wait alone cannot protect the map.
         listeners.values.toList().forEach { runCatching { it.close() } }; listeners.clear()
