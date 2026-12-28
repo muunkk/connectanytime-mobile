@@ -72,15 +72,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         self.user = user
         let saved = savedSession()
         // One saved for another NetID or server, before you changed it: no use now.
-        if saved == nil, sessionStore.load() != nil { sessionStore.clear() }
+        let clearingSession = saved == nil && sessionStore.load() != nil
+        if clearingSession { sessionStore.clear() }
         // An automatic start with no session to rejoin can only fail, and Stay Connected
         // asks again at once, several times a second, until the app is opened (only the
         // app can turn it off). Note the run of them instead of each one, so the log
         // keeps what led up to it.
         if saved == nil, !KeychainItem.isLocked(SavedSessionItem.account),
            let refusal = Self.loginRefusal(manual: manual) {
-            RefusedStarts.note(refusal, log: log)
-            return done(NSError(domain: "ConnectAnytime", code: 1, userInfo: [NSLocalizedDescriptionKey: refusal]))
+            let reload = RefusedStarts.note(refusal, log: log)
+            // Clearing a mismatched session changes what the toggle sees, even mid-run.
+            let complete = reload || clearingSession ? done : completionHandler
+            return complete(NSError(domain: "ConnectAnytime", code: 1, userInfo: [NSLocalizedDescriptionKey: refusal]))
         }
         RefusedStarts.end(log: log)
         log(AppConfig.buildDescription)
