@@ -55,6 +55,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     private val closed = AtomicBoolean()
     @Volatile private var connected = false
     @Volatile private var reconnecting = false
+    @Volatile private var rescan: java.util.concurrent.ScheduledFuture<*>? = null
     private val bindFailures = mutableSetOf<Binding>()
     // Atomic, not the controller monitor: reconcile and close hold that while joining this
     // accept thread, which would then wait out the join timeout to log a refusal.
@@ -64,7 +65,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     @Volatile private var sharingLinks = emptySet<TetherLink>()
     private val usagePending = AtomicBoolean()
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if ((key in ConnectApp.SHARE_KEYS || key == "proxySetup") && !closed.get()) runCatching { timer.execute { reconcile() } }
+        if ((key == null || key in ConnectApp.SHARE_KEYS || key == "proxySetup") && !closed.get()) runCatching { timer.execute { reconcile() } }
     }
     /** Interfaces Android says it is tethering on, from its sticky broadcast; null if unknown. */
     @Volatile private var tethered: Set<String>? = null
@@ -88,11 +89,19 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             else service.registerReceiver(tetherReceiver, filter)
         }.getOrNull()
         synchronized(tetherLock) { if (!heardBroadcast) tethered = activeTethers(sticky) }
-        timer.scheduleWithFixedDelay({ reconcile() }, 0, 2, TimeUnit.SECONDS)
+        timer.execute { reconcile() }
     }
     fun state(connected: Boolean, reconnecting: Boolean) {
         this.connected = connected; this.reconnecting = reconnecting
         if (!closed.get()) runCatching { timer.execute { reconcile() } }
+    }
+    // The VPN watchdog only reads the timer handle. Keep preference and shutdown
+    // failures local so they cannot stop the service's reconnect checks.
+    fun recoverMissedEnable() {
+        if (closed.get() || rescan?.isDone == false) return
+        runCatching {
+            if (app.store.sharing) timer.execute { reconcile() }
+        }
     }
     internal data class Binding(val name: String, val link: TetherLink, val address: InetAddress, val prefix: Int)
     /** Interfaces of the phone's own networks. Throws if unreadable: then nothing is shared. */
@@ -147,6 +156,14 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         val usbOn = app.store.shareWithTether
         val hotspotOn = app.store.shareOverHotspot
         val enabled = usbOn || hotspotOn
+        // Events always reconcile, including the last disable that tears down listeners.
+        // Only enabled links need recurring discovery, retries and session expiry.
+        if (!enabled) {
+            rescan?.cancel(false)
+            rescan = null
+        } else if (rescan?.isDone != false) {
+            rescan = timer.scheduleWithFixedDelay({ reconcile() }, 2, 2, TimeUnit.SECONDS)
+        }
         val wanted = if (enabled && (connected || reconnecting))
             runCatching { bindingSource?.invoke() ?: bindings() }.getOrDefault(emptySet()).filter { app.store.shares(it.link) }.toSet() else emptySet()
         for (key in listeners.keys.toList()) if (key !in wanted) listeners.remove(key)?.close()
@@ -363,6 +380,8 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         if (!closed.compareAndSet(false, true)) return
         app.store.prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
         runCatching { service.unregisterReceiver(tetherReceiver) }
+        rescan?.cancel(false)
+        rescan = null
         timer.shutdown()
         // reconcile uses this same monitor; a timed executor wait alone cannot protect the map.
         listeners.values.toList().forEach { runCatching { it.close() } }; listeners.clear()
