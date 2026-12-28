@@ -1,5 +1,7 @@
 package com.muunkk.connectanytime
 
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -152,8 +154,17 @@ class ConnectWidget : GlanceAppWidget() {
             awaitClose { store.prefs.unregisterOnSharedPreferenceChangeListener(listener) }
         }
 
+        // Check each time. A widget added after an empty result gets its initial draw via onUpdate.
+        internal fun hasWidgets(context: Context): Boolean =
+            AppWidgetManager.getInstance(context)
+                .getAppWidgetIds(ComponentName(context, ConnectWidgetReceiver::class.java)).isNotEmpty()
+
         /** Starts a drawing session when none is running (a running one follows [changes] itself). */
-        suspend fun refresh(context: Context) { runCatching { ConnectWidget().updateAll(context) } }
+        suspend fun refresh(context: Context) {
+            runCatching {
+                if (hasWidgets(context)) ConnectWidget().updateAll(context)
+            }
+        }
     }
 }
 
@@ -161,7 +172,7 @@ class ConnectWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = ConnectWidget()
     /** The periodic and launcher updates: read the hotspot afresh, as a running drawing session
      *  doesn't call provideGlance again. */
-    override fun onUpdate(context: Context, appWidgetManager: android.appwidget.AppWidgetManager, appWidgetIds: IntArray) {
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         runCatching { (context.applicationContext as ConnectApp).hotspot.refresh() }
         super.onUpdate(context, appWidgetManager, appWidgetIds)
     }
