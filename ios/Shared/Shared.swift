@@ -180,13 +180,21 @@ enum ActivityLog {
     private static let writes = DispatchQueue(label: "connectanytime.activity", qos: .utility)
     /// Lines not yet saved. Only touched on `writes`.
     nonisolated(unsafe) private static var pending: [String] = []
+    // Only touched on writes. A flush or clear empties pending, but the
+    // existing callback can still save the next batch by its deadline.
+    nonisolated(unsafe) private static var saveScheduled = false
 
     /// Saved within a second, a burst of lines in one Keychain write.
     static func add(_ line: String) {
         let stamped = "\(Date().formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))) \(line)"
         writes.async {
             pending.append(stamped)
-            if pending.count == 1 { writes.asyncAfter(deadline: .now() + 1) { save() } }
+            guard !saveScheduled else { return }
+            saveScheduled = true
+            writes.asyncAfter(deadline: .now() + 1) {
+                saveScheduled = false
+                save()
+            }
         }
     }
 
@@ -204,5 +212,10 @@ enum ActivityLog {
         (KeychainItem.read(account) ?? "").split(separator: "\n").map(String.init)
     }
 
-    static func clear() { KeychainItem.delete(account) }
+    static func clear() {
+        writes.sync {
+            pending = []
+            KeychainItem.delete(account)
+        }
+    }
 }
