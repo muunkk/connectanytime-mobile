@@ -506,8 +506,8 @@ class ConnectVpnService : VpnService() {
         val addr = Prefix.parse("${cfg.address}/${cfg.mask}")
         builder.addAddress(cfg.address, addr.bits)
         val full = cfg.includes.isEmpty()
-        val includes = if (full) listOf(Prefix.parse("0.0.0.0/0")) else cfg.includes.map(Prefix::parse)
-        val excludes = cfg.excludes.map(Prefix::parse)
+        val includes = if (full) listOf(Prefix.parse("0.0.0.0/0")) else parseRoutes(cfg.includes)
+        val excludes = parseRoutes(cfg.excludes)
         val routes = if (Build.VERSION.SDK_INT >= 33) includes else Prefix.complement(includes, excludes)
         routes.forEach { builder.addRoute(InetAddress.getByName(it.text.substringBefore("/")), it.bits) }
         if (Build.VERSION.SDK_INT >= 33) excludes.forEach { builder.excludeRoute(IpPrefix(InetAddress.getByName(it.text.substringBefore("/")), it.bits)) }
@@ -604,4 +604,12 @@ class ConnectVpnService : VpnService() {
         const val AUTOMATIC = "com.muunkk.connectanytime.AUTOMATIC"
         const val ARM = "com.muunkk.connectanytime.ARM"
     }
+}
+
+// API 33+ Builder replaces a route at its original position for the same destination.
+// Keep the first exact spelling per list. Exclusions must still override inclusions.
+internal fun parseRoutes(raw: List<String>): List<Prefix> {
+    if (Build.VERSION.SDK_INT < 33 || raw.size < 2) return raw.map(Prefix::parse)
+    val seen = HashSet<String>()
+    return raw.mapNotNull { if (seen.add(it)) Prefix.parse(it) else null }
 }
