@@ -183,8 +183,9 @@ enum ActivityLog {
 
     /// Saved within a second, a burst of lines in one Keychain write.
     static func add(_ line: String) {
-        let stamped = "\(Date().formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))) \(line)"
+        let eventTime = Date()
         writes.async {
+            let stamped = "\(eventTime.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))) \(line)"
             pending.append(stamped)
             if pending.count == 1 { writes.asyncAfter(deadline: .now() + 1) { save() } }
         }
