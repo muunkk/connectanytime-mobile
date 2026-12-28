@@ -60,7 +60,7 @@ fun HomeScreen(store: Store, state: VpnState, notificationDenied: Boolean, onCon
     onDisconnect: () -> Unit, onActivity: () -> Unit, onStayChanged: () -> Unit,
     update: UpdateState = UpdateState.Idle, onCheckUpdate: () -> Unit = {}, onInstallUpdate: () -> Unit = {}) {
     val focus = LocalFocusManager.current
-    var user by rememberSaveable { mutableStateOf(store.user) }
+    val user = rememberSaveable { mutableStateOf(store.user) }
     var server by rememberSaveable { mutableStateOf(store.server) }
     var hasPassword by remember { mutableStateOf(store.hasPassword) }
     // Validation shown in the status area, cleared by the next tap.
@@ -69,13 +69,15 @@ fun HomeScreen(store: Store, state: VpnState, notificationDenied: Boolean, onCon
     var stay by remember { mutableStateOf(store.stayConnected) }
     // BootReceiver's rule; reading `stay` recomposes this when the switch changes.
     val restarts = stay && Controls.restartsAutomatically(store)
-    val ready = user.isNotBlank() && (hasPassword || store.hasSession)
+    // Observe blank/nonblank changes here and read the full NetID inside the field and on tap.
+    val hasUser by remember(user) { derivedStateOf { user.value.isNotBlank() } }
+    val ready = hasUser && (hasPassword || store.hasSession)
     val primary = {
         focus.clearFocus(); problem = null
         if (state.busy) onDisconnect()
-        else if (user.isBlank()) problem = R.string.missing_user
+        else if (user.value.isBlank()) problem = R.string.missing_user
         else if (!hasPassword && !store.hasSession) problem = R.string.missing_password
-        else { store.user = user; store.server = server; onConnect() }
+        else { store.user = user.value; store.server = server; onConnect() }
     }
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
     Scaffold(
@@ -94,7 +96,7 @@ fun HomeScreen(store: Store, state: VpnState, notificationDenied: Boolean, onCon
                 SharingCard(store, state, modifier)
             }
             val settings = @Composable {
-                Settings(store, state, user, { user = it; store.user = it }, server, { server = it; store.server = it },
+                Settings(store, state, user, { user.value = it; store.user = it }, server, { server = it; store.server = it },
                     hasPassword, { hasPassword = it; if (it) problem = null }, onActivity,
                     stay, { stay = it; store.stayConnected = it; onStayChanged() }, update, restarts, onCheckUpdate, onInstallUpdate)
             }
@@ -372,7 +374,7 @@ private fun SessionEnd(end: SessionClock.End, now: Long, tabular: androidx.compo
 // ---- Settings ---------------------------------------------------------------
 
 @Composable
-private fun Settings(store: Store, state: VpnState, user: String, onUser: (String) -> Unit, server: String, onServer: (String) -> Unit,
+private fun Settings(store: Store, state: VpnState, user: State<String>, onUser: (String) -> Unit, server: String, onServer: (String) -> Unit,
     hasPassword: Boolean, onHasPassword: (Boolean) -> Unit, onActivity: () -> Unit, stay: Boolean, onStay: (Boolean) -> Unit,
     update: UpdateState, restarts: Boolean, onCheckUpdate: () -> Unit, onInstallUpdate: () -> Unit) {
     val context = LocalContext.current
@@ -395,7 +397,7 @@ private fun Settings(store: Store, state: VpnState, user: String, onUser: (Strin
             0 -> FieldSegment(0, 2) {
                 // Locked while busy, like the server: the saved session belongs to this NetID, and an
                 // edit mid-session would make the next automatic start discard it.
-                OutlinedTextField(user, onUser, enabled = !state.busy, label = { Text(stringResource(R.string.netid)) }, singleLine = true,
+                OutlinedTextField(user.value, onUser, enabled = !state.busy, label = { Text(stringResource(R.string.netid)) }, singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next, autoCorrectEnabled = false),
                     keyboardActions = KeyboardActions(onNext = { focus.moveFocus(FocusDirection.Down) }),
                     modifier = Modifier.fillMaxWidth().semantics { contentType = ContentType.Username })
