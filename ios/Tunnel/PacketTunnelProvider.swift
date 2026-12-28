@@ -35,7 +35,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let settings: NEPacketTunnelNetworkSettings
         let epoch: Int // the reconnect that produced them
     }
-    private var pendingReconnect: DispatchWorkItem?
+    private var pendingReconnect: PendingReconnect?
     /// The next try at rejoining the session on a new connection (see rejoin).
     private var pendingRejoin: DispatchWorkItem?
     private var lastRejoin: ContinuousClock.Instant?
@@ -588,6 +588,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             return scheduleRejoin()
         }
+        // Path updates and this entire attempt run on queue. This new connection
+        // started after the pending change. OpenConnect's own reconnect may have
+        // started before it, so its callback must leave the kick alone.
+        pendingReconnect?.rejoined = true
         log("Rejoined the session")
         var cfg = ocb_config()
         let config = ocb_get_config(s, &cfg) == 0
@@ -628,6 +632,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.log(network == "offline" ? "Network lost" : "Network changed (\(Self.describe(path.availableInterfaces.first?.type)))")
             self.reconnecting()
             self.pendingReconnect?.cancel()
+            self.pendingReconnect = nil
             self.outage?.networkChanged(online: network != "offline")
             guard network != "offline" else { return }
             // Path updates come in bursts (interface, then gateways); reconnect once,
@@ -635,17 +640,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // ones only add churn.
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.tunFD >= 0, !self.stopping, !self.givingUp else { return }
-                if let rejoin = self.pendingRejoin {
-                    rejoin.cancel()
+                guard let pending = self.pendingReconnect else { return }
+                self.pendingReconnect = nil
+                switch pending.action(rejoinPending: self.pendingRejoin != nil, connected: self.session != nil) {
+                case .rejoin:
+                    self.pendingRejoin?.cancel()
                     self.rejoinTries = 0
                     self.log("Rejoining the session on the new network")
                     self.rejoin()
-                } else if self.session != nil {
+                case .kick:
                     self.log("Reconnecting with the existing session")
                     self.kickReconnect()
+                case .none: break
                 }
             }
-            self.pendingReconnect = work
+            self.pendingReconnect = PendingReconnect(work: work)
             self.queue.asyncAfter(deadline: .now() + 2, execute: work)
         }
         pathMonitor = monitor

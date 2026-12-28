@@ -26,3 +26,22 @@ struct ReconnectWindow {
         return now - lastAttempt >= .seconds(60) ? .retry : .wait
     }
 }
+
+/// A path change can accelerate a pending retry or kick a live connection.
+/// A fresh rejoin on this path makes only the kick redundant. If that connection
+/// drops before the deadline, the retry should still get its head start.
+struct PendingReconnect {
+    enum Action: Equatable { case rejoin, kick, none }
+
+    private let work: DispatchWorkItem
+    var rejoined = false
+
+    init(work: DispatchWorkItem) { self.work = work }
+
+    func cancel() { work.cancel() }
+
+    func action(rejoinPending: Bool, connected: Bool) -> Action {
+        if rejoinPending { return .rejoin }
+        return connected && !rejoined ? .kick : .none
+    }
+}
