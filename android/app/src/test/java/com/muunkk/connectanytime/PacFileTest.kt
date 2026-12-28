@@ -59,6 +59,14 @@ class PacFileTest {
         assertEquals("255.255.255.255", Ipv4Range.parse("1.2.3.4/32")!!.mask)
         assertNull(Ipv4Range.from(InetAddress.getByName("::1"), 24))
     }
+    @Test fun convertsUnsignedAddressBytesAndClearsHostBits() {
+        val address = InetAddress.getByName("192.168.129.255")
+        assertEquals(Ipv4Range(0, 0), Ipv4Range.from(address, 0))
+        assertEquals(Ipv4Range(0xc0a88000.toInt(), 17), Ipv4Range.from(address, 17))
+        assertEquals(Ipv4Range(0xc0a881ff.toInt(), 32), Ipv4Range.from(address, 32))
+        assertNull(Ipv4Range.from(address, -1))
+        assertNull(Ipv4Range.from(address, 33))
+    }
     @Test fun validatesDirectRangeInput() {
         assertEquals(2, parseDirectRanges("192.168.68.1/22,\n 10.1.2.3/8")!!.size)
         assertEquals(emptyList<Ipv4Range>(), parseDirectRanges(" \n"))

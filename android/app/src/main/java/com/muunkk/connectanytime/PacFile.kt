@@ -4,31 +4,39 @@ import java.net.InetAddress
 
 internal data class Ipv4Range(val address: Int, val prefix: Int) {
     init { require(prefix in 0..32) }
-    private val bits: Int get() = if (prefix == 0) 0 else -1 shl (32 - prefix)
+    private val bits: Int get() = maskBits(prefix)
     val mask: String get() = dotted(bits)
     fun contains(ip: Int) = (ip and bits) == (address and bits)
     fun overlaps(other: Ipv4Range) = contains(other.address) || other.contains(address)
     override fun toString() = "${dotted(address and bits)}/$prefix"
     companion object {
+        private val prefixPattern = Regex("[0-9]{1,2}")
+        private val octetPattern = Regex("(?:0|[1-9][0-9]{0,2})")
+        private fun maskBits(prefix: Int) = if (prefix == 0) 0 else -1 shl (32 - prefix)
         private fun dotted(ip: Int) = (3 downTo 0).joinToString(".") { ((ip ushr (it * 8)) and 255).toString() }
         fun parse(text: String): Ipv4Range? {
             val parts = text.split('/')
-            if (parts.size != 2 || !parts[1].matches(Regex("[0-9]{1,2}"))) return null
+            if (parts.size != 2 || !parts[1].matches(prefixPattern)) return null
             val prefix = parts[1].toIntOrNull()?.takeIf { it in 0..32 } ?: return null
             val octets = parts[0].split('.')
-            if (octets.size != 4 || octets.any { !it.matches(Regex("(?:0|[1-9][0-9]{0,2})")) || it.toInt() > 255 }) return null
+            if (octets.size != 4 || octets.any { !it.matches(octetPattern) || it.toInt() > 255 }) return null
             val ip = octets.fold(0) { a, b -> (a shl 8) or b.toInt() }
-            return Ipv4Range(ip and (if (prefix == 0) 0 else -1 shl (32 - prefix)), prefix)
+            return Ipv4Range(ip and maskBits(prefix), prefix)
         }
         fun from(address: InetAddress, prefix: Int): Ipv4Range? {
-            if (address.address.size != 4 || prefix !in 0..32) return null
-            return parse("${address.hostAddress}/$prefix")
+            val bytes = address.address
+            if (bytes.size != 4 || prefix !in 0..32) return null
+            val ip = bytes.fold(0) { acc, byte -> (acc shl 8) or (byte.toInt() and 255) }
+            return Ipv4Range(ip and maskBits(prefix), prefix)
         }
     }
 }
 
+private val rangeSeparator = Regex("[,\\s]+")
+private val tailnetRange = Ipv4Range.parse("100.64.0.0/10")!!
+
 internal fun parseDirectRanges(text: String): List<Ipv4Range>? {
-    val entries = text.split(Regex("[,\\s]+")).filter { it.isNotEmpty() }
+    val entries = text.split(rangeSeparator).filter { it.isNotEmpty() }
     if (entries.size > 16) return null
     return entries.map { Ipv4Range.parse(it)?.takeIf { range -> range.prefix >= 8 } ?: return null }
 }
@@ -38,7 +46,7 @@ internal fun pacUrl(address: String, port: Int) = "http://$address:$port$PAC_PAT
 
 internal fun pacFile(proxyAddress: String, port: Int, link: Ipv4Range, home: List<Ipv4Range>): String {
     require(Ipv4Range.parse("$proxyAddress/32") != null && port in 1..65535)
-    val ranges = listOf(Ipv4Range.parse("100.64.0.0/10")!!) + home + link
+    val ranges = listOf(tailnetRange) + home + link
     // Addresses are compared here as numbers. Not isInNet: Apple's calls dnsResolve even for a
     // literal, and nothing in this file may look a name up.
     return """
