@@ -3,6 +3,14 @@ import XCTest
 final class SessionClockTests: XCTestCase {
     private let login = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testSpokenCacheMatchesFormatterInBothDirections() {
+        let cache = SessionClock.SpokenCache()
+        let samples = [-1, 0, 1, 58, 59.999, 60, 61, 119.999, 120, 3599, 3600, 3659, 86399, 86400, 86459, SessionClock.limit]
+        for seconds in samples + samples.reversed() {
+            XCTAssertEqual(cache.value(for: seconds), SessionClock.spoken(seconds), "at \(seconds) seconds")
+        }
+    }
+
     func testSpanUnderADayKeepsTheHour() {
         XCTAssertEqual(SessionClock.span(0), "0:00:00")
         XCTAssertEqual(SessionClock.span(14 * 60 + 7), "0:14:07")
