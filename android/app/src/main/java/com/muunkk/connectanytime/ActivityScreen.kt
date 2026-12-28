@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 
 /** One activity line, split into the "MM-dd HH:mm:ss" stamp ActivityLog writes and its text. */
 data class LogLine(val day: String?, val time: String?, val text: String)
@@ -36,11 +37,27 @@ private val stamp = Regex("""^(\d\d-\d\d) (\d\d:\d\d:\d\d) (.*)$""")
 fun parseLogLine(line: String): LogLine =
     stamp.find(line)?.destructured?.let { (day, time, text) -> LogLine(day, time, text) } ?: LogLine(null, null, line)
 
+internal class ActivityRows(private val lines: List<String>, previous: ActivityRows? = null) {
+    // ActivityLog appends and evicts from the front. A repeated first row can give a
+    // false offset, so verify each match independently before reusing its parse.
+    private val parsed: List<LogLine>
+
+    init {
+        val offset = if (previous == null || lines.isEmpty()) -1 else previous.lines.indexOf(lines.first())
+        parsed = lines.mapIndexed { index, raw ->
+            val old = offset + index
+            if (previous != null && offset >= 0 && previous.lines.getOrNull(old) == raw) previous.parsed[old]
+            else parseLogLine(raw)
+        }
+    }
+
+    val groups = groupLogLines(parsed)
+}
+
 /** Newest first, grouped by day; lines without a stamp stay with the day above them. */
-fun groupLogLines(lines: List<String>): List<Pair<String?, List<LogLine>>> {
+private fun groupLogLines(lines: List<LogLine>): List<Pair<String?, List<LogLine>>> {
     val groups = mutableListOf<Pair<String?, MutableList<LogLine>>>()
-    for (raw in lines.asReversed()) {
-        val line = parseLogLine(raw)
+    for (line in lines.asReversed()) {
         val day = line.day ?: groups.lastOrNull()?.first
         if (groups.isEmpty() || groups.last().first != day) groups += day to mutableListOf()
         groups.last().second += line
@@ -72,7 +89,11 @@ private fun dayLabel(day: String?): String {
 fun ActivityScreen(log: ActivityLog, onBack: () -> Unit, onShare: (List<String>) -> Unit) {
     val lines by log.state.collectAsStateWithLifecycle()
     var confirmClear by rememberSaveable { mutableStateOf(false) }
-    val groups = remember(lines) { groupLogLines(lines) }
+    // Only publish a snapshot after composition succeeds. Older groups stay immutable.
+    val previous = remember(log) { AtomicReference<ActivityRows>() }
+    val rows = remember(log, lines) { ActivityRows(lines, previous.get()) }
+    SideEffect { previous.set(rows) }
+    val groups = rows.groups
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(modifier = Modifier.nestedScroll(scroll.nestedScrollConnection), topBar = {
         MediumFlexibleTopAppBar(
