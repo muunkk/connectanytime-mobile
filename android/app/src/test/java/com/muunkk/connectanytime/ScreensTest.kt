@@ -74,6 +74,10 @@ class ScreensTest {
         val previous = Settings.System.getString(app.contentResolver, setting)
         val login = System.currentTimeMillis() - 3_600_000L
         fun checkEnd(start: Long) {
+            // Compose advances virtual time, but the ticker samples wall time. Give it a
+            // distinct millisecond so the state write can invalidate the clock row.
+            val changedAt = System.currentTimeMillis()
+            compose.waitUntil { System.currentTimeMillis() != changedAt }
             compose.mainClock.advanceTimeBy(2_000)
             val time = android.text.format.DateFormat.getTimeFormat(app).format(java.util.Date(start + SessionClock.LIMIT_MS))
             compose.onNodeWithTag("sessionEnd").assert(hasContentDescription(", $time", substring = true))
