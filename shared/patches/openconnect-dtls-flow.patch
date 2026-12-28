@@ -22,23 +22,30 @@
  		if (!vpninfo->dtls_pkt) {
 --- a/mainloop.c
 +++ b/mainloop.c
-@@ -90,7 +90,14 @@
+@@ -90,7 +90,21 @@
  
  		unmonitor_write_fd(vpninfo, tun);
  
 -		if (os_write_tun(vpninfo, this)) {
 +		int ret = os_write_tun(vpninfo, this);
-+		if (ret) {
 +#ifdef __APPLE__
-+			/* Darwin can still report writable after ENOBUFS.
-+			 * Retry on the next event or in 10 ms, whichever is first. */
-+			if (ret == -ENOBUFS)
-+				*timeout = MIN(*timeout, 10);
++		/* Darwin can report writable even on ENOBUFS. Poll without
++		 * sleeping while the peer drains in bursts. Back off only
++		 * after consecutive failures, keeping earlier deadlines. */
++		if (ret == -ENOBUFS) {
++			static const int delay_ms[] = { 0, 0, 0, 0, 1, 2, 4, 8, 10 };
++			unsigned int n = vpninfo->tun_enobufs;
++			*timeout = MIN(*timeout, delay_ms[n]);
++			if (n + 1 < ARRAY_SIZE(delay_ms))
++				vpninfo->tun_enobufs++;
++		} else
++			vpninfo->tun_enobufs = 0;
 +#endif
++		if (ret) {
  			requeue_packet(&vpninfo->incoming_queue, this);
  			break;
  		}
-@@ -247,6 +254,18 @@
+@@ -247,6 +261,18 @@
  		if (vpninfo->quit_reason)
  			break;
  
@@ -59,27 +66,33 @@
  
 --- a/openconnect-internal.h
 +++ b/openconnect-internal.h
-@@ -667,6 +667,7 @@
+@@ -667,6 +667,10 @@
  
  	int dtls_state;
  	int dtls_need_reconnect;
 +	int dtls_rx_paused;
++#ifdef __APPLE__
++	unsigned int tun_enobufs;
++#endif
  
  	int tcp_blocked_for_udp; /* Some protocols explicitly *tell* the server
  				  * over the TCP channel to switch to UDP. */
 --- a/tun.c
 +++ b/tun.c
-@@ -460,6 +460,9 @@
+@@ -460,6 +460,12 @@
  
  	monitor_fd_new(vpninfo, tun);
  	monitor_read_fd(vpninfo, tun);
++#ifdef __APPLE__
++	vpninfo->tun_enobufs = 0;
++#endif
 +	/* A command callback can replace a blocked TUN just before sleep. */
 +	if (vpninfo->incoming_queue.head)
 +		monitor_write_fd(vpninfo, tun);
  
  	return 0;
  }
-@@ -558,6 +561,10 @@
+@@ -558,6 +564,10 @@
  		 * the queue is full, so theoretically we could check for
  		 * that and retry too.  But it doesn't let us poll() for
  		 * the no-longer-full situation, so let's not bother. */

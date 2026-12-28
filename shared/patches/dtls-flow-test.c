@@ -202,9 +202,74 @@ static void run(enum scenario which, int type)
     }
 }
 
+/* A backlog such as a burst of CSTP traffic shares this TUN write path.
+ * The reader must not pay another full stall timeout every few packets. */
+enum { BURST = 1600, PAYLOAD = 1400 };
+
+static void *drain(void *unused)
+{
+    usleep(100000);
+    struct timespec start, end;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &start));
+    for (int i = 0; i < BURST;) {
+        unsigned char buf[PAYLOAD + 4];
+        ssize_t len = read(tun[1], buf, sizeof(buf));
+        if (len == 1) /* filler */
+            continue;
+        assert(len == PAYLOAD || len == PAYLOAD + 4);
+        int seq;
+        memcpy(&seq, buf + len - sizeof(seq), sizeof(seq));
+        assert(seq == i);
+        i++;
+    }
+    assert(!clock_gettime(CLOCK_MONOTONIC, &end));
+    double elapsed_ms = (end.tv_sec - start.tv_sec) * 1000.0 +
+                        (end.tv_nsec - start.tv_nsec) / 1e6;
+    command(OC_CMD_CANCEL);
+    printf("TUN drained %d packets in %.1f ms\n", BURST, elapsed_ms);
+    /* Allow ample scheduling slack. A fixed 10 ms retry took seconds. */
+    assert(elapsed_ms < 500);
+    return NULL;
+}
+
+static int idle_tcp(struct openconnect_info *v, int *timeout, int readable)
+{
+    return 0;
+}
+
+static void burst(void)
+{
+    vpn = openconnect_vpninfo_new(NULL, NULL, NULL, NULL, quiet, NULL);
+    assert(vpn);
+    struct vpn_proto proto = *vpn->proto;
+    proto.tcp_mainloop = idle_tcp;
+    proto.vpn_close_session = NULL;
+    vpn->proto = &proto;
+    vpn->ip_info.mtu = PAYLOAD;
+    assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, tun));
+    assert(!openconnect_setup_tun_fd(vpn, tun[0]));
+    unsigned char packet[PAYLOAD] = {0x45};
+    while (write(tun[0], packet, 1) > 0) {}
+    assert(errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK);
+    for (int i = 0; i < BURST; i++) {
+        memcpy(packet + PAYLOAD - sizeof(i), &i, sizeof(i));
+        assert(!queue_new_packet(vpn, &vpn->incoming_queue, packet, PAYLOAD));
+    }
+    cmd = openconnect_setup_cmd_pipe(vpn);
+    assert(cmd >= 0);
+    assert(!pthread_create(&thread, NULL, drain, NULL));
+    assert(openconnect_mainloop(vpn, 0, 0) == -EINTR);
+    assert(!pthread_join(thread, NULL));
+    assert(!vpn->incoming_queue.count);
+    openconnect_vpninfo_free(vpn);
+    close(tun[0]);
+    close(tun[1]);
+}
+
 int main(void)
 {
     alarm(10);
+    burst();
     run(NORMAL, SOCK_DGRAM);
     run(BLOCKED, SOCK_STREAM);
     run(BLOCKED, SOCK_DGRAM);
