@@ -255,15 +255,22 @@ private struct EndingSoon: View {
 
 /// The tunnel's recent activity, newest first.
 struct ActivityView: View {
-    @State private var lines: [String] = []
+    @State private var history = ActivityHistory()
 
     var body: some View {
+        let lines = history.lines ?? []
         List(lines.reversed().indices, id: \.self) { index in
             Text(lines.reversed()[index])
                 .font(.caption.monospaced())
                 .textSelection(.enabled)
         }
-        .overlay { if lines.isEmpty { ContentUnavailableView("No activity yet", systemImage: "list.bullet") } }
+        .overlay {
+            if history.lines == nil {
+                ProgressView()
+            } else if lines.isEmpty {
+                ContentUnavailableView("No activity yet", systemImage: "list.bullet")
+            }
+        }
         .navigationTitle("Activity")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -274,12 +281,13 @@ struct ActivityView: View {
                 .disabled(lines.isEmpty)
                 Button("Clear") {
                     ActivityLog.clear()
-                    lines = []
+                    history.clear()
                 }
                 .disabled(lines.isEmpty)
             }
         }
-        .refreshable { lines = ActivityLog.read() }
-        .onAppear { lines = ActivityLog.read() }
+        .refreshable { await history.refresh() }
+        .task { await history.refresh() }
+        .onDisappear { history.invalidate() }
     }
 }
