@@ -55,11 +55,16 @@ data class Prefix(val address: BigInteger, val bits: Int, val width: Int) {
 
             val result = mutableListOf<Prefix>()
             val holes = ArrayList<Prefix>()
-            for (include in distinct) {
+            includesLoop@ for (include in distinct) {
                 holes.clear()
-                excludes.filterTo(holes) { exclude ->
-                    include.width == exclude.width &&
-                        (include.bits == 0 || include.contains(exclude) || exclude.contains(include))
+                for (exclude in excludes) {
+                    if (include.width != exclude.width) continue
+                    // Once covered, no later exclusion can restore this include.
+                    if (exclude.bits <= include.bits) {
+                        if (exclude.bits == 0 || exclude.contains(include)) continue@includesLoop
+                    } else if (include.bits == 0 || include.contains(exclude)) {
+                        holes.add(exclude)
+                    }
                 }
                 appendRoutes(include.copy(address = include.network), holes, 0, holes.size, result)
             }
