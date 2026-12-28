@@ -225,6 +225,14 @@ class Updater internal constructor(
                     mutable.value = ready ?: UpdateState.Failed(
                         if (store.rejectedBy == REJECTED_BY_ANDROID) R.string.update_refused else R.string.update_wrong_app)
                 }
+                // A retag can change both links without changing the APK. If the kept
+                // file no longer verifies, replace it through the usual staged download.
+                ready != null && ready.release.copy(page = release.page, apkUrl = release.apkUrl) == release &&
+                    runCatching { verify(File(dir, release.fileName), release) }.isSuccess -> {
+                    store.pendingUpdate = release.json()
+                    store.lastUpdateCheck = now
+                    mutable.value = ready.copy(release = release)
+                }
                 else -> {
                     store.upToDateAt = 0
                     download(release)

@@ -44,16 +44,17 @@ class UpdaterTest {
     private fun versionOf(bytes: ByteArray) = String(bytes).substringAfter("code=").substringBefore(';').toLong()
     private fun apk(code: Int, extra: String = "") = "apk;code=$code;$extra".toByteArray()
     private fun sha(b: ByteArray) = Updater.hex(MessageDigest.getInstance("SHA-256").digest(b))
-    private fun url(name: String) = "https://github.com/${ReleaseFeed.REPO}/releases/download/v/$name"
+    private fun url(name: String, tag: String = "v") = "https://github.com/${ReleaseFeed.REPO}/releases/download/$tag/$name"
 
-    private fun publish(vararg releases: Pair<Int, ByteArray>, name: (Int) -> String = { "0.9.$it" }) {
+    private fun publish(vararg releases: Pair<Int, ByteArray>, tag: String? = null, name: (Int) -> String = { "0.9.$it" }) {
         val list = JSONArray()
         for ((code, bytes) in releases) {
             val file = "ConnectAnytime-${name(code)}-$code.apk"
-            served[url(file)] = bytes; apks[url(file)] = bytes
-            list.put(JSONObject().put("draft", false).put("html_url", "https://github.com/${ReleaseFeed.REPO}/releases/tag/v$code")
+            val link = url(file, tag ?: "v")
+            served[link] = bytes; apks[link] = bytes
+            list.put(JSONObject().put("draft", false).put("html_url", "https://github.com/${ReleaseFeed.REPO}/releases/tag/${tag ?: "v$code"}")
                 .put("assets", JSONArray().put(JSONObject().put("name", file).put("size", bytes.size).put("state", "uploaded")
-                    .put("digest", "sha256:" + sha(bytes)).put("browser_download_url", url(file)))))
+                    .put("digest", "sha256:" + sha(bytes)).put("browser_download_url", link))))
         }
         feedJson = list.toString()
     }
@@ -100,6 +101,71 @@ class UpdaterTest {
         assertTrue(app.log.state.value.last().contains("Downloaded update"))
         // Survives a restart.
         assertEquals(ready, updater().state.value)
+    }
+
+    @Test @Config(sdk = [29, 35])
+    fun retaggedApkIsVerifiedAgainAndNewLinksSurviveRestart() {
+        val code = current + 1
+        val bytes = apk(code)
+        publish(code to bytes, tag = "v1.0")
+        val u = updater()
+        u.check()
+        val old = (u.state.value as UpdateState.Ready).release
+        publish(code to bytes, tag = "android-v1.0")
+        val moved = old.copy(page = old.page.replace("v1.0", "android-v1.0"),
+            apkUrl = url(old.fileName, "android-v1.0"))
+        var inspections = 0
+        facts = { inspections++; ApkFacts(app.packageName, versionOf(it), setOf("me")) }
+        requests.clear()
+        app.store.lastUpdateCheck = 0
+        u.check()
+        assertEquals(listOf(ReleaseFeed.API), requests.map { it.first })
+        assertEquals(1, inspections)
+        assertEquals(UpdateState.Ready(moved), u.state.value)
+        assertTrue(app.store.lastUpdateCheck > 0)
+        assertEquals(moved, Release.parse(app.store.pendingUpdate!!))
+        assertEquals(u.state.value, updater().state.value)
+    }
+
+    @Test fun retaggedTamperedApkRetriesAfterTruncatedDownload() {
+        val code = current + 1
+        val bytes = apk(code)
+        publish(code to bytes, tag = "v1.0")
+        val u = updater()
+        u.check()
+        val old = (u.state.value as UpdateState.Ready).release
+        val file = File(dir, old.fileName)
+        file.writeBytes(bytes.clone().apply { this[0] = 0 })
+        publish(code to bytes, tag = "android-v1.0")
+        val link = url(old.fileName, "android-v1.0")
+        served[link] = bytes.copyOf(bytes.size - 1)
+        requests.clear()
+        u.check()
+        assertEquals(0L, app.store.lastUpdateCheck)
+        assertEquals(old, Release.parse(app.store.pendingUpdate!!))
+        assertFalse(File(dir, "download.apk").exists())
+
+        served[link] = bytes
+        u.check()
+        assertEquals(listOf(ReleaseFeed.API, link, ReleaseFeed.API, link), requests.map { it.first })
+        assertEquals(old.sha256, sha(file.readBytes()))
+        assertEquals(link, (u.state.value as UpdateState.Ready).release.apkUrl)
+        assertEquals(u.state.value, updater().state.value)
+    }
+
+    @Test fun changedVersionNameOrDigestStillDownloads() {
+        val code = current + 1
+        val u = updater()
+        publish(code to apk(code, "a"))
+        u.check()
+        publish(code to apk(code, "a"), name = { "1.0" })
+        u.check()
+        publish(code to apk(code, "b"), name = { "1.0" })
+        u.check()
+        assertEquals(3, requests.count { it.first != ReleaseFeed.API })
+        val latest = (u.state.value as UpdateState.Ready).release
+        assertEquals("1.0", latest.versionName)
+        assertEquals(sha(apk(code, "b")), latest.sha256)
     }
 
     @Test fun corruptOrOversizedDownloadsAreDeletedAndRetried() {
