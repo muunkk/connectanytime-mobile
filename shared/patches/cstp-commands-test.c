@@ -2,6 +2,8 @@
 #include <config.h>
 #include "openconnect-internal.h"
 #include <assert.h>
+#include <limits.h>
+#include <sys/ioctl.h>
 #include <openssl/ssl.h>
 
 enum { INTERVAL = 128 };
@@ -101,12 +103,21 @@ static void run(int command)
     replacement = next[0];
 
     if (!stop) {
-        /* The command pipe exists but is empty. Drain in a single call. */
-        int timeout = 1000;
+        /* Neither an empty pipe nor a failed FIONREAD should interrupt
+         * the drain. Restore the real pipe before entering the main loop. */
+        int pipe_fd = vpn->cmd_fd;
         idle = 1;
-        assert(!cstp_mainloop(vpn, &timeout, 1));
-        assert(records == 4 * INTERVAL && replies == 1);
-        idle = records = replies = 0;
+        for (int failed = 0; failed <= 1; failed++) {
+            int timeout = 1000, bytes = -1;
+            vpn->cmd_fd = failed ? INT_MAX : pipe_fd;
+            int rc = ioctl(vpn->cmd_fd, FIONREAD, &bytes);
+            assert(failed ? rc == -1 && errno == EBADF : !rc && !bytes);
+            assert(!cstp_mainloop(vpn, &timeout, 1));
+            assert(records == 4 * INTERVAL && replies == 1);
+            records = replies = 0;
+        }
+        vpn->cmd_fd = pipe_fd;
+        idle = 0;
     }
     int ret = openconnect_mainloop(vpn, 0, 0);
     assert(ret == (stop == OC_CMD_PAUSE ? 0 : stop == OC_CMD_DETACH ? -ECONNABORTED : -EINTR));

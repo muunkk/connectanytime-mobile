@@ -5,3 +5,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/../Vendor"
 source ../../shared/host-tests.sh
+run_test patched ../../shared/patches/cstp-commands-test.c -Werror
