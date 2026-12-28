@@ -80,11 +80,14 @@ internal fun widgetModel(state: VpnState, share: TetherShare, usage: TetherUsage
             else -> WidgetLink.Problem
         }
     }
+    // Counts above nine all read “9+” on screen and in TalkBack. Keep those models equal.
+    fun WidgetLink.deviceCount(usage: LinkUsage) = if (this == WidgetLink.InUse) usage.devices.size.coerceAtMost(10) else 0
+
     val usb = link(TetherLink.Usb, usbOn)
     val hotspot = link(TetherLink.Hotspot, hotspotOn)
     return WidgetModel(state.phase(), state.error == StartRule.REFUSAL, if (state.connected) uplink else null,
-        usbOn, usb, if (usb == WidgetLink.InUse) usage.usb.devices.size else 0,
-        hotspotOn, hotspot, if (hotspot == WidgetLink.InUse) usage.hotspot.devices.size else 0,
+        usbOn, usb, usb.deviceCount(usage.usb),
+        hotspotOn, hotspot, hotspot.deviceCount(usage.hotspot),
         // Carried as HotspotWatch decided it; nothing here overrides its Unknown (a restriction, or
         // the hotspot settings just opened) with what the proxy last saw.
         androidHotspot)

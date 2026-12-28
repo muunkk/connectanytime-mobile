@@ -62,6 +62,27 @@ class WidgetTest {
         assertEquals(WidgetLink.Problem, waiting.hotspot)
     }
 
+    @Test fun onlyChangesToDisplayedDeviceCountsChangeTheModel() {
+        val share = TetherShare.Active(1080, usb = TetherShare.Link.Sharing("192.168.42.129"), hotspot = TetherShare.Link.Sharing("10.84.137.1"))
+        fun usage(n: Int) = LinkUsage(List(n) { "10.0.0.${it + 1}" }, n)
+        fun model(usb: Int, hotspot: Int, usbOn: Boolean = true, hotspotOn: Boolean = true) =
+            widgetModel(connected, share, TetherUsage(usage(usb), usage(hotspot)), usbOn, hotspotOn, null)
+
+        val empty = model(0, 0)
+        assertEquals(WidgetLink.Ready, empty.usb)
+        assertEquals(WidgetLink.Ready, empty.hotspot)
+        assertEquals(0, empty.usbDevices)
+        assertEquals(0, empty.hotspotDevices)
+        val many = model(10, 10)
+        assertEquals(10, many.usbDevices)
+        assertEquals(10, many.hotspotDevices)
+        assertEquals(many, model(11, 200))
+        assertEquals(many.copy(usbDevices = 9), model(9, 11))
+        assertEquals(many.copy(hotspotDevices = 9), model(200, 9))
+        assertEquals(model(0, 10, usbOn = false), model(200, 11, usbOn = false))
+        assertEquals(model(10, 0, hotspotOn = false), model(11, 200, hotspotOn = false))
+    }
+
     @Test fun theModelCarriesAndroidsHotspotAsTheWatchDecided() {
         for (state in AndroidHotspot.entries)
             assertEquals(state, widgetModel(connected, TetherShare.Off, TetherUsage(), false, false, null, state).androidHotspot)
