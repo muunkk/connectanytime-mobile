@@ -1,0 +1,68 @@
+package com.muunkk.connectanytime
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.net.SocketException
+import org.junit.Assert.*
+import org.junit.Test
+
+class ProxyBodyTest {
+    private val chunked = ProxyProtocol.Head("POST / HTTP/1.1", listOf("Transfer-Encoding" to "chunked"))
+
+    private class RecordingOutput : ByteArrayOutputStream() {
+        val flushes = mutableListOf<Int>()
+        override fun flush() { flushes += size() }
+    }
+
+    @Test fun fragmentedChunksReuseOneBufferPerBodyAndFlushAtEachBoundary() {
+        fun transfer(): ByteArray {
+            val wire = "000A \t;x=y\r\n0123456789\r\n1\r\nz\r\n0\r\nX: end\r\n\r\nNEXT"
+            val buffers = mutableSetOf<ByteArray>()
+            val input = object : ByteArrayInputStream(wire.toByteArray()) {
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    buffers += b
+                    return super.read(b, off, minOf(3, len))
+                }
+            }
+            val out = RecordingOutput()
+            ProxyProtocol.body(input, out, chunked)
+            assertEquals("a\r\n0123456789\r\n1\r\nz\r\n0\r\n\r\n", out.toString())
+            assertEquals(listOf(13, 15, 19, 21, 26), out.flushes)
+            assertEquals('N'.code, input.read())
+            return buffers.single()
+        }
+        assertNotSame(transfer(), transfer())
+    }
+
+    @Test fun truncatedSecondChunkDoesNotFlushPartialPayload() {
+        val out = RecordingOutput()
+        assertThrows(EOFException::class.java) {
+            ProxyProtocol.body("1\r\nx\r\n3\r\nab".byteInputStream(), out, chunked)
+        }
+        assertEquals("1\r\nx\r\n3\r\nab", out.toString())
+        assertEquals(listOf(4, 6), out.flushes)
+    }
+
+    @Test fun malformedDelimiterFailsAfterPayloadFlush() {
+        val out = RecordingOutput()
+        assertThrows(ProxyFailure::class.java) {
+            ProxyProtocol.body("1\r\nx!\n".byteInputStream(), out, chunked)
+        }
+        assertEquals(listOf(4), out.flushes)
+        assertEquals("1\r\nx", out.toString())
+    }
+
+    @Test fun disconnectDuringPayloadPropagatesWithoutReadingDelimiter() {
+        val failure = SocketException("reset")
+        val input = "1\r\nx\r\n0\r\n\r\n".byteInputStream()
+        val out = object : ByteArrayOutputStream() {
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (size() == 3) throw failure
+                super.write(b, off, len)
+            }
+        }
+        assertSame(failure, assertThrows(SocketException::class.java) { ProxyProtocol.body(input, out, chunked) })
+        assertEquals('\r'.code, input.read())
+    }
+}

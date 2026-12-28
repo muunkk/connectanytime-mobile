@@ -181,9 +181,10 @@ internal object ProxyProtocol {
             (if (chunked) "Transfer-Encoding: chunked\r\n" else "") + "Connection: close\r\n\r\n"
         output.write(text.toByteArray(Charsets.ISO_8859_1)); output.flush()
     }
-    fun copyCount(input: InputStream, output: OutputStream, count: Long) {
+    private val chunkDigits = Regex("[0-9a-fA-F]+")
+
+    private fun copyCount(input: InputStream, output: OutputStream, count: Long, buffer: ByteArray) {
         var left = count
-        val buffer = ByteArray(16384)
         while (left > 0) {
             val n = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
             if (n < 0) throw EOFException()
@@ -192,12 +193,13 @@ internal object ProxyProtocol {
         output.flush()
     }
     fun body(input: InputStream, output: OutputStream, head: Head) {
-        if (!head.chunked()) { copyCount(input, output, head.length() ?: 0); return }
+        val buffer = ByteArray(16384)
+        if (!head.chunked()) { copyCount(input, output, head.length() ?: 0, buffer); return }
         while (true) {
             val chunk = line(input)
             // RFC 9112 §7.1.1 allows BWS before ';', and some servers pad the size with trailing spaces.
             val digits = chunk.substringBefore(';').trimEnd(' ', '\t')
-            if (!digits.matches(Regex("[0-9a-fA-F]+"))) throw ProxyFailure()
+            if (!digits.matches(chunkDigits)) throw ProxyFailure()
             val size = digits.toLongOrNull(16) ?: throw ProxyFailure()
             if (size < 0) throw ProxyFailure()
             output.write("${size.toString(16)}\r\n".toByteArray())
@@ -206,7 +208,7 @@ internal object ProxyProtocol {
                 while (true) { val trailer = line(input); total += trailer.length + 2; if (total > 32768) throw ProxyFailure(); if (trailer.isEmpty()) break }
                 output.write("\r\n".toByteArray()); output.flush(); return
             }
-            copyCount(input, output, size)
+            copyCount(input, output, size, buffer)
             if (byte(input) != 13 || byte(input) != 10) throw ProxyFailure()
             output.write("\r\n".toByteArray()); output.flush()
         }
