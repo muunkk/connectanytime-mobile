@@ -1,0 +1,6 @@
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -505 +505,2 @@
+-			due = ka->last_dpd + ka->dpd / 2;
++			/* A server-supplied one-second DPD must not retry in the same tick. */
++			due = ka->last_dpd + MAX(1, ka->dpd / 2);
