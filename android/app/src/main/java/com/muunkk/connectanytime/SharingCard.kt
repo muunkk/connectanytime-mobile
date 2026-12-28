@@ -2,7 +2,6 @@
 
 package com.muunkk.connectanytime
 
-import android.content.Context
 import android.content.SharedPreferences
 import android.text.format.Formatter
 import androidx.compose.animation.*
@@ -56,7 +55,10 @@ internal fun rememberShares(store: Store, link: TetherLink): Boolean {
 @Composable
 internal fun SharingCard(store: Store, vpn: VpnState, modifier: Modifier = Modifier) {
     val share by ConnectApp.tetherShare.collectAsState()
-    val usage by ConnectApp.tetherUsage.collectAsState()
+    // Traffic changes frequently. Only device membership affects the card and row backgrounds.
+    val usage = ConnectApp.tetherUsage.collectAsState()
+    val usb by remember(usage) { derivedStateOf { usage.value.usb.devices } }
+    val hotspot by remember(usage) { derivedStateOf { usage.value.hotspot.devices } }
     val uplink by ConnectApp.uplink.collectAsState()
     val usbOn = rememberShares(store, TetherLink.Usb)
     val hotspotOn = rememberShares(store, TetherLink.Hotspot)
@@ -67,7 +69,7 @@ internal fun SharingCard(store: Store, vpn: VpnState, modifier: Modifier = Modif
         // While the VPN service isn't running nothing is published; read the switches instead.
         val shown = if (!usbOn && !hotspotOn) TetherShare.Off else share
         val active = shown as? TetherShare.Active
-        val devices = (if (usbOn) usage.usb.devices else emptyList()) + (if (hotspotOn) usage.hotspot.devices else emptyList())
+        val devices = (if (usbOn) usb else emptyList()) + (if (hotspotOn) hotspot else emptyList())
         val inUse = active != null && devices.isNotEmpty()
         val colors = MaterialTheme.colorScheme
         val container by animateColorAsState(if (inUse) colors.secondaryContainer else colors.surfaceContainerHigh,
@@ -97,8 +99,8 @@ internal fun SharingCard(store: Store, vpn: VpnState, modifier: Modifier = Modif
                 }
                 if (vpn.connected) uplink?.let { UplinkLine(it) }
                 Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
-                    LinkRow(TetherLink.Usb, usbOn, shown, usage.usb, 0) { store.setShares(TetherLink.Usb, it) }
-                    LinkRow(TetherLink.Hotspot, hotspotOn, shown, usage.hotspot, 1) {
+                    LinkRow(TetherLink.Usb, usbOn, shown, usb, usage, 0) { store.setShares(TetherLink.Usb, it) }
+                    LinkRow(TetherLink.Hotspot, hotspotOn, shown, hotspot, usage, 1) {
                         store.setShares(TetherLink.Hotspot, it); if (it) store.hotspotExplained = true
                     }
                 }
@@ -155,8 +157,8 @@ private fun Badge(inUse: Boolean, sharing: Boolean) {
 /** One link: what it's doing, who is on it, and its switch. A segmented list item like the
  *  app's other switches, so the whole row toggles with the same press shape and ripple. */
 @Composable
-private fun LinkRow(link: TetherLink, on: Boolean, share: TetherShare, usage: LinkUsage, index: Int, onChange: (Boolean) -> Unit) {
-    val context = LocalContext.current
+private fun LinkRow(link: TetherLink, on: Boolean, share: TetherShare, devices: List<String>,
+    usage: State<TetherUsage>, index: Int, onChange: (Boolean) -> Unit) {
     val hotspot = link == TetherLink.Hotspot
     val state = (share as? TetherShare.Active)?.let { if (hotspot) it.hotspot else it.usb }
     val port = (share as? TetherShare.Active)?.port ?: 1080
@@ -175,7 +177,7 @@ private fun LinkRow(link: TetherLink, on: Boolean, share: TetherShare, usage: Li
     val colors = MaterialTheme.colorScheme
     SegmentedListItem(onClick = { onChange(!on) }, shapes = ListItemDefaults.segmentedShapes(index, 2),
         colors = ListItemDefaults.segmentedColors(
-            containerColor = if (sharing && usage.devices.isNotEmpty()) colors.surfaceContainerLowest else colors.surfaceContainer),
+            containerColor = if (sharing && devices.isNotEmpty()) colors.surfaceContainerLowest else colors.surfaceContainer),
         modifier = Modifier.testTag(if (hotspot) "sharing-hotspot" else "sharing-usb")
             .semantics { role = Role.Switch; toggleableState = ToggleableState(on) },
         leadingContent = {
@@ -187,27 +189,42 @@ private fun LinkRow(link: TetherLink, on: Boolean, share: TetherShare, usage: Li
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 // Announced when it changes; the traffic below changes every few seconds and isn't.
                 Text(status, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                AnimatedVisibility(sharing) { Usage(context, usage) }
+                AnimatedVisibility(sharing) { Usage(link, devices, usage) }
             }
         }) { Text(title) }
 }
 
 @Composable
-private fun Usage(context: Context, usage: LinkUsage) {
+private fun Usage(link: TetherLink, devices: List<String>, usage: State<TetherUsage>) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        if (usage.devices.isEmpty()) {
+        if (devices.isEmpty()) {
             Text(stringResource(R.string.sharing_no_devices), style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
         } else {
-            val count = pluralStringResource(R.plurals.sharing_devices, usage.devices.size, usage.devices.size)
-            val connections = pluralStringResource(R.plurals.sharing_connections, usage.connections, usage.connections)
-            Text("$count · $connections", style = MaterialTheme.typography.labelLarge, color = colors.primary)
-            Text(usage.devices.joinToString(", "), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+            DeviceCount(devices.size, link, usage)
+            Text(devices.joinToString(", "), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
                 color = colors.onSurfaceVariant)
         }
-        if (usage.down > 0 || usage.up > 0) {
-            Text(stringResource(R.string.sharing_traffic, Formatter.formatShortFileSize(context, usage.down),
-                Formatter.formatShortFileSize(context, usage.up)), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-        }
+        Traffic(link, usage)
+    }
+}
+
+@Composable
+private fun DeviceCount(size: Int, link: TetherLink, usage: State<TetherUsage>) {
+    val total by remember(link, usage) { derivedStateOf { usage.value[link].connections } }
+    val count = pluralStringResource(R.plurals.sharing_devices, size, size)
+    val connections = pluralStringResource(R.plurals.sharing_connections, total, total)
+    Text("$count · $connections", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+}
+
+@Composable
+private fun Traffic(link: TetherLink, usage: State<TetherUsage>) {
+    val bytes by remember(link, usage) { derivedStateOf { usage.value[link].let { it.down to it.up } } }
+    val (down, up) = bytes
+    if (down > 0 || up > 0) {
+        val context = LocalContext.current
+        Text(stringResource(R.string.sharing_traffic, Formatter.formatShortFileSize(context, down),
+            Formatter.formatShortFileSize(context, up)), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

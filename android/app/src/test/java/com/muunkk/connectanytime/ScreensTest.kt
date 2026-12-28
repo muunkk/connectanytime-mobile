@@ -42,6 +42,50 @@ class ScreensTest {
     private fun status(prefix: String) =
         compose.onNodeWithTag("status").assert(hasContentDescription("$prefix. ", substring = true))
 
+    @Test @Config(sdk = [29, 35], qualifiers = "w411dp-h891dp")
+    fun sharingCardTracksEachLinkAcrossTrafficAndSwitchChanges() {
+        val vpn = VpnState("Connected", busy = true, connected = true)
+        ConnectApp.mutableState.value = vpn
+        app.store.shareWithTether = true
+        app.store.shareOverHotspot = true
+        val usb = LinkUsage(listOf("192.168.42.10"), 1)
+        val hotspot = LinkUsage(listOf("10.0.0.2"), 2)
+        fun publish(usb: LinkUsage, hotspot: LinkUsage) = compose.runOnIdle {
+            ConnectApp.mutableTetherUsage.value = TetherUsage(usb, hotspot)
+        }
+        ConnectApp.mutableTetherShare.value = TetherShare.Active(1080,
+            usb = TetherShare.Link.Sharing("192.168.42.1"), hotspot = TetherShare.Link.Sharing("10.0.0.1"))
+        try {
+            ConnectApp.mutableTetherUsage.value = TetherUsage(usb, hotspot)
+            compose.setContent { ConnectTheme { SharingCard(app.store, vpn) } }
+            compose.onNodeWithText("2 devices are using the VPN").assertExists()
+            val usbRow = compose.onNodeWithTag("sharing-usb")
+            val hotspotRow = compose.onNodeWithTag("sharing-hotspot")
+            val traffic = hasText(" down · ", substring = true)
+            publish(usb, hotspot.copy(down = 500))
+            hotspotRow.assert(traffic).assert(hasText("500", substring = true))
+            usbRow.assert(!traffic)
+            publish(usb, hotspot.copy(down = 600))
+            hotspotRow.assert(hasText("600", substring = true))
+            publish(usb.copy(up = 100), hotspot.copy(down = 600, connections = 3))
+            usbRow.assert(traffic)
+            hotspotRow.assert(hasText("1 device · 3 connections"))
+            usbRow.performClick()
+            usbRow.assertIsOff().assert(!traffic)
+            compose.onNodeWithText("1 device is using the VPN").assertExists()
+            publish(usb, hotspot.copy(devices = listOf("10.0.0.3")))
+            hotspotRow.assert(hasText("10.0.0.3")).assert(!traffic)
+            app.store.shareWithTether = true
+            usbRow.assertIsOn().assert(hasText("192.168.42.10")).assert(!traffic)
+            publish(LinkUsage(), LinkUsage())
+            compose.onNodeWithText("Ready. No devices are using it yet.").assertExists()
+        } finally {
+            ConnectApp.mutableState.value = VpnState()
+            ConnectApp.mutableTetherShare.value = TetherShare.Off
+            ConnectApp.mutableTetherUsage.value = TetherUsage()
+        }
+    }
+
     @Test fun sessionShowsOnlyWhileUpWithAKnownLoginTime() {
         var state by mutableStateOf(VpnState("Connected", busy = true, connected = true))
         compose.setContent { ConnectTheme { HomeScreen(app.store, state, false, {}, {}, {}, {}) } }
