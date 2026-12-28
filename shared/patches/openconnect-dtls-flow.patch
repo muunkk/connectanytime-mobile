@@ -1,0 +1,92 @@
+--- a/dtls.c
++++ b/dtls.c
+@@ -152,6 +152,7 @@
+ 
+ void dtls_close(struct openconnect_info *vpninfo)
+ {
++	vpninfo->dtls_rx_paused = 0;
+ 	if (vpninfo->dtls_ssl) {
+ 		dtls_ssl_free(vpninfo);
+ 		unmonitor_fd(vpninfo, dtls);
+@@ -274,7 +275,10 @@
+ 		unsigned char *buf;
+ 
+ 		if (vpninfo->incoming_queue.count >= vpninfo->max_qlen) {
+-			work_done = 1;
++			/* Leave writes and keepalives active. A readable socket
++			 * would otherwise wake us repeatedly while TUN is full. */
++			unmonitor_read_fd(vpninfo, dtls);
++			vpninfo->dtls_rx_paused = 1;
+ 			break;
+ 		}
+ 		if (!vpninfo->dtls_pkt) {
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -90,7 +90,14 @@
+ 
+ 		unmonitor_write_fd(vpninfo, tun);
+ 
+-		if (os_write_tun(vpninfo, this)) {
++		int ret = os_write_tun(vpninfo, this);
++		if (ret) {
++#ifdef __APPLE__
++			/* Darwin can still report writable after ENOBUFS.
++			 * Retry on the next event or in 10 ms, whichever is first. */
++			if (ret == -ENOBUFS)
++				*timeout = MIN(*timeout, 10);
++#endif
+ 			requeue_packet(&vpninfo->incoming_queue, this);
+ 			break;
+ 		}
+@@ -247,6 +254,18 @@
+ 		if (vpninfo->quit_reason)
+ 			break;
+ 
++		/* Retry immediately when TUN makes room, even if SSL has
++		 * buffered the next record and the socket is now empty.
++		 * A rehandshake also needs read interest regardless of space. */
++		if (vpninfo->dtls_rx_paused &&
++		    (vpninfo->incoming_queue.count < vpninfo->max_qlen ||
++		     vpninfo->dtls_state != DTLS_ESTABLISHED)) {
++			vpninfo->dtls_rx_paused = 0;
++			monitor_read_fd(vpninfo, dtls);
++			udp_r = 1;
++			did_work++;
++		}
++
+ 		if (vpninfo->need_poll_cmd_fd)
+ 			poll_cmd_fd(vpninfo, 0);
+ 
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -667,6 +667,7 @@
+ 
+ 	int dtls_state;
+ 	int dtls_need_reconnect;
++	int dtls_rx_paused;
+ 
+ 	int tcp_blocked_for_udp; /* Some protocols explicitly *tell* the server
+ 				  * over the TCP channel to switch to UDP. */
+--- a/tun.c
++++ b/tun.c
+@@ -460,6 +460,9 @@
+ 
+ 	monitor_fd_new(vpninfo, tun);
+ 	monitor_read_fd(vpninfo, tun);
++	/* A command callback can replace a blocked TUN just before sleep. */
++	if (vpninfo->incoming_queue.head)
++		monitor_write_fd(vpninfo, tun);
+ 
+ 	return 0;
+ }
+@@ -558,6 +561,10 @@
+ 		 * the queue is full, so theoretically we could check for
+ 		 * that and retry too.  But it doesn't let us poll() for
+ 		 * the no-longer-full situation, so let's not bother. */
++#ifdef __APPLE__
++		if (errno == ENOBUFS)
++			return -ENOBUFS; /* tun_mainloop schedules a retry */
++#endif
+ 		if (errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK) {
+ 			monitor_write_fd(vpninfo, tun);
+ 			return -1;
