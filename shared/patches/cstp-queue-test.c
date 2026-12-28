@@ -118,11 +118,8 @@ static void cycle(struct openconnect_info *v)
     attempts = 0;
 #else
     assert(eligible > 0);
-    if (traffic == PLAIN || traffic == LZS)
+    if (traffic != BOUNDARY)
         assert(bytes < RECORDS * 2400);
-    else if (traffic == ALTERNATING)
-        /* A plain copy can reuse the preceding decompression buffer. */
-        assert(bytes < RECORDS * 10000);
     else
         assert(bytes < RECORDS * 14500);
 #endif

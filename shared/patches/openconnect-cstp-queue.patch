@@ -13,15 +13,17 @@
 +}
 +
 +int decompress_and_queue_packet(struct openconnect_info *vpninfo, int compr_type,
-@@ -885 +895,6 @@
+@@ -885 +895,8 @@
 -	queue_packet(&vpninfo->incoming_queue, new);
-+	/* DTLS also uses this decompressor. */
++	/* DTLS also uses this decompressor. After a successful CSTP copy,
++	 * release the scratch buffer: caching it would make the next plain
++	 * packet copy take the entire receive allocation. */
 +	if (vpninfo->cstp_pkt && buf == vpninfo->cstp_pkt->data &&
 +	    queue_cstp_copy(vpninfo, new))
-+		free_pkt(vpninfo, new);
++		free(new);
 +	else
 +		queue_packet(&vpninfo->incoming_queue, new);
-@@ -1032,2 +1047,4 @@
+@@ -1032,2 +1049,4 @@
 -			queue_packet(&vpninfo->incoming_queue, vpninfo->cstp_pkt);
 -			vpninfo->cstp_pkt = NULL;
 +			if (!queue_cstp_copy(vpninfo, vpninfo->cstp_pkt)) {
