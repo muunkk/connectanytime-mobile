@@ -7,6 +7,7 @@ import android.net.IpPrefix
 import android.net.Network
 import android.net.VpnService
 import android.os.Build
+import android.os.LocaleList
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.service.quicksettings.TileService
@@ -69,6 +70,8 @@ class ConnectVpnService : VpnService() {
     private var server = ""
     private var user = ""
     private var foreground = false
+    // On the service queue, only while the last UI update was a foreground reconnect.
+    private var reconnectLocales: LocaleList? = null
     /** Why the service itself ended the current run, to log instead of OpenConnect's errno. */
     private var endedOnPurpose: String? = null
 
@@ -137,10 +140,17 @@ class ConnectVpnService : VpnService() {
 
     private fun state(status: String, connected: Boolean = false, error: String? = null) {
         if (tetherProxy == null && connected) tetherProxy = TetherProxy(this, app)
-        tetherProxy?.state(connected && !stopping, status == "Reconnecting…" && !stopping)
+        val reconnecting = status == "Reconnecting…"
+        tetherProxy?.state(connected && !stopping, reconnecting && !stopping)
         ConnectApp.mutableState.value = VpnState(status, status != "Not connected", connected, error)
+
+        // Repeated network and native callbacks still drive the proxy and VPN state above.
+        val locales = if (reconnecting && foreground && !stopping) resources.configuration.locales else null
+        if (locales != null && locales == reconnectLocales) return
+        reconnectLocales = null
         if (foreground) getSystemService(android.app.NotificationManager::class.java).notify(Notices.ONGOING, Notices.ongoing(this, status))
         TileService.requestListeningState(this, ComponentName(this, ConnectTileService::class.java))
+        reconnectLocales = locales
     }
     private fun start(manual: Boolean) {
         try {
