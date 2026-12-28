@@ -3,6 +3,9 @@ package com.muunkk.connectanytime
 import androidx.test.core.app.ApplicationProvider
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.RunnableScheduledFuture
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
@@ -19,6 +22,64 @@ class TetherProxyTest {
         companion object {
             @JvmStatic @org.robolectric.annotation.Implementation
             fun __staticInitializer__() = Unit
+        }
+    }
+
+    @Test fun usageBurstsKeepFirstDeadlineAndPublishLatestCounts() {
+        val app = ApplicationProvider.getApplicationContext<ConnectApp>()
+        app.store.shareWithTether = true
+        app.store.shareOverHotspot = false
+        val service = Robolectric.buildService(ConnectVpnService::class.java).get()
+        val binding = TetherProxy.Binding("usb0", TetherLink.Usb, java.net.InetAddress.getByName("127.0.0.1"), 24)
+        var present = true
+        TetherProxy(service, app, 0) { if (present) setOf(binding) else emptySet() }.use { proxy ->
+            fun field(name: String) = TetherProxy::class.java.getDeclaredField(name).apply { isAccessible = true }.get(proxy)
+            val timer = field("timer") as ScheduledThreadPoolExecutor
+            val meter = field("meter") as UsageMeter
+            val changed = TetherProxy::class.java.getDeclaredMethod("usageChanged").apply { isAccessible = true }
+            val reconcile = TetherProxy::class.java.getDeclaredMethod("reconcile").apply { isAccessible = true }
+            val usb = TetherLink.Usb
+            val ip = "192.168.1.2"
+            proxy.state(true, false)
+
+            // Hold the timer thread while checking the queue, then wait for the actual update.
+            fun batch(events: () -> Unit) = timer.submit<ScheduledFuture<*>> {
+                fun pending() = timer.queue.filterIsInstance<RunnableScheduledFuture<*>>()
+                    .single { !it.isPeriodic }
+                changed.invoke(proxy)
+                val first = pending()
+                assertTrue(first.getDelay(TimeUnit.NANOSECONDS) > 0)
+                events()
+                assertSame(first, pending())
+                first
+            }.get(5, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS)
+
+            batch {
+                repeat(200) {
+                    meter.opened(usb, ip, System.nanoTime())
+                    changed.invoke(proxy)
+                    meter.traffic(usb, ip, false, 4096, System.nanoTime())
+                    meter.closed(usb, ip, System.nanoTime())
+                    changed.invoke(proxy)
+                }
+            }
+            assertEquals(LinkUsage(listOf(ip), 0, 819200), ConnectApp.tetherUsage.value.usb)
+            batch {
+                present = false
+                reconcile.invoke(proxy)
+                assertEquals(TetherUsage(), ConnectApp.tetherUsage.value)
+                present = true
+                reconcile.invoke(proxy)
+                meter.opened(usb, ip, System.nanoTime())
+                changed.invoke(proxy)
+            }
+            assertEquals(LinkUsage(listOf(ip), 1), ConnectApp.tetherUsage.value.usb)
+            timer.submit {
+                changed.invoke(proxy)
+                proxy.close()
+            }.get(5, TimeUnit.SECONDS)
+            assertTrue(timer.awaitTermination(5, TimeUnit.SECONDS))
+            assertEquals(TetherUsage(), ConnectApp.tetherUsage.value)
         }
     }
 

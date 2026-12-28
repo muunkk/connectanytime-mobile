@@ -19,7 +19,7 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -48,7 +48,10 @@ sealed interface TetherShare {
 /** One controller per service, serialized reconciliation; accepted sockets belong to a binding. */
 internal class TetherProxy(private val service: ConnectVpnService, private val app: ConnectApp, private val port: Int = 1080,
     private val bindingSource: (() -> Set<Binding>)? = null) : AutoCloseable {
-    private val timer = Executors.newSingleThreadScheduledExecutor()
+    private val timer = ScheduledThreadPoolExecutor(1).apply {
+        // Don't keep the timer alive for a pending status update after close().
+        executeExistingDelayedTasksAfterShutdownPolicy = false
+    }
     private val workers = ThreadPoolExecutor(0, 512, 30, TimeUnit.SECONDS, SynchronousQueue())
     private val listeners = mutableMapOf<Binding, Listener>()
     private val sessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Session>()
@@ -206,10 +209,17 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     @Synchronized private fun publishUsage() {
         if (!closed.get()) ConnectApp.mutableTetherUsage.value = meter.snapshot(System.nanoTime(), sharingLinks)
     }
-    /** A device connected or left: show it now rather than at the next rescan, at most one update queued. */
+    // Start one window at the first open/close. More changes don't push the deadline
+    // back, so even continuous churn gets updates between the two-second rescans.
     private fun usageChanged() {
         if (closed.get() || !usagePending.compareAndSet(false, true)) return
-        runCatching { timer.execute { usagePending.set(false); publishUsage() } }.onFailure { usagePending.set(false) }
+        runCatching {
+            timer.schedule({
+                // A change during the snapshot must be able to queue the next update.
+                usagePending.set(false)
+                publishUsage()
+            }, 100, TimeUnit.MILLISECONDS)
+        }.onFailure { usagePending.set(false) }
     }
     private fun portInUse(e: Exception) = e is java.net.BindException &&
         (e.message.orEmpty().contains("EADDRINUSE") || e.message.orEmpty().contains("in use", ignoreCase = true))
