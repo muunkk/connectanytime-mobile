@@ -201,7 +201,6 @@ struct SessionSection: View {
 
     var body: some View {
         Section {
-            // Both rows tick on the same second, counted from the login.
             TimelineView(.periodic(from: loginAt, by: 1)) { context in
                 let elapsed = context.date.timeIntervalSince(loginAt)
                 // Time left rounds up, so it reads 0:00:00 only at the limit.
@@ -217,27 +216,47 @@ struct SessionSection: View {
                 .accessibilityValue(SessionClock.spoken(shown))
                 .accessibilityHint(showsRemaining ? "Shows how long the session has lasted" : "Shows the time left")
             }
-            TimelineView(.periodic(from: loginAt, by: 1)) { context in
-                LabeledContent("Ends") {
-                    switch SessionClock.end(loginAt: loginAt, now: context.date) {
-                    case .at(let date):
-                        let day = SessionClock.day(of: date, now: context.date)
-                        Text("\(day), \(date.formatted(date: .omitted, time: .shortened))")
-                    // Orange marks it; the text keeps full contrast.
-                    case .inMinutes(let minutes):
-                        EndingSoon(text: "in \(minutes) min")
-                            .accessibilityLabel("in \(minutes) \(minutes == 1 ? "minute" : "minutes")")
-                    case .soon:
-                        EndingSoon(text: "soon")
-                    }
-                }
-                .monospacedDigit()
-            }
+            SessionEndRow(loginAt: loginAt)
         } header: {
             Text("Session")
         } footer: {
             Text("Up to 72 hours, or 3 hours with no traffic.")
         }
+    }
+}
+
+private struct SessionEndRow: View {
+    let loginAt: Date
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.calendar) private var calendar
+    @Environment(\.timeZone) private var timeZone
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        var calendar = calendar
+        calendar.timeZone = timeZone
+        let schedule = SessionEndSchedule(loginAt: loginAt, calendar: calendar)
+        let timeStyle = Date.FormatStyle(date: .omitted, time: .shortened, locale: locale,
+                                        calendar: calendar, timeZone: timeZone)
+        return TimelineView(schedule) { context in
+            LabeledContent("Ends") {
+                switch SessionClock.end(loginAt: loginAt, now: context.date) {
+                case .at(let date):
+                    let day = SessionClock.day(of: date, now: context.date, calendar: calendar, locale: locale)
+                    Text("\(day), \(date.formatted(timeStyle))")
+                // Orange marks it; the text keeps full contrast.
+                case .inMinutes(let minutes):
+                    EndingSoon(text: "in \(minutes) min")
+                        .accessibilityLabel("in \(minutes) \(minutes == 1 ? "minute" : "minutes")")
+                case .soon:
+                    EndingSoon(text: "soon")
+                }
+            }
+            .monospacedDigit()
+        }
+        // Recompute the current tick and local midnights on resume or a calendar change.
+        .id(schedule)
+        .id(scenePhase)
     }
 }
 
