@@ -251,10 +251,30 @@ static void burst(void)
     unsigned char packet[PAYLOAD] = {0x45};
     while (write(tun[0], packet, 1) > 0) {}
     assert(errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK);
+#ifdef __APPLE__
+    int enobufs = errno == ENOBUFS;
+#endif
     for (int i = 0; i < BURST; i++) {
         memcpy(packet + PAYLOAD - sizeof(i), &i, sizeof(i));
         assert(!queue_new_packet(vpn, &vpn->incoming_queue, packet, PAYLOAD));
     }
+#ifdef __APPLE__
+    /* With no progress the retry should settle at 10 ms. Productive
+     * passes skip the wait, so the first idle retry should be short. */
+    if (enobufs) {
+        int timeout;
+        for (int i = 0; i < 12; i++) {
+            timeout = 100;
+            tun_mainloop(vpn, &timeout, 0, 0);
+        }
+        assert(timeout == 10);
+        tun_mainloop(vpn, &timeout, 0, 1);
+        timeout = 100;
+        tun_mainloop(vpn, &timeout, 0, 0);
+        assert(timeout > 0 && timeout <= 2);
+        assert(vpn->incoming_queue.count == BURST);
+    }
+#endif
     cmd = openconnect_setup_cmd_pipe(vpn);
     assert(cmd >= 0);
     assert(!pthread_create(&thread, NULL, drain, NULL));
