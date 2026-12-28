@@ -695,9 +695,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             wanted = nil
             return finishReconnect(epoch: want.epoch)
         }
+        // stopTunnel runs off queue and can cancel while a large route list is built.
+        guard !stopping else { return }
         log("Applying new tunnel settings from the server")
+        let settings = Self.networkSettings(want.config)
+        guard !stopping else { return }
         applyingSettings = true
-        setTunnelNetworkSettings(Self.networkSettings(want.config)) { [epoch = want.epoch] error in
+        setTunnelNetworkSettings(settings) { [epoch = want.epoch] error in
             self.queue.async {
                 self.applyingSettings = false
                 if error == nil { self.installedKey = key }
@@ -787,33 +791,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         logger.log("\(message, privacy: .public)")
         // Not the retry countdowns, which would push out what led up to them.
         if !message.hasPrefix("sleep ") { ActivityLog.add(message) }
-    }
-
-    /// Own the bridge data before it is freed. Keep route lists intact until we
-    /// know we need to install them, even if another apply is still in flight.
-    private struct TunnelConfig {
-        let key: String
-        let remoteAddress: String
-        let address, netmask, address6: String?
-        let includes, excludes: String?
-        let dns: [String]
-        let domain, splitDNS: String?
-        let mtu: Int32
-
-        init(_ cfg: ocb_config, server: String) {
-            func str(_ p: UnsafeMutablePointer<CChar>?) -> String? { p.map { String(cString: $0) } }
-            key = String(cString: cfg.key)
-            remoteAddress = str(cfg.gateway) ?? server
-            address = str(cfg.addr)
-            netmask = str(cfg.netmask)
-            address6 = str(cfg.addr6)
-            includes = str(cfg.split_includes)
-            excludes = str(cfg.split_excludes)
-            dns = [cfg.dns.0, cfg.dns.1, cfg.dns.2].compactMap(str)
-            domain = str(cfg.domain)
-            splitDNS = str(cfg.split_dns)
-            mtu = cfg.mtu
-        }
     }
 
     private static func networkSettings(_ cfg: TunnelConfig) -> NEPacketTunnelNetworkSettings {

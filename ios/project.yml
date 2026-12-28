@@ -121,12 +121,14 @@ targets:
       - Tests
       - Tunnel/ReconnectWindow.swift
       - Tunnel/SplitRoute.swift
+      - Tunnel/TunnelConfig.swift
       - Tunnel/RefusedStarts.swift
       - Tunnel/SavedSession.swift
       - Shared/Shared.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.muunkk.connectanytime.tests
+        SWIFT_OBJC_BRIDGING_HEADER: Tunnel/Tunnel-Bridging-Header.h
         GENERATE_INFOPLIST_FILE: YES
 schemes:
   ConnectAnytimeTests:
