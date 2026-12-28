@@ -1,10 +1,13 @@
 package com.muunkk.connectanytime
 
+import android.app.Application
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
 import android.content.ComponentName
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.WorkManager
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -17,6 +20,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -25,7 +29,15 @@ class WidgetBurstTest {
     private val online = VpnState("Connected", busy = true, connected = true)
     private val retry = VpnState("Reconnecting…", busy = true)
 
-    @After fun reset() { ConnectApp.mutableState.value = VpnState() }
+    @After fun reset() {
+        ConnectApp.mutableState.value = VpnState()
+        // When the app schedules WorkManager startup, wait for its SQLite queue before
+        // Robolectric switches SDKs. Leave apps without on-demand initialization alone.
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        if (app is Configuration.Provider) {
+            WorkManager.getInstance(app).getWorkInfosByTag("startup-test").get(10, TimeUnit.SECONDS)
+        }
+    }
 
     @Test fun shortReconnectsSkipRequestsButSustainedChangesReachBothCollectors() = runTest {
         val app = ApplicationProvider.getApplicationContext<ConnectApp>()
