@@ -396,7 +396,7 @@ class Updater internal constructor(
                 try {
                     installer.openSession(id).use { session ->
                         session.openWrite("base.apk", 0, file.length()).use { output ->
-                            file.inputStream().use { it.copyTo(output) }
+                            file.inputStream().use { it.copyTo(output, bufferSize = 128 * 1024) }
                             session.fsync(output)
                         }
                         store.installSession = id
