@@ -27,6 +27,7 @@ class ConnectApp : Application() {
     private val widgets = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
     lateinit var log: ActivityLog
     val updater by lazy { Updater(this) }
+    internal val widgetRefreshes = WidgetRefreshes()
     internal lateinit var hotspot: HotspotWatch
         private set
     override fun onCreate() {
@@ -46,7 +47,9 @@ class ConnectApp : Application() {
         // Android's own hotspot, for the widget's hotspot button (HotspotWatch.kt).
         hotspot = HotspotWatch(this, publish = { mutableAndroidHotspot.value = it }).also { it.start() }
         // Keeps the home screen widget in step with the VPN, sharing and the switches.
-        widgets.launch { ConnectWidget.changes(this@ConnectApp).collect { ConnectWidget.refresh(this@ConnectApp) } }
+        widgets.launch {
+            widgetRefreshes.collect(ConnectWidget.changes(this@ConnectApp)) { ConnectWidget.refresh(this@ConnectApp) }
+        }
     }
     companion object {
         internal val SHARE_KEYS = setOf("shareWithTether", "shareOverHotspot")
