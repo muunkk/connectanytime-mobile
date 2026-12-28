@@ -253,6 +253,8 @@ class LogicTest {
         assertEquals("0:00:00", SessionClock.span(0))
         assertEquals("0:14:07", SessionClock.span((14 * 60 + 7) * 1000L))
         assertEquals("2:14:07", SessionClock.span((2 * 3600 + 14 * 60 + 7) * 1000L))
+        assertEquals("0:59:59", SessionClock.span(3_599_999))
+        assertEquals("1:00:00", SessionClock.span(3_600_500))
         assertEquals("23:59:59", SessionClock.span(86_399_999))
         assertEquals("0:00:00", SessionClock.span(-5_000))
     }
