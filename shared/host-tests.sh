@@ -30,6 +30,9 @@ build() {
     echo "$sum" > "$work/build.sha256"
   fi
   grep -q 'define HAVE_HPKE_SUPPORT 1' "$oc/config.h" || { echo "OpenConnect built without STRAP support"; exit 1; }
+  if [ "$work" = "$HOST/patched" ]; then
+    run_test patched ../../shared/patches/dtls-retry-test.c -Werror
+  fi
 }
 
 
