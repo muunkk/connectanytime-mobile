@@ -1,5 +1,7 @@
 package com.muunkk.connectanytime
 
+import java.math.BigInteger
+import java.util.Random
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -61,6 +63,39 @@ class LogicTest {
         }
         assertTrue(Prefix.complement(includes, listOf(Prefix.parse("0.0.0.0/0"))).isEmpty())
         assertEquals(includes, Prefix.complement(includes, listOf(Prefix.parse("192.168.0.0/16"))))
+    }
+    private fun checkComplement(includes: List<Prefix>, excludes: List<Prefix>) {
+        val expected = excludes.fold(includes.distinct()) { routes, exclude ->
+            routes.flatMap { it.subtract(exclude) }
+        }
+        assertEquals("includes=$includes excludes=$excludes", expected, Prefix.complement(includes, excludes))
+    }
+    @Test fun complementPreservesOrderDuplicatesAndHostBitsLikeSequentialSubtraction() {
+        val raw = Prefix(BigInteger.valueOf(17), 24, 32)
+        val includes = listOf(Prefix.parse("::/0"), raw, Prefix.parse("0.0.0.0/25"),
+            raw, raw.copy(address = BigInteger.ZERO), Prefix.parse("0.0.0.0/0"))
+        val excludes = listOf(Prefix.parse("0.0.0.7/32"), Prefix.parse("ffff::1/128"),
+            raw.copy(bits = 26), Prefix.parse("0.0.0.7/32"), Prefix.parse("0.0.0.128/25"))
+        checkComplement(includes, emptyList())
+        checkComplement(includes, listOf(Prefix.parse("::/0")))
+        checkComplement(includes, excludes)
+        checkComplement(includes, excludes.reversed())
+        checkComplement(includes, excludes + Prefix.parse("0.0.0.0/0"))
+    }
+    @Test fun complementMatchesSequentialSubtractionForRandomNestedNetworks() {
+        val random = Random(42)
+        repeat(200) {
+            val width = if (random.nextBoolean()) 32 else 128
+            val base = BigInteger(width, random).shiftRight(16).shiftLeft(16)
+            fun prefix() = Prefix(base.or(BigInteger(16, random)), width - random.nextInt(17), width)
+            val includes = List(random.nextInt(5)) { prefix() } + Prefix(base, width - 16, width)
+            val excludes = List(random.nextInt(20)) { prefix() }
+            checkComplement(includes, excludes)
+        }
+    }
+    @Test fun complementMatchesSequentialSubtractionForScatteredExclusions() {
+        val excludes = List(128) { Prefix.parse("10.${it * 71 % 256}.0.0/24") }
+        checkComplement(listOf(Prefix.parse("0.0.0.0/0")), excludes)
     }
     @Test fun ipv6ComplementAlsoWorks() {
         val result = Prefix.complement(listOf(Prefix.parse("::/0")), listOf(Prefix.parse("2001:db8::/32")))
