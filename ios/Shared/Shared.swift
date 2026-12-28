@@ -82,6 +82,25 @@ enum SessionClock {
         return f
     }
 
+    /// One entry per session view. Above a minute the spoken value omits seconds,
+    /// even while the visible clock continues to tick. Calendar includes the time zone.
+    final class SpokenCache {
+        private var last: (minute: Int, locale: Locale, calendar: Calendar, value: String)?
+
+        func value(for seconds: TimeInterval) -> String {
+            guard seconds >= 60 else { return SessionClock.spoken(seconds) }
+            let minute = Int(seconds / 60)
+            let locale = Locale.current
+            let calendar = Calendar.current
+            if let last, last.minute == minute, last.locale == locale, last.calendar == calendar {
+                return last.value
+            }
+            let value = SessionClock.spoken(seconds)
+            last = (minute, locale, calendar, value)
+            return value
+        }
+    }
+
     enum End: Equatable {
         case at(Date)          // an hour or more away
         case inMinutes(Int)    // 1–59

@@ -197,6 +197,7 @@ struct ContentView: View {
 /// Tapping the first row switches it to the time left; that choice is kept.
 struct SessionSection: View {
     let loginAt: Date
+    @State private var spoken = SessionClock.SpokenCache()
     @AppStorage("sessionShowsRemaining") private var showsRemaining = false
 
     var body: some View {
@@ -214,7 +215,7 @@ struct SessionSection: View {
                 }
                 .tint(.primary)
                 .accessibilityLabel(label)
-                .accessibilityValue(SessionClock.spoken(shown))
+                .accessibilityValue(spoken.value(for: shown))
                 .accessibilityHint(showsRemaining ? "Shows how long the session has lasted" : "Shows the time left")
             }
             TimelineView(.periodic(from: loginAt, by: 1)) { context in
