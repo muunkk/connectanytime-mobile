@@ -15,6 +15,42 @@ class ProxyBodyTest {
         override fun flush() { flushes += size() }
     }
 
+    @Test fun absentAndZeroLengthsFlushOnceWithoutConsumingInput() {
+        for (headers in listOf(emptyList(), listOf("Content-Length" to "0"))) {
+            val input = "NEXT".byteInputStream()
+            val out = RecordingOutput()
+            ProxyProtocol.body(input, out, ProxyProtocol.Head("GET / HTTP/1.1", headers))
+            assertEquals(listOf(0), out.flushes)
+            assertEquals('N'.code, input.read())
+        }
+    }
+
+    @Test fun fixedBodiesBoundTheBufferAndFlushOnlyAfterTheLastByte() {
+        for (size in listOf(1, 128, 16384, 16385, 65536)) {
+            val payload = ByteArray(size) { it.toByte() }
+            val input = object : ByteArrayInputStream(payload + 'N'.code.toByte()) {
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    assertEquals(minOf(size, 16384), b.size)
+                    return super.read(b, off, minOf(len, 997))
+                }
+            }
+            val head = ProxyProtocol.Head("POST / HTTP/1.1", listOf("Content-Length" to size.toString()))
+            val out = RecordingOutput()
+            ProxyProtocol.body(input, out, head)
+            assertArrayEquals(payload, out.toByteArray())
+            assertEquals(listOf(size), out.flushes)
+            assertEquals('N'.code, input.read())
+        }
+    }
+
+    @Test fun largeDeclaredLengthDoesNotOverflowOrFlushOnEarlyEof() {
+        val head = ProxyProtocol.Head("POST / HTTP/1.1", listOf("Content-Length" to Long.MAX_VALUE.toString()))
+        val out = RecordingOutput()
+        assertThrows(EOFException::class.java) { ProxyProtocol.body("x".byteInputStream(), out, head) }
+        assertEquals("x", out.toString())
+        assertTrue(out.flushes.isEmpty())
+    }
+
     @Test fun fragmentedChunksReuseOneBufferPerBodyAndFlushAtEachBoundary() {
         fun transfer(): ByteArray {
             val wire = "000A \t;x=y\r\n0123456789\r\n1\r\nz\r\n0\r\nX: end\r\n\r\nNEXT"

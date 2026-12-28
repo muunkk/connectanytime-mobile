@@ -193,8 +193,13 @@ internal object ProxyProtocol {
         output.flush()
     }
     fun body(input: InputStream, output: OutputStream, head: Head) {
+        if (!head.chunked()) {
+            val count = head.length() ?: 0
+            if (count == 0L) output.flush()
+            else copyCount(input, output, count, ByteArray(minOf(16384L, count).toInt()))
+            return
+        }
         val buffer = ByteArray(16384)
-        if (!head.chunked()) { copyCount(input, output, head.length() ?: 0, buffer); return }
         while (true) {
             val chunk = line(input)
             // RFC 9112 §7.1.1 allows BWS before ';', and some servers pad the size with trailing spaces.
