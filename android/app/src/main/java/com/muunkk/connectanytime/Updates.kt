@@ -506,7 +506,7 @@ class Updater internal constructor(
         const val RETRY_AFTER = 30_000L
         private const val SILENT_GRACE = 120_000L
         private const val STAGING = "download.apk"
-        internal fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
+        internal fun hex(bytes: ByteArray) = bytes.toHexString()
 
         /** The installed certificates must all be among the update's signers or its history
          *  (which allows key rotation). Where Android can't read them, its installer's own
