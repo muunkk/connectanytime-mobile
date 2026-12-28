@@ -17,6 +17,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -87,7 +89,7 @@ internal fun UpdateBanner(update: UpdateState, vpn: VpnState, restarts: Boolean,
                         Text(stringResource(R.string.update_try_again))
                     }
                 } else if (update is UpdateState.Installing) {
-                    LoadingIndicator(Modifier.size(40.dp))
+                    UpdateSpinner(Modifier.size(40.dp))
                 } else {
                     Button(onClick = onInstall, shapes = ButtonDefaults.shapes(), modifier = Modifier.heightIn(min = 48.dp)) {
                         Text(stringResource(R.string.update_install))
@@ -122,7 +124,7 @@ internal fun UpdateSegment(index: Int, count: Int, store: Store, update: UpdateS
             SegmentedListItem(colors = segmentColors(), onClick = onCheck, enabled = !checking, shapes = shapes,
                 modifier = Modifier.testTag("update-check"),
                 leadingContent = { Icon(painterResource(R.drawable.ic_update), contentDescription = null) },
-                trailingContent = if (checking) { { LoadingIndicator(Modifier.size(32.dp)) } } else null,
+                trailingContent = if (checking) { { UpdateSpinner(Modifier.size(32.dp)) } } else null,
                 supportingContent = {
                     val failed = update as? UpdateState.Failed
                     Text(when (update) {
@@ -153,7 +155,7 @@ private fun Downloading(update: UpdateState.Downloading) {
             Text(stringResource(R.string.update_percent, (update.progress * 100).toInt()), style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        LinearWavyProgressIndicator(progress = { update.progress }, modifier = Modifier.fillMaxWidth())
+        UpdateBar(update.progress)
     }
 }
 
@@ -166,7 +168,7 @@ private fun Installing(update: UpdateState.Installing, onRetry: () -> Unit) {
             Text(stringResource(R.string.update_installing_help), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        LinearWavyProgressIndicator(Modifier.fillMaxWidth())
+        UpdateBar()
         if (retry) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(stringResource(R.string.update_installing_slow), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f, fill = false))
@@ -204,5 +206,30 @@ private fun ReadyToInstall(context: Context, update: UpdateState.Ready, vpn: Vpn
                 Icon(painterResource(R.drawable.ic_open_external), contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
             }
         }
+    }
+}
+
+// Include the scroll viewport clip below the pinned toolbar. Start animated for first placement
+// and keep a static Material frame for the first draw when scrolling back into view.
+@Composable
+private fun UpdateSpinner(modifier: Modifier) {
+    var visible by remember { mutableStateOf(true) }
+    val indicator = modifier.onGloballyPositioned { visible = !it.boundsInWindow().isEmpty }
+    if (visible) LoadingIndicator(indicator)
+    else LoadingIndicator(progress = { 0f }, polygons = LoadingIndicatorDefaults.IndeterminateIndicatorPolygons,
+        modifier = indicator.clearAndSetSemantics { progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate })
+}
+
+@Composable
+private fun UpdateBar(progress: Float? = null) {
+    var visible by remember { mutableStateOf(true) }
+    val indicator = Modifier.fillMaxWidth().onGloballyPositioned { visible = !it.boundsInWindow().isEmpty }
+    when {
+        progress != null && visible -> LinearWavyProgressIndicator(progress = { progress }, modifier = indicator)
+        progress != null -> LinearWavyProgressIndicator(progress = { progress }, modifier = indicator, waveSpeed = 0.dp)
+        visible -> LinearWavyProgressIndicator(indicator)
+        // Zero wave speed alone still animates the indeterminate segments.
+        else -> LinearWavyProgressIndicator(progress = { 0f }, waveSpeed = 0.dp, stopSize = 0.dp,
+            modifier = indicator.clearAndSetSemantics { progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate })
     }
 }

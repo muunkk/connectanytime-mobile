@@ -3,6 +3,8 @@ package com.muunkk.connectanytime
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.v2.runAndroidComposeUiTest
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.Dispatchers
 import org.json.JSONArray
@@ -492,15 +494,17 @@ class UpdaterTest {
         assertTrue(u.state.value is UpdateState.UpToDate)
     }
 
+    @OptIn(ExperimentalTestApi::class)
     @Test fun theAppOpensTheConfirmationWhileInFront() {
         app.store.autoUpdate = false // no real network from MainActivity.onStart
-        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).setup().get()
-        val confirm = Intent("android.content.pm.action.CONFIRM_INSTALL")
-        app.updater.offerConfirmation(confirm)
-        shadowOf(android.os.Looper.getMainLooper()).idle()
-        org.robolectric.shadows.ShadowLooper.idleMainLooper()
-        assertEquals(confirm.action, shadowOf(activity).nextStartedActivity?.action)
-        assertNull(app.updater.takeConfirmation()) // taken once
+        runAndroidComposeUiTest<MainActivity> {
+            val confirm = Intent("android.content.pm.action.CONFIRM_INSTALL")
+            runOnIdle { app.updater.offerConfirmation(confirm) }
+            runOnIdle {
+                assertEquals(confirm.action, shadowOf(requireNotNull(activity)).nextStartedActivity?.action)
+                assertNull(app.updater.takeConfirmation()) // taken once
+            }
+        }
     }
 
     @Test fun anUpdateDoesNotChangeWhetherTheVpnRestarts() {
