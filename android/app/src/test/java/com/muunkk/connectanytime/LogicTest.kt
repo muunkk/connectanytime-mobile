@@ -133,6 +133,19 @@ class LogicTest {
             checkComplement(includes, excludes)
         }
     }
+    @Test fun redundantExclusionsPreserveLaterFamiliesAndOverlappingIncludes() {
+        val includes = listOf("10.0.0.0/24", "10.0.0.128/25", "fd00::/124", "10.0.0.0/25").map(Prefix::parse)
+        val hosts = listOf("10.0.0.200/32", "fd00::f/128", "10.0.0.65/32").map(Prefix::parse)
+        val repeated = List(4096) { hosts[it % hosts.size] }
+        val covering = listOf("10.0.0.64/26", "fd00::8/125", "10.0.0.128/25").map(Prefix::parse)
+
+        // The final /25 removes the second include after its scratch list has filled.
+        // The first and last includes independently contribute the same surviving /26.
+        val expected = listOf("10.0.0.0/26", "fd00::/125", "10.0.0.0/26").map(Prefix::parse)
+        assertEquals(expected, Prefix.complement(includes, repeated + covering))
+        assertEquals(expected, Prefix.complement(includes, covering + repeated))
+    }
+
     @Test fun complementMatchesSequentialSubtractionForScatteredExclusions() {
         val excludes = List(128) { Prefix.parse("10.${it * 71 % 256}.0.0/24") }
         checkComplement(listOf(Prefix.parse("0.0.0.0/0")), excludes)
