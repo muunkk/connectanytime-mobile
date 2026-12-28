@@ -501,9 +501,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pathMonitor?.cancel()
         pathMonitor = nil
         lastNetwork = nil
-        watchdog?.cancel()
-        watchdog = nil
-        outage = nil
+        clearOutage()
         givingUp = false
         pendingReconnect?.cancel()
         pendingReconnect = nil
@@ -650,12 +648,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         pathMonitor = monitor
         monitor.start(queue: queue)
-
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 10, repeating: 10)
-        timer.setEventHandler { [weak self] in self?.checkReconnect() }
-        timer.resume()
-        watchdog = timer
     }
 
     /// `attempt`: OpenConnect is starting a connection attempt, so the watchdog
@@ -663,7 +655,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func reconnecting(attempt: Bool = false) {
         reasserting = true
         reconnectEpoch += 1
-        if outage == nil { outage = ReconnectWindow(online: lastNetwork != "offline") }
+        if outage == nil {
+            outage = ReconnectWindow(online: lastNetwork != "offline")
+            // Keep one cadence across attempts, even while offline or between sessions.
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 10, repeating: 10)
+            timer.setEventHandler { [weak self] in self?.checkReconnect() }
+            timer.resume()
+            watchdog = timer
+        }
         if attempt { outage?.lastAttempt = .now }
     }
 
@@ -725,6 +725,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard epoch == reconnectEpoch else { return }
         if outage != nil { log("Back up") }
         reasserting = false
+        clearOutage()
+    }
+
+    private func clearOutage() {
+        watchdog?.cancel()
+        watchdog = nil
         outage = nil
     }
 
