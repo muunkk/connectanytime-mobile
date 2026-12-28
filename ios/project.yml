@@ -119,6 +119,7 @@ targets:
     platform: iOS
     sources:
       - Tests
+      - App/ActivityExport.swift
       - Tunnel/ReconnectWindow.swift
       - Tunnel/SplitRoute.swift
       - Tunnel/RefusedStarts.swift
