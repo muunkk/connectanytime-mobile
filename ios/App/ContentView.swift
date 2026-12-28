@@ -198,10 +198,13 @@ struct ContentView: View {
 struct SessionSection: View {
     let loginAt: Date
     @AppStorage("sessionShowsRemaining") private var showsRemaining = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var clockRevision = 0
 
     var body: some View {
         Section {
-            TimelineView(.periodic(from: loginAt, by: 1)) { context in
+            let schedule = SessionDurationSchedule(loginAt: loginAt, showsRemaining: showsRemaining)
+            TimelineView(schedule) { context in
                 let elapsed = context.date.timeIntervalSince(loginAt)
                 // Time left rounds up, so it reads 0:00:00 only at the limit.
                 let shown = showsRemaining ? (SessionClock.limit - elapsed).rounded(.up) : elapsed
@@ -215,6 +218,12 @@ struct SessionSection: View {
                 .accessibilityLabel(label)
                 .accessibilityValue(SessionClock.spoken(shown))
                 .accessibilityHint(showsRemaining ? "Shows how long the session has lasted" : "Shows the time left")
+            }
+            .id(schedule)
+            .id(scenePhase)
+            .id(clockRevision)
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                clockRevision += 1
             }
             SessionEndRow(loginAt: loginAt)
         } header: {
