@@ -159,8 +159,31 @@ enum VPNQuickControl {
     static func wait(_ c: NEVPNConnection, whileIn states: Set<NEVPNStatus>, upTo seconds: TimeInterval = 2,
                      untilDisconnected: Bool = false) async {
         let deadline = Date().addingTimeInterval(seconds)
-        while states.contains(c.status), Date() < deadline, !(untilDisconnected && ConnectIntent.disconnected) {
-            do { try await Task.sleep(for: .milliseconds(100)) } catch { return } // cancelled
+        guard states.contains(c.status), seconds > 0, !Task.isCancelled else { return }
+
+        // Notifications only prompt a fresh read. Buffer one wake so a change between
+        // reading status and suspending isn't lost, and recheck after registration.
+        let (wakes, signal) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        let observer = NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange, object: c, queue: nil
+        ) { _ in signal.yield(()) }
+        // Keep polling for missed notifications and Disconnect from another process.
+        let poll = Task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                signal.yield(())
+            }
+        }
+        defer {
+            NotificationCenter.default.removeObserver(observer)
+            poll.cancel()
+            signal.finish()
+        }
+
+        var iterator = wakes.makeAsyncIterator()
+        while !Task.isCancelled, states.contains(c.status), Date() < deadline,
+              !(untilDisconnected && ConnectIntent.disconnected) {
+            guard await iterator.next() != nil else { return }
         }
     }
 
