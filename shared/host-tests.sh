@@ -29,6 +29,9 @@ build() {
       { echo "Building OpenConnect in $work failed:"; tail -20 "$work/build.log"; exit 1; }
     echo "$sum" > "$work/build.sha256"
   fi
+  if [ "$work" = "$HOST/patched" ]; then
+    run_test patched ../../shared/patches/dpd-retry-test.c -Werror
+  fi
   grep -q 'define HAVE_HPKE_SUPPORT 1' "$oc/config.h" || { echo "OpenConnect built without STRAP support"; exit 1; }
 }
 
