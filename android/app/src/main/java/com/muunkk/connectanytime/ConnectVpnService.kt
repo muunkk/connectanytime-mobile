@@ -365,6 +365,9 @@ class ConnectVpnService : VpnService() {
             applyConfig(cfg)
             connected()
             run()
+            // This session started after the pending change. Changes reported
+            // during rejoin can only arm their own debounce later on this same queue.
+            debounce?.cancel(false)
         } catch (e: Exception) {
             freeSession()
             if (stopping) finish(null)
