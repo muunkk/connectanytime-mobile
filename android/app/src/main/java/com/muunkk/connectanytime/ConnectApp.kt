@@ -1,6 +1,8 @@
 package com.muunkk.connectanytime
 
 import android.app.Application
+import androidx.work.Configuration
+import androidx.work.WorkManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -21,7 +23,9 @@ internal fun uplinkOf(cm: android.net.ConnectivityManager?, network: android.net
 
 data class VpnState(val status: String = "Not connected", val busy: Boolean = false, val connected: Boolean = false, val error: String? = null)
 
-class ConnectApp : Application() {
+class ConnectApp : Application(), Configuration.Provider {
+    override fun getWorkManagerConfiguration() = Configuration.Builder().build()
+
     private lateinit var tetherPreferenceListener: android.content.SharedPreferences.OnSharedPreferenceChangeListener
     lateinit var store: Store
     private val widgets = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
@@ -42,6 +46,9 @@ class ConnectApp : Application() {
             if (key in SHARE_KEYS) refreshTetherState()
         }
         store.prefs.registerOnSharedPreferenceChangeListener(tetherPreferenceListener)
+        // Recover persisted Glance work even when no widgets remain after a force-stop.
+        // A receiver or job service racing this launch uses the same Configuration.Provider.
+        widgets.launch { WorkManager.getInstance(this@ConnectApp) }
         Notices.channels(this)
         // Android's own hotspot, for the widget's hotspot button (HotspotWatch.kt).
         hotspot = HotspotWatch(this, publish = { mutableAndroidHotspot.value = it }).also { it.start() }
