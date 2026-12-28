@@ -66,7 +66,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     @Volatile private var sharingLinks = emptySet<TetherLink>()
     private val usagePending = AtomicBoolean()
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if ((key in ConnectApp.SHARE_KEYS || key == "proxySetup") && !closed.get()) runCatching { timer.execute { reconcile() } }
+        if ((key == null || key in ConnectApp.SHARE_KEYS || key == "proxySetup") && !closed.get()) runCatching { timer.execute { reconcile() } }
     }
     /** Interfaces Android says it is tethering on, from its sticky broadcast; null if unknown. */
     @Volatile private var tethered: Set<String>? = null
