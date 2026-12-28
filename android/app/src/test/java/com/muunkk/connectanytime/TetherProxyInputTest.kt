@@ -97,7 +97,7 @@ class TetherProxyInputTest {
             var counted = 0
             val input = proxyInput(ByteArray(8192).inputStream(), parse) { counted += it }
             assertEquals(0, input.read())
-            assertEquals(if (parse) 2048 else 1, counted)
+            assertEquals(if (parse) 1024 else 1, counted)
         }
     }
 

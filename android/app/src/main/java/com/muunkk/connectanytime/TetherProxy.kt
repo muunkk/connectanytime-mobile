@@ -57,7 +57,7 @@ internal inline fun proxyInput(source: InputStream, parse: Boolean = true, cross
         override fun available() = 0
     }
     // Bound read-ahead for small requests. Tunnel downloads never parse a header.
-    return if (parse) metered.buffered(2048) else metered
+    return if (parse) metered.buffered(1024) else metered
 }
 
 /** One controller per service, serialized reconciliation; accepted sockets belong to a binding. */
