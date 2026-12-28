@@ -293,7 +293,7 @@ class Updater internal constructor(
                 var done = 0L
                 var shown = -1
                 (r.body ?: throw IOException("no body")).let { input ->
-                    staging.outputStream().use { output ->
+                    staging.outputStream().buffered(64 * 1024).use { output ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
                             val n = input.read(buffer)
