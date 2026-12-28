@@ -69,7 +69,7 @@ class Store(private val context: Context) {
         get() = prefs.getBoolean("shareOverHotspot", false)
         set(v) { prefs.edit().putBoolean("shareOverHotspot", v).apply() }
     var proxySetup: ProxySetup
-        get() = runCatching { ProxySetup.valueOf(prefs.getString("proxySetup", null).orEmpty()) }.getOrDefault(ProxySetup.Manual)
+        get() = runCatching { prefs.getString("proxySetup", null)?.let(ProxySetup::valueOf) }.getOrNull() ?: ProxySetup.Manual
         set(v) { prefs.edit().putString("proxySetup", v.name).apply() }
     internal var directRanges: List<Ipv4Range>
         get() = parseDirectRanges(prefs.getString("directRanges", null) ?: "192.168.68.0/22")
