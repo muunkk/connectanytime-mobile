@@ -15,6 +15,12 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [32], application = Application::class)
 class LegacyRouteTest {
+    // Match the legacy service until #41 lands. Kotlin prefers the production
+    // Prefix.inetAddress member over this fallback when both are present.
+    @Suppress("EXTENSION_SHADOWED_BY_MEMBER")
+    private val Prefix.inetAddress: InetAddress
+        get() = InetAddress.getByName(text.substringBefore("/"))
+
     @Test fun builderAcceptsLegacyRoutesAfterAddressConversion() {
         val builder = VpnService().Builder()
         // Guard against a no-op Builder silently accepting every route.
@@ -29,7 +35,7 @@ class LegacyRouteTest {
         assertEquals(3592, routes.count { it.width == 32 })
         assertEquals(120, routes.count { it.width == 128 })
         for (route in routes) {
-            val address = InetAddress.getByName(route.text.substringBefore("/"))
+            val address = route.inetAddress
             assertEquals(route.width, address.address.size * 8)
             assertEquals(route.address, BigInteger(1, address.address))
             builder.addRoute(address, route.bits)
