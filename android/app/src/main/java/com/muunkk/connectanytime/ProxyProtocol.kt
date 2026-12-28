@@ -91,12 +91,16 @@ internal object ProxyProtocol {
     }
     // Byte-at-a-time header parsing deliberately leaves tunnel/body bytes untouched.
     fun line(input: InputStream, max: Int = 8192, obsText: Boolean = false): String {
-        val out = StringBuilder()
+        return readLine(input, StringBuilder(), max, obsText).toString()
+    }
+
+    private fun readLine(input: InputStream, out: StringBuilder, max: Int = 8192, obsText: Boolean = false): StringBuilder {
+        out.setLength(0)
         while (out.length <= max) {
             val b = byte(input)
             if (b == 13) {
                 if (byte(input) != 10) throw ProxyFailure()
-                return out.toString()
+                return out
             }
             if (b !in 32..126 && b != 9 && !(obsText && b in 128..255)) throw ProxyFailure()
             out.append(b.toChar())
@@ -181,7 +185,31 @@ internal object ProxyProtocol {
             (if (chunked) "Transfer-Encoding: chunked\r\n" else "") + "Connection: close\r\n\r\n"
         output.write(text.toByteArray(Charsets.ISO_8859_1)); output.flush()
     }
-    private val chunkDigits = Regex("[0-9a-fA-F]+")
+    private val crlf = "\r\n".toByteArray()
+
+    private fun forwardChunkSize(line: StringBuilder, output: OutputStream, buffer: ByteArray): Long {
+        // Allow padding before an extension (RFC 9112 §7.1.1) or at the end of the size.
+        var end = 0
+        while (end < line.length && line[end] != ';') end++
+        while (end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t')) end--
+        if (end == 0) throw ProxyFailure()
+
+        // Stage at most 16 significant digits in the payload buffer. Emit only after validation.
+        var size = 0L
+        var count = 0
+        for (i in 0 until end) {
+            val digit = line[i].digitToIntOrNull(16) ?: throw ProxyFailure()
+            if (size > (Long.MAX_VALUE ushr 4)) throw ProxyFailure()
+            size = (size shl 4) + digit
+            if (size != 0L || i == end - 1) {
+                buffer[count++] = "0123456789abcdef"[digit].code.toByte()
+            }
+        }
+        buffer[count++] = '\r'.code.toByte()
+        buffer[count++] = '\n'.code.toByte()
+        output.write(buffer, 0, count)
+        return size
+    }
 
     private fun copyCount(input: InputStream, output: OutputStream, count: Long, buffer: ByteArray) {
         var left = count
@@ -200,22 +228,23 @@ internal object ProxyProtocol {
             return
         }
         val buffer = ByteArray(16384)
+        val lineBuffer = StringBuilder()
         while (true) {
-            val chunk = line(input)
-            // RFC 9112 §7.1.1 allows BWS before ';', and some servers pad the size with trailing spaces.
-            val digits = chunk.substringBefore(';').trimEnd(' ', '\t')
-            if (!digits.matches(chunkDigits)) throw ProxyFailure()
-            val size = digits.toLongOrNull(16) ?: throw ProxyFailure()
-            if (size < 0) throw ProxyFailure()
-            output.write("${size.toString(16)}\r\n".toByteArray())
+            val size = forwardChunkSize(readLine(input, lineBuffer), output, buffer)
             if (size == 0L) {
                 var total = 0
-                while (true) { val trailer = line(input); total += trailer.length + 2; if (total > 32768) throw ProxyFailure(); if (trailer.isEmpty()) break }
-                output.write("\r\n".toByteArray()); output.flush(); return
+                do {
+                    val trailer = readLine(input, lineBuffer)
+                    total += trailer.length + 2
+                    if (total > 32768) throw ProxyFailure()
+                } while (trailer.isNotEmpty())
+                output.write(crlf)
+                output.flush()
+                return
             }
             copyCount(input, output, size, buffer)
             if (byte(input) != 13 || byte(input) != 10) throw ProxyFailure()
-            output.write("\r\n".toByteArray()); output.flush()
+            output.write(crlf); output.flush()
         }
     }
 }
