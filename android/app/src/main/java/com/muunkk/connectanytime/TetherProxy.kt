@@ -45,6 +45,19 @@ sealed interface TetherShare {
     }
 }
 
+// Meter socket reads below the buffer so read-ahead counts once, even across the
+// handoff from parsing to body or tunnel forwarding. Keep using this same stream.
+internal inline fun proxyInput(source: InputStream, crossinline onRead: (Int) -> Unit): InputStream {
+    return object : FilterInputStream(source) {
+        override fun read(): Int = super.read().also { if (it >= 0) onRead(1) }
+        override fun read(b: ByteArray, off: Int, len: Int): Int =
+            `in`.read(b, off, len).also { if (it > 0) onRead(it) }
+
+        // Let the buffer return a short read immediately without probing the socket for more.
+        override fun available() = 0
+    }.buffered()
+}
+
 /** One controller per service, serialized reconciliation; accepted sockets belong to a binding. */
 internal class TetherProxy(private val service: ConnectVpnService, private val app: ConnectApp, private val port: Int = 1080,
     private val bindingSource: (() -> Set<Binding>)? = null) : AutoCloseable {
@@ -291,10 +304,10 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         }
         @Synchronized fun register(socket: Socket) { if (ended) { socket.close(); throw ProxyFailure() }; sockets.add(socket) }
         /** Counts what's read: from the client is upload, from the remote end download. */
-        private fun input(socket: Socket, up: Boolean): InputStream = object : FilterInputStream(socket.getInputStream()) {
-            private fun count(n: Int) { val now = System.nanoTime(); activity = now; meter.traffic(link, device, up, n, now) }
-            override fun read(): Int = super.read().also { if (it >= 0) count(1) }
-            override fun read(b: ByteArray, off: Int, len: Int): Int = `in`.read(b, off, len).also { if (it > 0) count(it) }
+        private fun input(socket: Socket, up: Boolean): InputStream = proxyInput(socket.getInputStream()) { n ->
+            val now = System.nanoTime()
+            activity = now
+            meter.traffic(link, device, up, n, now)
         }
         fun run() {
             var socks = false; var tunnel = false; var replied = false
