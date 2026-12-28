@@ -2,6 +2,7 @@ package com.muunkk.connectanytime
 
 import java.net.InetAddress
 import java.math.BigInteger
+import java.util.Collections
 import java.util.Locale
 
 /** No DNS lookups while parsing routes supplied by the server. */
@@ -56,11 +57,9 @@ data class Prefix(val address: BigInteger, val bits: Int, val width: Int) {
             val holes = ArrayList<Prefix>()
             for (include in distinct) {
                 holes.clear()
-                for (exclude in excludes) {
-                    if (exclude.width != include.width) continue
-                    if (include.bits == 0 || include.contains(exclude) || exclude.contains(include)) {
-                        holes.add(exclude)
-                    }
+                excludes.filterTo(holes) { exclude ->
+                    include.width == exclude.width &&
+                        (include.bits == 0 || include.contains(exclude) || exclude.contains(include))
                 }
                 appendRoutes(include.copy(address = include.network), holes, 0, holes.size, result)
             }
@@ -69,8 +68,9 @@ data class Prefix(val address: BigInteger, val bits: Int, val width: Int) {
 
         // Every exclusion in [start, end) intersects this route. Partition that slice
         // in place so each child only visits its own exclusions, even for IPv6 /128s.
-        private fun appendRoutes(route: Prefix, holes: ArrayList<Prefix>, start: Int, end: Int,
-                                 result: MutableList<Prefix>) {
+        private fun appendRoutes(
+            route: Prefix, holes: ArrayList<Prefix>, start: Int, end: Int, result: MutableList<Prefix>
+        ) {
             if (start == end) {
                 result.add(route)
                 return
@@ -82,8 +82,8 @@ data class Prefix(val address: BigInteger, val bits: Int, val width: Int) {
                 val hole = holes[i]
                 if (hole.bits <= route.bits) return // Covers the entire route.
                 if (!hole.address.testBit(bit)) {
-                    holes[i] = holes[split]
-                    holes[split++] = hole
+                    Collections.swap(holes, split, i)
+                    split++
                 }
             }
             // Lower half first preserves subtract's order within each original include.

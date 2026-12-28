@@ -64,11 +64,51 @@ class LogicTest {
         assertTrue(Prefix.complement(includes, listOf(Prefix.parse("0.0.0.0/0"))).isEmpty())
         assertEquals(includes, Prefix.complement(includes, listOf(Prefix.parse("192.168.0.0/16"))))
     }
-    private fun checkComplement(includes: List<Prefix>, excludes: List<Prefix>) {
+    private fun checkComplement(includes: List<Prefix>, excludes: List<Prefix>): List<Prefix> {
         val expected = excludes.fold(includes.distinct()) { routes, exclude ->
             routes.flatMap { it.subtract(exclude) }
         }
-        assertEquals("includes=$includes excludes=$excludes", expected, Prefix.complement(includes, excludes))
+        val actual = Prefix.complement(includes, excludes)
+        assertEquals("includes=$includes excludes=$excludes", expected, actual)
+        return actual
+    }
+
+    @Test fun complementExhaustsEveryPrefixAndExclusionSetInFourAddresses() {
+        for (width in listOf(32, 128)) {
+            // All seven CIDRs in a /30 or /126, paired with their literal address sets.
+            val blocks = listOf(0..3, 0..1, 2..3, 0..0, 1..1, 2..2, 3..3)
+            val prefixes = blocks.map { block ->
+                Prefix(BigInteger.valueOf(block.first.toLong()), width - Integer.numberOfTrailingZeros(block.count()), width)
+            }
+            for (mask in 0 until (1 shl blocks.size)) {
+                val excluded = blocks.indices.filter { mask and (1 shl it) != 0 }
+                val holes = excluded.map { prefixes[it] }
+                for (i in blocks.indices) {
+                    val routes = checkComplement(listOf(prefixes[i]), holes)
+                    // Expand via the literal ranges, independently of contains and subtract.
+                    val expected = blocks[i].filter { address -> excluded.none { address in blocks[it] } }
+                    val actual = routes.flatMap { blocks[prefixes.indexOf(it)] }
+                    assertEquals("width=$width include=$i mask=$mask", expected, actual)
+                }
+            }
+        }
+    }
+
+    @Test fun complementHandlesFirstAndLastHostsAndBothSidesOfTheHighBit() {
+        for (width in listOf(32, 128)) {
+            val root = Prefix(BigInteger.ZERO, 0, width)
+            val high = BigInteger.ONE.shiftLeft(width - 1)
+            val halves = listOf(Prefix(BigInteger.ZERO, 1, width), Prefix(high, 1, width))
+            val hosts = listOf(BigInteger.ZERO, high - BigInteger.ONE, high, high + high - BigInteger.ONE)
+                .map { Prefix(it, width, width) }
+            checkComplement(emptyList(), hosts)
+            checkComplement(listOf(root), hosts.reversed())
+            assertTrue(checkComplement(hosts, hosts.reversed()).isEmpty())
+            assertTrue(checkComplement(listOf(root), hosts + halves).isEmpty())
+            assertTrue(checkComplement(halves + hosts, listOf(root)).isEmpty())
+            assertEquals(listOf(halves.first()), checkComplement(listOf(root), listOf(halves.last())))
+            assertEquals(listOf(halves.last()), checkComplement(listOf(root), listOf(halves.first())))
+        }
     }
     @Test fun complementPreservesOrderDuplicatesAndHostBitsLikeSequentialSubtraction() {
         val raw = Prefix(BigInteger.valueOf(17), 24, 32)
