@@ -202,8 +202,43 @@ enum ActivityLog {
 
     static func appending(_ entries: [String], to history: String) -> String {
         // Each pending entry counts once, even if its message contains newlines.
-        let saved = entries.count >= maxLines ? [] : lines(in: history)
-        return (saved + entries).suffix(maxLines).joined(separator: "\n")
+        let limit = maxLines - entries.count
+        guard limit > 0, !history.isEmpty else { return entries.suffix(maxLines).joined(separator: "\n") }
+
+        var history = history
+        return history.withUTF8 { bytes in
+            // Keep only the last limit nonempty ranges, even for oversized histories.
+            var ranges: [Range<Int>] = []
+            ranges.reserveCapacity(limit)
+            var oldest = 0
+            var hasBlanks = false
+            var lastEnd = 0
+            forEachLine(in: bytes) { range in
+                if !ranges.isEmpty && range.lowerBound > lastEnd + 1 { hasBlanks = true }
+                lastEnd = range.upperBound
+                if ranges.count < limit {
+                    ranges.append(range)
+                } else {
+                    ranges[oldest] = range
+                    oldest = (oldest + 1) % limit
+                }
+            }
+
+            guard !ranges.isEmpty else { return entries.joined(separator: "\n") }
+            var result: String
+            if hasBlanks {
+                let ordered = ranges[oldest...] + ranges[..<oldest]
+                result = ordered.map { String(decoding: bytes[$0], as: UTF8.self) }.joined(separator: "\n")
+            } else {
+                // Normal logs need just one decode of the retained suffix.
+                result = String(decoding: bytes[ranges[oldest].lowerBound..<lastEnd], as: UTF8.self)
+            }
+            for entry in entries {
+                result += "\n"
+                result += entry
+            }
+            return result
+        }
     }
 
     static func read() -> [String] {
@@ -211,20 +246,33 @@ enum ActivityLog {
     }
 
     static func lines(in history: String) -> [String] {
-        // LF is a single UTF-8 byte. Swift's Character split treats CRLF as
-        // one character, so keep those pairs intact and skip empty fields.
         var history = history
         return history.withUTF8 { bytes in
             var result: [String] = []
-            var start = 0
-            for i in bytes.indices where bytes[i] == 10 {
-                if i > start && bytes[i - 1] == 13 { continue }
-                if i > start { result.append(String(decoding: bytes[start..<i], as: UTF8.self)) }
-                start = i + 1
-            }
-            if start < bytes.count { result.append(String(decoding: bytes[start...], as: UTF8.self)) }
+            forEachLine(in: bytes) { result.append(String(decoding: bytes[$0], as: UTF8.self)) }
             return result
         }
+    }
+
+    // Match String.split on LF, keeping CRLF intact and skipping empty fields.
+    private static func forEachLine(in bytes: UnsafeBufferPointer<UInt8>, _ visit: (Range<Int>) -> Void) {
+        var start = 0
+        var cursor = 0
+        while cursor < bytes.count {
+            // Search only the remaining bytes. memchr avoids a Swift loop per byte.
+            let newline = bytes[cursor...].withUnsafeBytes { tail -> Int? in
+                guard let base = tail.baseAddress, let lf = memchr(base, 10, tail.count) else {
+                    return nil
+                }
+                return cursor + base.distance(to: lf)
+            }
+            guard let end = newline else { break }
+            cursor = end + 1
+            if end > start && bytes[end - 1] == 13 { continue }
+            if start < end { visit(start..<end) }
+            start = cursor
+        }
+        if start < bytes.count { visit(start..<bytes.count) }
     }
 
     static func clear() { KeychainItem.delete(account) }
