@@ -4,6 +4,7 @@ package com.muunkk.connectanytime
 
 import android.content.Intent
 import android.provider.Settings
+import android.text.format.DateFormat
 import androidx.compose.animation.*
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateIntAsState
@@ -336,8 +337,12 @@ private fun SessionEnd(end: SessionClock.End, now: Long, tabular: androidx.compo
     val colors = MaterialTheme.colorScheme
     val (text, spoken) = when (end) {
         is SessionClock.End.At -> {
-            val time = android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(end.atMs))
             val zone = java.time.ZoneId.systemDefault()
+            // Recheck clock settings on each tick, but only format when an input changes.
+            val locale = context.resources.configuration.locales[0]
+            val time = remember(end.atMs, zone, locale, DateFormat.is24HourFormat(context)) {
+                DateFormat.getTimeFormat(context).format(java.util.Date(end.atMs))
+            }
             val day = java.time.Instant.ofEpochMilli(end.atMs).atZone(zone).toLocalDate()
             // From `now`, not the system clock, so it's redrawn at midnight.
             val today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()

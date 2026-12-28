@@ -68,6 +68,38 @@ class ScreensTest {
         state = VpnState()
         compose.onNodeWithTag("sessionTime").assertDoesNotExist()
     }
+    @Test fun sessionEndFollowsClockSettingsAndNewLoginWhileConnected() {
+        val zone = java.util.TimeZone.getDefault()
+        val setting = Settings.System.TIME_12_24
+        val previous = Settings.System.getString(app.contentResolver, setting)
+        val login = System.currentTimeMillis() - 3_600_000L
+        fun checkEnd(start: Long) {
+            // Compose advances virtual time, but the ticker samples wall time. Give it a
+            // distinct millisecond so the state write can invalidate the clock row.
+            val changedAt = System.currentTimeMillis()
+            compose.waitUntil { System.currentTimeMillis() != changedAt }
+            compose.mainClock.advanceTimeBy(2_000)
+            val time = android.text.format.DateFormat.getTimeFormat(app).format(java.util.Date(start + SessionClock.LIMIT_MS))
+            compose.onNodeWithTag("sessionEnd").assert(hasContentDescription(", $time", substring = true))
+        }
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"))
+            Settings.System.putString(app.contentResolver, setting, "24")
+            app.store.prefs.edit().putLong("loginAt", login).commit()
+            home(VpnState("Connected", busy = true, connected = true))
+            checkEnd(login)
+            Settings.System.putString(app.contentResolver, setting, "12")
+            checkEnd(login)
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Tokyo"))
+            checkEnd(login)
+            val next = login + 1_800_000L
+            app.store.prefs.edit().putLong("loginAt", next).commit()
+            checkEnd(next)
+        } finally {
+            java.util.TimeZone.setDefault(zone)
+            Settings.System.putString(app.contentResolver, setting, previous)
+        }
+    }
     @Test fun missingVpnSettingsDoesNotCloseHome() {
         shadowOf(app).checkActivities(true)
         home()
