@@ -20,7 +20,6 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -50,13 +49,13 @@ sealed interface TetherShare {
 internal class TetherProxy(private val service: ConnectVpnService, private val app: ConnectApp, private val port: Int = 1080,
     private val bindingSource: (() -> Set<Binding>)? = null) : AutoCloseable {
     private val timer = Executors.newSingleThreadScheduledExecutor()
-    @Volatile private var rescan: ScheduledFuture<*>? = null
     private val workers = ThreadPoolExecutor(0, 512, 30, TimeUnit.SECONDS, SynchronousQueue())
     private val listeners = mutableMapOf<Binding, Listener>()
     private val sessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Session>()
     private val closed = AtomicBoolean()
     @Volatile private var connected = false
     @Volatile private var reconnecting = false
+    @Volatile private var rescan: java.util.concurrent.ScheduledFuture<*>? = null
     private val bindFailures = mutableSetOf<Binding>()
     // Atomic, not the controller monitor: reconcile and close hold that while joining this
     // accept thread, which would then wait out the join timeout to log a refusal.
