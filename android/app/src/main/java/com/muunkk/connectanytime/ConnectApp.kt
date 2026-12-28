@@ -1,6 +1,7 @@
 package com.muunkk.connectanytime
 
 import android.app.Application
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -11,12 +12,14 @@ enum class Uplink { MobileData, WiFi, Ethernet, Other }
 internal fun uplinkOf(cm: android.net.ConnectivityManager?, network: android.net.Network?): Uplink? {
     if (network == null) return null
     val caps = runCatching { cm?.getNetworkCapabilities(network) }.getOrNull() ?: return Uplink.Other
-    return when {
-        caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> Uplink.MobileData
-        caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> Uplink.WiFi
-        caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> Uplink.Ethernet
-        else -> Uplink.Other
-    }
+    return caps.uplink()
+}
+
+internal fun NetworkCapabilities.uplink(): Uplink = when {
+    hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Uplink.MobileData
+    hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Uplink.WiFi
+    hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Uplink.Ethernet
+    else -> Uplink.Other
 }
 
 data class VpnState(val status: String = "Not connected", val busy: Boolean = false, val connected: Boolean = false, val error: String? = null)

@@ -45,7 +45,6 @@ class ConnectVpnService : VpnService() {
     private var watch: NetworkWatch? = null
     /** The physical network the VPN runs over; its kind is shown on the sharing card and widget. */
     private var underlying: Network? = null
-        set(value) { field = value; ConnectApp.mutableUplink.value = uplinkOf(getSystemService(ConnectivityManager::class.java), value) }
     private var networkBaseline = NetworkBaseline()
     private var online = false
     private var watchdog: ScheduledFuture<*>? = null
@@ -426,11 +425,12 @@ class ConnectVpnService : VpnService() {
     }
     private fun watchNetwork() {
         val cm = getSystemService(ConnectivityManager::class.java)
-        watch = NetworkWatch(cm) { n, id ->
+        watch = NetworkWatch(cm) { n, id, display ->
             native.setNetwork(n?.networkHandle ?: 0)
             queue.execute {
                 val changed = networkBaseline.changed(id)
                 underlying = n
+                display.applyIfCurrent { ConnectApp.mutableUplink.value = it }
                 setUnderlyingNetworks(n?.let { arrayOf(it) } ?: emptyArray())
                 accountDown(SystemClock.uptimeMillis())
                 online = n != null
@@ -481,8 +481,13 @@ class ConnectVpnService : VpnService() {
      *  the current physical network itself: one that came back (or went) during the
      *  retry waits would otherwise leave DNS on a stale handle. */
     private fun refreshNetwork() {
-        underlying = physicalNetwork(getSystemService(ConnectivityManager::class.java))
+        readUnderlyingNetwork()
         native.setNetwork(underlying?.networkHandle ?: 0)
+    }
+    private fun readUnderlyingNetwork() {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        underlying = physicalNetwork(cm)
+        ConnectApp.mutableUplink.value = uplinkOf(cm, underlying)
     }
     @Suppress("DEPRECATION")
     private fun physicalNetwork(cm: ConnectivityManager): Network? {
@@ -526,7 +531,7 @@ class ConnectVpnService : VpnService() {
         if (cfg.mtu > 0) builder.setMtu(cfg.mtu)
         // Set the physical network before establish, then keep it up to date.
         if (underlying == null) {
-            underlying = physicalNetwork(getSystemService(ConnectivityManager::class.java))
+            readUnderlyingNetwork()
         }
         builder.setUnderlyingNetworks(underlying?.let { arrayOf(it) } ?: emptyArray())
         // Never allowBypass. The caller closes the old fd only after this one is up.
@@ -572,6 +577,7 @@ class ConnectVpnService : VpnService() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         // Leave nothing from this run for a restart in the same instance.
         installed = null; serverConfig = null; networkBaseline = NetworkBaseline(); online = false; underlying = null
+        ConnectApp.mutableUplink.value = null
         down = false; downOnline = 0; givingUp = false; endedOnPurpose = null
         backoff.reset()
         main.post {
