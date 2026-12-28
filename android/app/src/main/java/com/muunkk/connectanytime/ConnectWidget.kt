@@ -56,6 +56,29 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.onEach
+
+// The app and each drawing session debounce independently. A session can start on a
+// transient model or draw it just before expiring, even if the app sees A → A.
+internal class WidgetRefreshes {
+    @Volatile private var requested: WidgetModel? = null
+
+    fun drawing(model: WidgetModel) {
+        if (model != requested) invalidate()
+    }
+
+    fun invalidate() { requested = null }
+
+    suspend fun collect(changes: Flow<WidgetModel>, refresh: suspend () -> Boolean) {
+        var lastSuccess: WidgetModel? = null
+        changes.collect { model ->
+            if (model == lastSuccess && model == requested) return@collect
+            // Publish before suspending so a concurrent invalidation survives completion.
+            requested = model
+            lastSuccess = if (refresh()) model else null
+        }
+    }
+}
 
 /** One link as the widget shows it. */
 internal enum class WidgetLink { Off, Starts, Waiting, Ready, InUse, Problem }
@@ -112,11 +135,11 @@ class ConnectWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val app = context.applicationContext as ConnectApp
         app.hotspot.refresh() // what Android holds now, in case broadcasts were held while the app was idle
-        val initial = current(context)
+        val initial = current(context).also(app.widgetRefreshes::drawing)
         provideContent {
             // Followed while this drawing session lasts: Glance doesn't rerun provideGlance for an
             // update during a session, so a value read once above would go stale.
-            val model by remember { changes(app) }.collectAsState(initial)
+            val model by remember { changes(app).onEach(app.widgetRefreshes::drawing) }.collectAsState(initial)
             // Android 12+ follows the wallpaper like the app does; older versions get the app's brand colors.
             GlanceTheme(colors = if (Build.VERSION.SDK_INT >= 31) GlanceTheme.colors else BrandColors) { Content(model) }
         }
@@ -160,11 +183,10 @@ class ConnectWidget : GlanceAppWidget() {
                 .getAppWidgetIds(ComponentName(context, ConnectWidgetReceiver::class.java)).isNotEmpty()
 
         /** Starts a drawing session when none is running (a running one follows [changes] itself). */
-        suspend fun refresh(context: Context) {
-            runCatching {
-                if (hasWidgets(context)) ConnectWidget().updateAll(context)
-            }
-        }
+        internal suspend fun refresh(context: Context): Boolean = runCatching {
+            if (!hasWidgets(context)) return false
+            ConnectWidget().updateAll(context)
+        }.isSuccess
     }
 }
 
@@ -173,7 +195,11 @@ class ConnectWidgetReceiver : GlanceAppWidgetReceiver() {
     /** The periodic and launcher updates: read the hotspot afresh, as a running drawing session
      *  doesn't call provideGlance again. */
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        runCatching { (context.applicationContext as ConnectApp).hotspot.refresh() }
+        runCatching {
+            val app = context.applicationContext as ConnectApp
+            app.widgetRefreshes.invalidate()
+            app.hotspot.refresh()
+        }
         super.onUpdate(context, appWidgetManager, appWidgetIds)
     }
 }
