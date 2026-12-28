@@ -21,6 +21,26 @@ class LegacyRouteTest {
     private val Prefix.inetAddress: InetAddress
         get() = InetAddress.getByName(text.substringBefore("/"))
 
+    @Test fun builderAcceptsOppositeHalvesForSharedIpv4AndIpv6Keys() {
+        // Reach the split-route index threshold with 64 pairs sharing their first 16 bits.
+        val includes = mutableListOf<Prefix>()
+        val excludes = mutableListOf<Prefix>()
+        val expected = mutableListOf<Prefix>()
+        repeat(64) { i ->
+            val v6 = (0x2000 + i).toString(16)
+            includes += Prefix.parse("32.$i.0.0/16")
+            includes += Prefix.parse("$v6::/16")
+            excludes += Prefix.parse("32.$i.0.0/17")
+            excludes += Prefix.parse("$v6:8000::/17")
+            expected += Prefix.parse("32.$i.128.0/17")
+            expected += Prefix.parse("$v6::/17")
+        }
+        val routes = Prefix.complement(includes, excludes)
+        assertEquals(expected, routes)
+        val builder = VpnService().Builder()
+        routes.forEach { builder.addRoute(it.inetAddress, it.bits) }
+    }
+
     @Test fun builderAcceptsLegacyRoutesAfterAddressConversion() {
         val builder = VpnService().Builder()
         // Guard against a no-op Builder silently accepting every route.
