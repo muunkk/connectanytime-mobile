@@ -125,7 +125,7 @@ class ConnectWidget : GlanceAppWidget() {
          *  buttons with words from 280 dp (a 4 × 2 on most launchers). */
         internal val COMPACT = DpSize(180.dp, 110.dp)
         internal val WIDE = DpSize(280.dp, 110.dp)
-        private val BrandColors = ColorProviders(light = BrandLight, dark = BrandDark)
+        private val BrandColors by lazy { ColorProviders(light = BrandLight, dark = BrandDark) }
 
         internal fun current(context: Context): WidgetModel {
             val store = (context.applicationContext as ConnectApp).store
