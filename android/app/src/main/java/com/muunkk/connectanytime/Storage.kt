@@ -209,36 +209,68 @@ object CredentialFailure {
         e is IllegalArgumentException || e is org.json.JSONException
 }
 
+private fun replaceLog(file: File, snapshot: List<String>) {
+    // Replace atomically, so a killed process cannot leave a half-written log.
+    val temp = File(file.parentFile, "activity.tmp")
+    temp.bufferedWriter().use { writer -> snapshot.joinTo(writer, "\n") }
+    check(temp.renameTo(file))
+}
+
 /** Single process, shared by the activity and service. One file write per burst. */
-class ActivityLog(context: Context) {
+class ActivityLog internal constructor(
+    context: Context,
+    private val replace: (File, List<String>) -> Unit,
+) {
+    constructor(context: Context) : this(context, ::replaceLog)
+
     private val file = File(context.filesDir, "activity.txt")
     private val writes = Executors.newSingleThreadScheduledExecutor()
     private val lines = ArrayDeque<String>(if (file.exists()) file.readLines().takeLast(1500) else emptyList())
     private val mutable = MutableStateFlow(lines.toList())
     val state = mutable.asStateFlow()
     private var pending = false
+
+    // 'this' orders mutations and notifications. A collector can call flush inline,
+    // so release the lines lock before publishing and never take 'this' in flush.
     @Synchronized fun add(message: String) {
-        LogLines.filter(message)?.lineSequence()?.forEach {
-            lines.addLast(SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date()) + " " + it)
-            while (lines.size > 1500) lines.removeFirst()
-        } ?: return
+        synchronized(lines) {
+            LogLines.filter(message)?.lineSequence()?.forEach {
+                lines.addLast(SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date()) + " " + it)
+                while (lines.size > 1500) lines.removeFirst()
+            } ?: return
+            if (!pending) {
+                pending = true
+                writes.schedule({ flush() }, 1, TimeUnit.SECONDS)
+            }
+        }
         mutable.value = lines.toList()
-        if (!pending) {
-            pending = true
-            writes.schedule({ flush() }, 1, TimeUnit.SECONDS)
+    }
+
+    // Serialize from snapshot through rename, even for a forced flush with no new lines.
+    private val diskLock = Any()
+    fun flush() {
+        synchronized(diskLock) {
+            val snapshot = synchronized(lines) {
+                if (!pending) return
+                pending = false
+                lines.toList()
+            }
+            try {
+                replace(file, snapshot)
+            } catch (_: Exception) {
+                // The next add retries the full history, including adds during this write.
+            }
         }
     }
-    @Synchronized fun flush() {
-        if (!pending) return
-        try {
-            // Replace atomically, so a killed process cannot leave a half-written log.
-            val temp = File(file.parentFile, "activity.tmp")
-            temp.bufferedWriter().use { writer -> lines.joinTo(writer, "\n") }
-            check(temp.renameTo(file))
-        } catch (_: Exception) {
-        } finally {
-            pending = false
+
+    fun clear() {
+        synchronized(this) {
+            synchronized(lines) {
+                lines.clear()
+                pending = true
+            }
+            mutable.value = emptyList()
         }
+        flush()
     }
-    @Synchronized fun clear() { lines.clear(); mutable.value = emptyList(); pending = true; flush() }
 }
