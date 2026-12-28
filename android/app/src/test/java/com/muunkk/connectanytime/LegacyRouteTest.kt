@@ -1,7 +1,6 @@
 package com.muunkk.connectanytime
 
 import android.app.Application
-import android.net.RouteInfo
 import android.net.VpnService
 import java.math.BigInteger
 import java.net.InetAddress
@@ -11,16 +10,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.Implements
 
+// API 32 is the last release using complement and runs RouteInfo without a test stub.
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [29], application = Application::class, shadows = [LegacyRouteTest.RouteStub::class])
+@Config(sdk = [32], application = Application::class)
 class LegacyRouteTest {
-    // SDK 29 constructs RouteInfo with Android-only Inet4Address.ANY after validating
-    // the route. Stub storage only and keep VpnService.Builder.addRoute real.
-    @Implements(value = RouteInfo::class, callThroughByDefault = false)
-    class RouteStub
-
     @Test fun builderAcceptsLegacyRoutesAfterAddressConversion() {
         val builder = VpnService().Builder()
         // Guard against a no-op Builder silently accepting every route.
