@@ -185,7 +185,9 @@ class Updater internal constructor(
             }
             return
         } else {
-            forget(); endSession()
+            store.clearAbandonedUpdate()
+            deleteDownloads()
+            clearConfirmation()
         }
         store.upToDateAt.takeIf { it > 0 }?.let { mutable.value = UpdateState.UpToDate(it) }
     }
@@ -487,6 +489,10 @@ class Updater internal constructor(
     private fun endSession() {
         store.installSession = NO_SESSION
         store.updatingFrom = null
+        clearConfirmation()
+    }
+
+    private fun clearConfirmation() {
         confirmations.value = null
         lastConfirm = null
         Notices.clearConfirmInstall(app)
@@ -494,6 +500,10 @@ class Updater internal constructor(
 
     private fun forget() {
         store.pendingUpdate = null
+        deleteDownloads()
+    }
+
+    private fun deleteDownloads() {
         dir.listFiles()?.forEach { it.delete() }
     }
 
