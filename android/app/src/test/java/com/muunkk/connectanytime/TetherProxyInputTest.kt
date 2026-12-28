@@ -112,6 +112,43 @@ class TetherProxyInputTest {
         } finally { worker.shutdownNow() }
     }
 
+    @Test fun stalledChunkRelaysForwardBothPrefixesAndReportEitherPeerFin() {
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            for (clientFirst in listOf(true, false)) socketPair { client, local ->
+                socketPair { server, remote ->
+                    val headers = listOf("Transfer-Encoding" to "chunked")
+                    val upload = workers.submit {
+                        uploadProxyRequest(ProxyInput(local.getInputStream()) {}, remote,
+                            ProxyProtocol.Head("POST / HTTP/1.1", headers))
+                    }
+                    val download = workers.submit {
+                        ProxyInput(remote.getInputStream()) {}.body(local.getOutputStream(),
+                            ProxyProtocol.Head("HTTP/1.1 200 OK", headers))
+                    }
+                    val request = "4000\r\nabc".toByteArray()
+                    val response = "a\r\nxyz".toByteArray()
+                    client.getOutputStream().write(request)
+                    server.getOutputStream().write(response)
+                    // Neither side sends more bytes or FIN until both prefixes arrive.
+                    assertArrayEquals(request, server.getInputStream().readNBytes(request.size))
+                    assertArrayEquals(response, client.getInputStream().readNBytes(response.size))
+
+                    val first = if (clientFirst) upload else download
+                    val other = if (clientFirst) download else upload
+                    (if (clientFirst) client else server).shutdownOutput()
+                    val failure = assertThrows(ExecutionException::class.java) { first.get(3, TimeUnit.SECONDS) }
+                    assertTrue(failure.cause is EOFException)
+                    // Session teardown closes both sockets on a truncated body.
+                    local.close()
+                    remote.close()
+                    val cancelled = assertThrows(ExecutionException::class.java) { other.get(3, TimeUnit.SECONDS) }
+                    assertTrue(cancelled.cause is SocketException)
+                }
+            }
+        } finally { workers.shutdownNow() }
+    }
+
     @Test fun loopbackTunnelForwardsBeforeFinAndKeepsUploadingAfterServerFin() {
         val worker = Executors.newSingleThreadExecutor()
         try {
