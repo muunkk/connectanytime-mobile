@@ -149,6 +149,13 @@ class LogicTest {
         }
     }
 
+    @Test fun largeSingleBucketStillChecksEachExclusion() {
+        val includes = List(128) { Prefix.parse("10.0.0.$it/32") }
+        val first = Prefix.parse("10.0.0.128/25")
+        val excludes = List(127) { first } + Prefix.parse("10.0.0.127/32")
+        checkComplement(includes + Prefix.parse("10.0.0.0/24"), excludes)
+    }
+
     @Test fun redundantExclusionsPreserveLaterFamiliesAndOverlappingIncludes() {
         val includes = listOf("10.0.0.0/24", "10.0.0.128/25", "fd00::/124", "10.0.0.0/25").map(Prefix::parse)
         val hosts = listOf("10.0.0.200/32", "fd00::f/128", "10.0.0.65/32").map(Prefix::parse)

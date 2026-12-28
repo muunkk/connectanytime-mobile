@@ -60,7 +60,11 @@ data class Prefix(val address: BigInteger, val bits: Int, val width: Int) {
             } else 0
             fun Prefix.key() = address.shiftRight(width - keyBits)
             // Broad routes and single buckets can leave the entire scan intact.
-            val byKey = if (keyBits <= 8) null else excludes.groupBy { it.key() }.takeIf { it.size > 1 }
+            val byKey = if (keyBits <= 8) null else {
+                val first = excludes.first()
+                val firstKey = first.key()
+                if (excludes.all { it == first || it.key() == firstKey }) null else excludes.groupBy { it.key() }
+            }
 
             val result = mutableListOf<Prefix>()
             val holes = ArrayList<Prefix>()
