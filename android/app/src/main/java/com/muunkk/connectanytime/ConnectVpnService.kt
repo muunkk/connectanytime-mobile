@@ -46,6 +46,7 @@ class ConnectVpnService : VpnService() {
     /** The physical network the VPN runs over; its kind is shown on the sharing card and widget. */
     private var underlying: Network? = null
         set(value) { field = value; ConnectApp.mutableUplink.value = uplinkOf(getSystemService(ConnectivityManager::class.java), value) }
+    private val underlyingWrites = UnderlyingNetworkWrites { setUnderlyingNetworks(it) }
     private var networkBaseline = NetworkBaseline()
     private var online = false
     private var watchdog: ScheduledFuture<*>? = null
@@ -425,13 +426,14 @@ class ConnectVpnService : VpnService() {
         state("Reconnecting…")
     }
     private fun watchNetwork() {
+        underlyingWrites.reset()
         val cm = getSystemService(ConnectivityManager::class.java)
         watch = NetworkWatch(cm) { n, id ->
             native.setNetwork(n?.networkHandle ?: 0)
             queue.execute {
                 val changed = networkBaseline.changed(id)
                 underlying = n
-                setUnderlyingNetworks(n?.let { arrayOf(it) } ?: emptyArray())
+                underlyingWrites.update(n, id)
                 accountDown(SystemClock.uptimeMillis())
                 online = n != null
                 if (changed && !stopping) {
@@ -531,6 +533,7 @@ class ConnectVpnService : VpnService() {
         builder.setUnderlyingNetworks(underlying?.let { arrayOf(it) } ?: emptyArray())
         // Never allowBypass. The caller closes the old fd only after this one is up.
         val replacement = builder.establish() ?: error(getString(R.string.need_consent))
+        underlyingWrites.reset()
         installed = cfg
         tetherAddress = cfg.address
         log(getString(R.string.applied_settings))
@@ -554,6 +557,7 @@ class ConnectVpnService : VpnService() {
         stopping = true
         pendingRejoin?.cancel(false); debounce?.cancel(false); watchdog?.cancel(false)
         watch?.close(); watch = null
+        underlyingWrites.reset()
         synchronized(sessionLock) {
             if (session != 0L) {
                 native.command(session, if (logout) NativeBridge.CANCEL else NativeBridge.DETACH)
@@ -603,5 +607,25 @@ class ConnectVpnService : VpnService() {
         const val DISCONNECT = "com.muunkk.connectanytime.DISCONNECT"
         const val AUTOMATIC = "com.muunkk.connectanytime.AUTOMATIC"
         const val ARM = "com.muunkk.connectanytime.ARM"
+    }
+}
+
+/** Queue-confined. Only a successful write for the current VPN interface can suppress a repeat. */
+internal class UnderlyingNetworkWrites(private val write: (Array<Network>) -> Boolean) {
+    private var appliedNetwork: Network? = null
+    private var appliedId: String? = null
+
+    fun reset() {
+        appliedNetwork = null
+        appliedId = null
+    }
+
+    fun update(network: Network?, id: String) {
+        if (network == appliedNetwork && id == appliedId) return
+        reset()
+        if (write(network?.let { arrayOf(it) } ?: emptyArray()) && network != null) {
+            appliedNetwork = network
+            appliedId = id
+        }
     }
 }
