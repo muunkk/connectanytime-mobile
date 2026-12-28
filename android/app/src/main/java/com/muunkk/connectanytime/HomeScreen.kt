@@ -28,6 +28,8 @@ import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -221,8 +223,20 @@ private fun StatusBadge(phase: Phase, look: Look) {
     val busy = phase == Phase.Connecting || phase == Phase.Reconnecting
     val size = 88.dp
     if (busy && !reduced) {
-        ContainedLoadingIndicator(Modifier.size(size).testTag("loading"), containerColor = look.badge,
-            indicatorColor = look.onBadge)
+        // Include the scroll viewport clip below the pinned app bar, even on first placement.
+        var visible by remember { mutableStateOf(true) }
+        Box(Modifier.size(size).testTag("loading")
+            .clearAndSetSemantics { progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate }
+            .onGloballyPositioned { visible = !it.boundsInWindow().isEmpty }) {
+            if (visible) {
+                ContainedLoadingIndicator(Modifier.fillMaxSize(), containerColor = look.badge, indicatorColor = look.onBadge)
+            } else {
+                // Paint a static frame for the first draw when scrolling back into view.
+                ContainedLoadingIndicator(progress = { 0f }, modifier = Modifier.fillMaxSize(),
+                    containerColor = look.badge, indicatorColor = look.onBadge,
+                    polygons = LoadingIndicatorDefaults.IndeterminateIndicatorPolygons)
+            }
+        }
         return
     }
     // Static states morph from the previous shape with the expressive spatial spring.
