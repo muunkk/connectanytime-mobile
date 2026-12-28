@@ -48,8 +48,20 @@ enum RefusedStarts {
         return (count, since, last)
     }
 
-    static func note(_ refusal: String, log: (String) -> Void) {
-        switch record(at: Date(), in: .standard) {
+    /// Control Center already shows off for an on-demand attempt without a session.
+    /// Request another refresh on the first refusal in each five-second bucket.
+    /// Comparing consecutive refusals keeps a continuous run refreshing across launches.
+    static func recordWithReload(at now: Date, in defaults: UserDefaults) -> (entry: Entry, reload: Bool) {
+        let previous = defaults.object(forKey: lastKey) as? Date
+        let entry = record(at: now, in: defaults)
+        guard entry == .nothing, let previous, now >= previous else { return (entry, true) }
+        return (entry, floor(now.timeIntervalSince1970 / 5) != floor(previous.timeIntervalSince1970 / 5))
+    }
+
+    /// Returns whether to refresh Control Center around the start completion.
+    static func note(_ refusal: String, log: (String) -> Void) -> Bool {
+        let (entry, reload) = recordWithReload(at: Date(), in: .standard)
+        switch entry {
         case .first:
             log(AppConfig.buildDescription)
             log("Stay Connected started the VPN, but there's no session to rejoin. \(refusal)"
@@ -62,6 +74,7 @@ enum RefusedStarts {
         case .nothing:
             break
         }
+        return reload
     }
 
     /// A start is going ahead: say how many were refused before it, if any.
