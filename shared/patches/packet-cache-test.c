@@ -1,6 +1,4 @@
-/* From either Vendor directory with the OpenConnect archive in src, run
- * bash -euc 'source ../../shared/host-tests.sh; run_test patched ../../shared/patches/packet-cache-test.c -fsanitize=address,undefined'
- */
+/* Both platforms run this through shared/host-tests.sh. */
 #include <config.h>
 #include "openconnect-internal.h"
 #include <assert.h>
@@ -26,15 +24,13 @@ int main(void)
     free_pkt(vpn, large);
     free_pkt(vpn, small);
 
-    /* A miss leaves both buffers cached. The next large read can reuse one. */
-    vpn->cstp_pkt = take(vpn, 16384);
-    assert(pool->count == 2);
+    /* Look past one small packet without allocating another large one. */
     struct pkt *read = take(vpn, 16384);
     assert(read == large);
     queue_packet(&vpn->incoming_queue, read);
 
     /* A singleton miss must leave the tail usable. */
-    struct pkt *extra = take(vpn, 16384);
+    vpn->cstp_pkt = take(vpn, 16384);
     assert(pool->count == 1 && pool->head == small && pool->tail == &small->next);
     vpn->tun_pkt = take(vpn, 1400);
     assert(vpn->tun_pkt == small && !pool->count && pool->tail == &pool->head);
@@ -43,8 +39,10 @@ int main(void)
     struct pkt *b = take(vpn, 1400);
     free_pkt(vpn, a);
     free_pkt(vpn, b);
+    /* Neither packet fits. Rotate once, then allocate at the requested size. */
+    struct pkt *extra = take(vpn, 16384);
     free_pkt(vpn, extra);
-    assert(pool->count == 2 && pool->head == b && b->next == a && !a->next);
+    assert(pool->count == 2 && pool->head == a && a->next == b && !b->next);
     openconnect_vpninfo_free(vpn);
     return 0;
 }

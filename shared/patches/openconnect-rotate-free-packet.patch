@@ -1,13 +1,16 @@
 --- a/openconnect-internal.h
 +++ b/openconnect-internal.h
-@@ -911,6 +911,11 @@
+@@ -911,6 +911,14 @@
  	    vpninfo->free_queue.head->alloc_len >= alloc_len)
  		return dequeue_packet(&vpninfo->free_queue);
  
-+	/* On a miss, expose the next cached buffer for the next request.
-+	 * Otherwise a small TUN packet can hide reusable CSTP buffers. */
-+	if (vpninfo->free_queue.count > 1)
++	/* A small TUN packet can hide a reusable CSTP buffer. Rotate
++	 * one undersized head and check just the next packet. */
++	if (vpninfo->free_queue.count > 1) {
 +		queue_packet(&vpninfo->free_queue, dequeue_packet(&vpninfo->free_queue));
++		if (vpninfo->free_queue.head->alloc_len >= alloc_len)
++			return dequeue_packet(&vpninfo->free_queue);
++	}
 +
  	if (alloc_len < 2048)
  		alloc_len = 2048;
