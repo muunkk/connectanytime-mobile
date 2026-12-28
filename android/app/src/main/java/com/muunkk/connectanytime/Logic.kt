@@ -9,12 +9,15 @@ data class Prefix(val address: BigInteger, val bits: Int, val width: Int) {
     init { require(width == 32 || width == 128); require(bits in 0..width); require(address.signum() >= 0 && address.bitLength() <= width) }
     private val mask get() = BigInteger.ONE.shiftLeft(width).subtract(BigInteger.ONE).shiftRight(width - bits).shiftLeft(width - bits)
     val network get() = address.and(mask)
-    val text: String get() {
-        val raw = network.toByteArray()
+    val text: String get() = inetAddress.hostAddress!! + "/$bits"
+    val inetAddress: InetAddress get() {
+        // Parsed routes already have zero host bits. Mask only noncanonical inputs.
+        val normalized = if (address.signum() == 0 || address.lowestSetBit >= width - bits) address else network
+        val raw = normalized.toByteArray()
         val bytes = ByteArray(width / 8)
         val count = minOf(bytes.size, raw.size)
         raw.copyInto(bytes, bytes.size - count, raw.size - count)
-        return InetAddress.getByAddress(bytes).hostAddress!! + "/$bits"
+        return InetAddress.getByAddress(bytes)
     }
     fun contains(other: Prefix) = width == other.width && bits <= other.bits && other.network.and(mask) == network
     fun subtract(exclude: Prefix): List<Prefix> {

@@ -509,8 +509,8 @@ class ConnectVpnService : VpnService() {
         val includes = if (full) listOf(Prefix.parse("0.0.0.0/0")) else cfg.includes.map(Prefix::parse)
         val excludes = cfg.excludes.map(Prefix::parse)
         val routes = if (Build.VERSION.SDK_INT >= 33) includes else Prefix.complement(includes, excludes)
-        routes.forEach { builder.addRoute(InetAddress.getByName(it.text.substringBefore("/")), it.bits) }
-        if (Build.VERSION.SDK_INT >= 33) excludes.forEach { builder.excludeRoute(IpPrefix(InetAddress.getByName(it.text.substringBefore("/")), it.bits)) }
+        routes.forEach { builder.addRoute(it.inetAddress, it.bits) }
+        if (Build.VERSION.SDK_INT >= 33) excludes.forEach { builder.excludeRoute(IpPrefix(it.inetAddress, it.bits)) }
         if (cfg.address6.isNotBlank()) {
             val parts = cfg.address6.split("/")
             require(parts.size == 2)
