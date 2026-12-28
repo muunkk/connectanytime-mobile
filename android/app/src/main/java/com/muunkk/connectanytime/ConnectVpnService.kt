@@ -14,12 +14,13 @@ import android.content.ComponentName
 import java.net.InetAddress
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 class ConnectVpnService : VpnService() {
     private val queue = Executors.newSingleThreadScheduledExecutor()
     // Deadline timers cannot use queue: it blocks waiting for Duo or TLS.
-    private val deadlines = Executors.newSingleThreadScheduledExecutor()
+    private val deadlines = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
     private val sessionLock = Any()
     private var session = 0L
     @Volatile private var generation = 0 // written under sessionLock; nextTun reads it on OpenConnect's thread
@@ -183,25 +184,19 @@ class ConnectVpnService : VpnService() {
                     refreshNetwork()
                     val s = newSession(password)
                     val token = generation
-                    val start = SystemClock.uptimeMillis()
-                    var timedOut = false
-                    val timer = deadlines.scheduleWithFixedDelay({
-                        synchronized(sessionLock) {
-                            if (session == s && generation == token) {
-                                val aborted = native.abortBeforePassword(s)
-                                if (!aborted && SystemClock.uptimeMillis() - start >= 180_000) {
-                                    timedOut = true
-                                    native.command(s, NativeBridge.CANCEL)
-                                }
-                            }
-                        }
-                    }, 20, 1, TimeUnit.SECONDS)
-                    val result = try { native.connect(s) } finally { timer.cancel(false) }
+                    val deadline = LoginDeadline(
+                        deadlines, sessionLock, SystemClock::uptimeMillis,
+                        current = { session == s && generation == token },
+                        abortBeforePassword = { native.abortBeforePassword(s) },
+                        cancelLogin = { native.command(s, NativeBridge.CANCEL) },
+                    )
+                    val timedOut: Boolean
+                    val result = try { native.connect(s) } finally { timedOut = deadline.finish() }
                     if (result == 0) break
                     val message = native.error(s)
                     freeSession()
                     checkNotStopping()
-                    if (synchronized(sessionLock) { timedOut }) error(getString(R.string.login_timeout))
+                    if (timedOut) error(getString(R.string.login_timeout))
                     if (result != NativeBridge.UNREACHABLE || attempt == 3) error(message)
                     log(getString(R.string.try_again, message))
                     pause(attempt * 3_000L)
