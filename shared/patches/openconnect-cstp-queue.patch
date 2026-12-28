@@ -1,0 +1,30 @@
+--- a/cstp.c
++++ b/cstp.c
+@@ -806,1 +806,11 @@
+-int decompress_and_queue_packet(struct openconnect_info *vpninfo, int compr_type,
++/* Keep reading past a slow TUN: DPD and data share the TLS stream.
++ * For a backlog, try to retain a smaller copy instead of a full receive
++ * buffer. The caller queues the original on allocation failure. */
++static int queue_cstp_copy(struct openconnect_info *vpninfo, struct pkt *pkt)
++{
++	return vpninfo->incoming_queue.count >= vpninfo->max_qlen &&
++		pkt->len < pkt->alloc_len / 2 &&
++		!queue_new_packet(vpninfo, &vpninfo->incoming_queue, pkt->data, pkt->len);
++}
++
++int decompress_and_queue_packet(struct openconnect_info *vpninfo, int compr_type,
+@@ -885 +895,6 @@
+-	queue_packet(&vpninfo->incoming_queue, new);
++	/* DTLS also uses this decompressor. */
++	if (vpninfo->cstp_pkt && buf == vpninfo->cstp_pkt->data &&
++	    queue_cstp_copy(vpninfo, new))
++		free_pkt(vpninfo, new);
++	else
++		queue_packet(&vpninfo->incoming_queue, new);
+@@ -1032,2 +1047,4 @@
+-			queue_packet(&vpninfo->incoming_queue, vpninfo->cstp_pkt);
+-			vpninfo->cstp_pkt = NULL;
++			if (!queue_cstp_copy(vpninfo, vpninfo->cstp_pkt)) {
++				queue_packet(&vpninfo->incoming_queue, vpninfo->cstp_pkt);
++				vpninfo->cstp_pkt = NULL;
++			}
