@@ -1,0 +1,54 @@
+--- a/dtls.c
++++ b/dtls.c
+@@ -21,2 +21,3 @@
+ 
++#include <time.h>
+ #include <unistd.h>
+@@ -98,2 +99,10 @@
+ 
++static int64_t monotonic_ms(void)
++{
++	struct timespec now;
++
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
+ static int connect_dtls_socket(struct openconnect_info *vpninfo, int *timeout)
+@@ -130,6 +139,9 @@
+ 	dtls_fd = udp_connect(vpninfo);
+-	if (dtls_fd < 0)
++	if (dtls_fd < 0) {
++		/* Busy CSTP passes skip the poll timeout. Keep the one-second
++		 * socket retry separate from the longer handshake interval. */
++		vpninfo->dtls_socket_retry_ms = monotonic_ms() + 1000;
+ 		return -EINVAL;
++	}
+ 
+-
+ 	ret = start_dtls_handshake(vpninfo, dtls_fd);
+@@ -161,2 +173,3 @@
+ 	}
++	vpninfo->dtls_socket_retry_ms = 0;
+ 	vpninfo->dtls_state = DTLS_SLEEPING;
+@@ -258,5 +271,13 @@
+ 		if (when <= 0) {
++			if (vpninfo->dtls_socket_retry_ms) {
++				int64_t left = vpninfo->dtls_socket_retry_ms - monotonic_ms();
++				if (left > 0) {
++					*timeout = MIN(*timeout, left);
++					return 0;
++				}
++				vpninfo->dtls_socket_retry_ms = 0;
++			}
+ 			vpn_progress(vpninfo, PRG_DEBUG, _("Attempt new DTLS connection\n"));
+ 			if (connect_dtls_socket(vpninfo, timeout) < 0)
+-				*timeout = 1000;
++				*timeout = MIN(*timeout, 1000);
+ 		} else if ((when * 1000) < *timeout) {
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -654,2 +654,3 @@
+ 	time_t new_dtls_started;
++	int64_t dtls_socket_retry_ms;
+ #if defined(OPENCONNECT_OPENSSL)
