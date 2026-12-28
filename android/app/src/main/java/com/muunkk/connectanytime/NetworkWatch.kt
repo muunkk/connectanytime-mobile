@@ -10,7 +10,7 @@ import android.os.Build
 /** Watch the best physical network, not our VPN. Identity includes gateways so
  * Wi-Fi to Wi-Fi is visible even when both use wlan0. */
 class NetworkWatch(private val cm: ConnectivityManager, private val changed: (Network?, String) -> Unit) {
-    private val links = LinkedHashMap<Network, LinkProperties>()
+    private val links = LinkedHashMap<Network, String>()
     private val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -18,19 +18,23 @@ class NetworkWatch(private val cm: ConnectivityManager, private val changed: (Ne
             synchronized(links) { links.clear() }
             // Wait for link properties: onAvailable alone has no stable identity.
         }
-        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = update(network, properties)
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+            synchronized(links) {
+                val gateways = properties.routes.mapNotNull { it.gateway?.hostAddress }.sorted()
+                links[network] = "$network,${properties.interfaceName},$gateways"
+            }
+            publish()
+        }
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
             synchronized(links) { if (links.containsKey(network)) publish() }
         }
         override fun onLost(network: Network) { synchronized(links) { if (links.remove(network) != null) publish() } }
     }
-    private fun update(n: Network, p: LinkProperties?) { synchronized(links) { if (p != null) links[n] = p }; publish() }
     private fun publish() = synchronized(links) {
         // Both registrations report the system's best NOT_VPN match. Never use
         // activeNetwork here: on API 29/30 it can be this VPN itself.
         val n = links.keys.firstOrNull()
-        val p = links[n]
-        changed(n, if (n == null) "offline" else "$n,${p?.interfaceName},${p?.routes?.mapNotNull { it.gateway?.hostAddress }?.sorted()}")
+        changed(n, links[n] ?: "offline")
     }
     fun start() {
         if (Build.VERSION.SDK_INT >= 31) cm.registerBestMatchingNetworkCallback(request, callback, android.os.Handler(android.os.Looper.getMainLooper()))
