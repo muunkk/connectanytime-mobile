@@ -268,7 +268,7 @@ struct ActivityView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                ShareLink(item: ([AppConfig.buildDescription] + lines).joined(separator: "\n")) {
+                ShareLink(item: ActivityExport(lines: lines), preview: SharePreview("ConnectAnytime Activity")) {
                     Label("Share", systemImage: "square.and.arrow.up").labelStyle(.iconOnly) // named for VoiceOver
                 }
                 .disabled(lines.isEmpty)
