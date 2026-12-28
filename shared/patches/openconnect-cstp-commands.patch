@@ -1,0 +1,28 @@
+--- a/cstp.c
++++ b/cstp.c
+@@ -31 +31,2 @@
+-#include <fcntl.h>
++#include <fcntl.h>
++#include <sys/ioctl.h>
+@@ -949 +950,3 @@
+-	int work_done = 0;
++	int work_done = 0;
++	enum { cmd_interval = 128 };
++	int remaining = cmd_interval;
+@@ -960 +963,15 @@
+-	while (readable) {
++	while (readable) {
++		/* A busy TLS stream may never reach WANT_READ. Leave command
++		 * dispatch (including TUN replacement) to the main loop, but
++		 * only interrupt the drain when a command is actually waiting. */
++		if (vpninfo->cmd_fd >= 0 && !remaining--) {
++			int bytes;
++
++			remaining = cmd_interval - 1;
++			if (!ioctl(vpninfo->cmd_fd, FIONREAD, &bytes) && bytes > 0) {
++				/* Retry even after control-only reads: TLS may have
++				 * buffered records with no further socket wakeup. */
++				work_done = 1;
++				break;
++			}
++		}
