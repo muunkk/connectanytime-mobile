@@ -149,6 +149,23 @@ class ProxyProtocolTest {
         ProxyProtocol.http(source)
         assertEquals('T'.code, source.read())
     }
+    @Test fun connectPreservesOriginalHeadAtSmallAndMaximumHeaderCounts() {
+        val first = "CONNECT example.org:443 HTTP/1.1"
+        for (count in listOf(2, 100)) {
+            val headers = listOf("Host" to "example.org:443", "Proxy-Connection" to "keep-alive") +
+                (3..count).map { "X-Trace-$it" to "hello world" }
+            val source = input("$first\r\n" + headers.joinToString("") { "${it.first}: ${it.second}\r\n" } + "\r\nTLS")
+            val request = ProxyProtocol.http(source)
+            assertTrue(request.connect)
+            assertEquals(ProxyProtocol.Head(first, headers), request.head)
+            assertEquals('T'.code, source.read())
+        }
+    }
+    @Test fun connectStillChecksFramingAndConnectionNominations() {
+        for (headers in listOf("Connection: keep-alive, Content-Length", "Connection: X-Transfer-Encoding",
+            "Content-Length: +1", "Transfer-Encoding: chunked\r\nContent-Length: 0", "Bad Name: value"))
+            assertThrows(ProxyFailure::class.java) { http("CONNECT example.org:443 HTTP/1.1\r\n$headers\r\n\r\n") }
+    }
     @Test fun hopHeadersAndConnectionNominatedHeadersRemoved() {
         val h = ProxyProtocol.head(input("HTTP/1.1 200 OK\r\nConnection: X-Private, keep-alive\r\nX-Private: secret\r\nKeep-Alive: timeout=3\r\nProxy-Authorization: secret\r\nTE: trailers\r\nUpgrade: websocket\r\nEnd-To-End: kept\r\n\r\n"))
         assertEquals(listOf("End-To-End" to "kept"), h.cleaned())

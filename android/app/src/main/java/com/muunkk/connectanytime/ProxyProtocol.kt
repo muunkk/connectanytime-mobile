@@ -57,6 +57,13 @@ internal fun uploadProxyRequest(input: InputStream, remote: Socket, head: ProxyP
     } else ProxyProtocol.body(input, remote.getOutputStream(), head)
 }
 internal object ProxyProtocol {
+    private val HEADER_NAME = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+    private val CONTENT_LENGTH = Regex("[0-9]+")
+    private val METHOD = Regex("[A-Z]+")
+    private val HTTP_VERSIONS = listOf("HTTP/1.0", "HTTP/1.1")
+    private val PAC_METHODS = listOf("GET", "HEAD")
+    private val HOP_HEADERS = setOf("connection", "proxy-connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade")
+
     private fun byte(input: InputStream): Int = input.read().also { if (it < 0) throw EOFException() }
     private fun bytes(input: InputStream, n: Int): ByteArray = ByteArray(n).also {
         for (i in it.indices) it[i] = byte(input).toByte()
@@ -107,7 +114,7 @@ internal object ProxyProtocol {
         fun values(name: String) = headers.filter { it.first.equals(name, true) }.map { it.second }
         fun length(): Long? {
             val lengths = values("content-length")
-            if (lengths.size > 1 || (lengths.isNotEmpty() && !lengths.single().matches(Regex("[0-9]+")))) throw ProxyFailure()
+            if (lengths.size > 1 || (lengths.isNotEmpty() && !lengths.single().matches(CONTENT_LENGTH))) throw ProxyFailure()
             return lengths.singleOrNull()?.toLongOrNull()?.also { if (it < 0) throw ProxyFailure() }
                 ?: if (lengths.isEmpty()) null else throw ProxyFailure()
         }
@@ -117,11 +124,21 @@ internal object ProxyProtocol {
             if (te.size != 1 || !te.single().equals("chunked", true) || length() != null) throw ProxyFailure()
             return true
         }
-        fun cleaned(): List<Pair<String, String>> {
-            val remove = setOf("connection", "proxy-connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade") +
-                values("connection").flatMap { it.split(',') }.map { it.trim().lowercase(Locale.ROOT) }
+        private fun headersToRemove(): Set<String> {
+            val connections = values("connection")
+            if (connections.isEmpty()) return HOP_HEADERS
+            val remove = HOP_HEADERS + connections.flatMap { it.split(',') }.map { it.trim().lowercase(Locale.ROOT) }
             // Framing headers nominated by Connection would make the body ambiguous.
-            if ("content-length" in remove || values("connection").any { it.contains("transfer-encoding", true) }) throw ProxyFailure()
+            if ("content-length" in remove || connections.any { it.contains("transfer-encoding", true) }) throw ProxyFailure()
+            return remove
+        }
+        fun validate() {
+            length()
+            chunked()
+            headersToRemove()
+        }
+        fun cleaned(): List<Pair<String, String>> {
+            val remove = headersToRemove()
             return headers.filter { it.first.lowercase(Locale.ROOT) !in remove }
         }
     }
@@ -135,16 +152,18 @@ internal object ProxyProtocol {
             if (size > 32768 || headers.size > 100) throw ProxyFailure()
             if (line.isEmpty()) break
             val colon = line.indexOf(':')
-            if (colon <= 0 || !line.substring(0, colon).matches(Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+"))) throw ProxyFailure()
-            headers += line.substring(0, colon) to line.substring(colon + 1).trim(' ', '\t')
+            if (colon <= 0) throw ProxyFailure()
+            val name = line.substring(0, colon)
+            if (!name.matches(HEADER_NAME)) throw ProxyFailure()
+            headers += name to line.substring(colon + 1).trim(' ', '\t')
         }
-        return Head(first, headers).also { it.length(); it.chunked(); it.cleaned() }
+        return Head(first, headers).also { it.validate() }
     }
     data class Http(val target: ProxyTarget, val head: Head, val connect: Boolean, val origin: Boolean = false)
     fun http(input: InputStream): Http {
         val h = head(input)
         val parts = h.first.split(' ')
-        if (parts.size != 3 || parts[2] !in listOf("HTTP/1.0", "HTTP/1.1") || !parts[0].matches(Regex("[A-Z]+"))) throw ProxyFailure()
+        if (parts.size != 3 || parts[2] !in HTTP_VERSIONS || !parts[0].matches(METHOD)) throw ProxyFailure()
         val connect = parts[0] == "CONNECT"
         // java.net.URI rejects characters browsers send raw in http:// paths and queries (|, %, {}, ^, []),
         // so only the authority is parsed there; the rest is forwarded verbatim.
@@ -155,17 +174,19 @@ internal object ProxyProtocol {
         val uri = try { URI(if (connect) "http://${parts[1]}" else parts[1].substring(0, split)) } catch (_: Exception) { throw ProxyFailure() }
         // Only this local endpoint is admitted; all other origin-form requests still fail.
         if (!connect && parts[1].startsWith("/") && uri.rawAuthority == null && uri.rawFragment == null &&
-            uri.rawPath == PAC_PATH && parts[0] in listOf("GET", "HEAD"))
+            uri.rawPath == PAC_PATH && parts[0] in PAC_METHODS)
             return Http(ProxyTarget("", 0), h, false, origin = true)
         if (uri.scheme != "http" || uri.host.isNullOrEmpty() || uri.rawUserInfo != null || uri.rawFragment != null || uri.port == 0 || uri.port > 65535) throw ProxyFailure()
         if (connect && (uri.port < 1 || !uri.rawPath.isNullOrEmpty() || uri.rawQuery != null)) throw ProxyFailure()
         val host = uri.host.removePrefix("[").removeSuffix("]")
         val port = if (uri.port < 0) 80 else uri.port
+        val target = ProxyTarget(host, port)
+        if (connect) return Http(target, h, true)
         val path = if (rest.isEmpty() || rest.startsWith("?")) "/$rest" else rest
         val authority = (if (':' in host) "[$host]" else host) + if (port == 80) "" else ":$port"
         val forward = Head("${parts[0]} $path ${parts[2]}", h.cleaned().filterNot { it.first.equals("host", true) } + ("Host" to authority) +
             (if (h.chunked()) listOf("Transfer-Encoding" to "chunked") else emptyList()))
-        return Http(ProxyTarget(host, port), if (connect) h else forward, connect)
+        return Http(target, forward, false)
     }
     /** Returns before the caller looks up a VPN network. */
     fun servePac(output: OutputStream, http: Http, file: String) {
