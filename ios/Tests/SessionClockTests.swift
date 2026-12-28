@@ -7,7 +7,10 @@ final class SessionClockTests: XCTestCase {
         XCTAssertEqual(SessionClock.span(0), "0:00:00")
         XCTAssertEqual(SessionClock.span(14 * 60 + 7), "0:14:07")
         XCTAssertEqual(SessionClock.span(2 * 3600 + 14 * 60 + 7), "2:14:07")
+        XCTAssertEqual(SessionClock.span(3_599.999), "0:59:59")
+        XCTAssertEqual(SessionClock.span(3_600.5), "1:00:00")
         XCTAssertEqual(SessionClock.span(86_399), "23:59:59")
+        XCTAssertEqual(SessionClock.span(86_399.999), "23:59:59")
     }
 
     func testSpanFromADayOnIsInDaysLeavingOutZeroParts() {
