@@ -3,10 +3,14 @@ package com.muunkk.connectanytime
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
+import java.io.FilterInputStream
 import java.io.PushbackInputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
@@ -38,6 +42,31 @@ class TetherProxyInputTest {
             assertTrue(remote.halfClosed)
             assertArrayEquals(payload, forwarded.toByteArray())
             assertEquals(prefix.size + payload.size, reads.sum())
+        }
+    }
+
+    @Test fun connectHandoffPreservesEveryOffsetInTheSecondBuffer() {
+        val start = "CONNECT example.org:443 HTTP/1.1\r\nX-Pad: "
+        val end = "\r\n\r\n"
+        val payload = ByteArray(2049) { (it * 31).toByte() }
+        for (remaining in 0 until 1024) {
+            val header = start.padEnd(2048 - remaining - end.length, 'x') + end
+            val wire = header.toByteArray() + payload
+            var counted = 0
+            val input = PushbackInputStream(proxyInput(wire.inputStream()) { counted += it })
+            input.unread(input.read())
+            assertTrue(ProxyProtocol.http(input).connect)
+            assertEquals(2048, counted)
+            val received = ByteArray(payload.size)
+            if (remaining > 0) {
+                // Return the buffered prefix before attempting another socket read.
+                assertEquals(remaining, input.read(received))
+                assertEquals(2048, counted)
+            }
+            DataInputStream(input).readFully(received, remaining, received.size - remaining)
+            assertArrayEquals("remaining=$remaining", payload, received)
+            assertEquals(-1, input.read())
+            assertEquals(wire.size, counted)
         }
     }
 
@@ -88,6 +117,37 @@ class TetherProxyInputTest {
                     upload.get(5, TimeUnit.SECONDS)
                     assertEquals(header.size + first.size + tail.size, up)
                 }
+            }
+        } finally { worker.shutdownNow() }
+    }
+
+    @Test fun socketCloseCancelsUploadRefillAfterPipelinedBytesAreForwarded() {
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            socketPair { client, local ->
+                val header = "CONNECT example.org:443 HTTP/1.1\r\n\r\n".toByteArray()
+                val payload = ByteArray(1025) { it.toByte() }
+                val wire = header + payload
+                val refill = CountDownLatch(1)
+                var counted = 0
+                val source = object : FilterInputStream(local.getInputStream()) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (counted == wire.size) refill.countDown()
+                        return super.read(b, off, len)
+                    }
+                }
+                client.getOutputStream().write(wire)
+                val input = PushbackInputStream(proxyInput(source) { counted += it })
+                input.unread(input.read())
+                assertTrue(ProxyProtocol.http(input).connect)
+                val forwarded = ByteArrayOutputStream()
+                val upload = worker.submit { input.copyTo(forwarded, 16384) }
+                assertTrue(refill.await(3, TimeUnit.SECONDS))
+                local.close()
+                val failure = assertThrows(ExecutionException::class.java) { upload.get(3, TimeUnit.SECONDS) }
+                assertTrue(failure.cause is SocketException)
+                assertArrayEquals(payload, forwarded.toByteArray())
+                assertEquals(wire.size, counted)
             }
         } finally { worker.shutdownNow() }
     }
