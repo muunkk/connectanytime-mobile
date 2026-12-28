@@ -64,7 +64,10 @@ enum SessionClock {
     /// leaving out zero parts.
     static func span(_ seconds: TimeInterval) -> String {
         let s = max(0, Int(seconds))
-        guard s >= 86_400 else { return String(format: "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60) }
+        if s < 86_400 {
+            func padded(_ n: Int) -> String { n < 10 ? "0\(n)" : String(n) }
+            return "\(s / 3600):\(padded(s / 60 % 60)):\(padded(s % 60))"
+        }
         return [(s / 86_400, "d"), (s % 86_400 / 3600, "h"), (s % 3600 / 60, "m")]
             .filter { $0.0 > 0 }.map { "\($0.0)\($0.1)" }.joined(separator: " ")
     }
