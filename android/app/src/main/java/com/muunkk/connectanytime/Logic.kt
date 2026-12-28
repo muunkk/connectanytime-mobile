@@ -53,11 +53,21 @@ data class Prefix(val address: BigInteger, val bits: Int, val width: Int) {
             val distinct = includes.distinct()
             if (excludes.isEmpty()) return distinct
 
+            // Intersecting routes must agree on at least the shortest prefix in either
+            // list. Skip small scans and cap the extra storage for server-supplied lists.
+            val keyBits = if (distinct.size >= 128 && excludes.size in 128..16_384) {
+                minOf(distinct.minOf { it.bits }, excludes.minOf { it.bits })
+            } else 0
+            fun Prefix.key() = address.shiftRight(width - keyBits)
+            // Broad routes and single buckets can leave the entire scan intact.
+            val byKey = if (keyBits <= 8) null else excludes.groupBy { it.key() }.takeIf { it.size > 1 }
+
             val result = mutableListOf<Prefix>()
             val holes = ArrayList<Prefix>()
             includesLoop@ for (include in distinct) {
                 holes.clear()
-                for (exclude in excludes) {
+                val candidates = if (byKey == null) excludes else byKey[include.key()].orEmpty()
+                for (exclude in candidates) {
                     if (include.width != exclude.width) continue
                     // Once covered, no later exclusion can restore this include.
                     if (exclude.bits <= include.bits) {
