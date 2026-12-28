@@ -233,7 +233,7 @@ class ActivityLog(context: Context) {
         try {
             // Replace atomically, so a killed process cannot leave a half-written log.
             val temp = File(file.parentFile, "activity.tmp")
-            temp.writeText(lines.joinToString("\n"))
+            temp.bufferedWriter().use { writer -> lines.joinTo(writer, "\n") }
             check(temp.renameTo(file))
         } catch (_: Exception) {
         } finally {
