@@ -249,26 +249,24 @@ class Updater internal constructor(
     /** The release list, revalidated with its ETag, so an unchanged list isn't sent again. */
     private fun fetch(): Release? {
         val cached = feed.takeIf { it.isFile }
-        val body = http.get(ReleaseFeed.API, "application/vnd.github+json", store.feedEtag.takeIf { cached != null }).use { r ->
+        return http.get(ReleaseFeed.API, "application/vnd.github+json", store.feedEtag.takeIf { cached != null }).use { r ->
             when (r.code) {
                 200 -> {
                     val text = (r.body ?: throw IOException("no body")).readCapped(2 * 1024 * 1024).toString(Charsets.UTF_8)
-                    ReleaseFeed.newest(text, current) // parse before caching, so a bad list isn't kept
+                    val release = ReleaseFeed.newest(text, current) // parse before caching, so a bad list isn't kept
                     feed.parentFile?.mkdirs(); feed.writeText(text)
                     store.feedEtag = r.etag
-                    text
+                    release
                 }
                 304 -> {
                     val text = cached?.readText() ?: throw IOException("304 without a cached list")
                     // A damaged cached list would otherwise fail every check until GitHub's changes.
                     try { ReleaseFeed.newest(text, current) } catch (e: JSONException) { feed.delete(); store.feedEtag = null; throw e }
-                    text
                 }
                 403, 429 -> throw UpdateFailure(R.string.update_busy, "HTTP ${r.code}")
                 else -> throw IOException("HTTP ${r.code}")
             }
         }
-        return ReleaseFeed.newest(body, current)
     }
 
     /**

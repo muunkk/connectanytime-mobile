@@ -201,10 +201,35 @@ class UpdaterTest {
     @Test fun releaseListIsRevalidatedWithItsEtag() {
         publish(current to apk(current))
         val u = updater()
-        u.check(); u.check()
+        u.check()
+        assertTrue(u.state.value is UpdateState.UpToDate)
+        assertEquals(feedJson, feedCache.readText())
+        u.check()
         assertNull(requests[0].second)
         assertEquals("\"e-${feedJson.hashCode()}\"", requests[1].second)
         assertTrue(u.state.value is UpdateState.UpToDate)
+    }
+
+    @Test fun malformedReplacementPreservesTheLastValidFeedAndEtag() {
+        publish(current to apk(current))
+        val valid = feedJson
+        val u = updater()
+        u.check()
+        feedJson = "{"
+        u.check()
+        assertEquals(UpdateState.Failed(R.string.update_bad_feed), u.state.value)
+        assertEquals(valid, feedCache.readText())
+        assertEquals("\"e-${valid.hashCode()}\"", app.store.feedEtag)
+    }
+
+    @Test fun notModifiedWithoutACachedListFailsAndOmitsTheStaleEtag() {
+        app.store.feedEtag = "\"stale\""
+        feedCode = 304
+        val u = updater()
+        u.check()
+        assertNull(requests.single().second)
+        assertEquals(UpdateState.Failed(R.string.update_offline), u.state.value)
+        assertFalse(feedCache.exists())
     }
 
     @Test fun monorepoRequestsIgnoreTheLegacyFeedAndEtag() {
