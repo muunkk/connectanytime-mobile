@@ -71,6 +71,50 @@ class ProxyBodyTest {
         assertNotSame(transfer(), transfer())
     }
 
+    @Test fun chunkSizeLimitsAndPaddingPreserveCanonicalOutput() {
+        val wire = "0".repeat(8191) + "B\r\nhello world\r\n0000\t;end\r\n\r\nNEXT"
+        val input = wire.byteInputStream()
+        val out = RecordingOutput()
+        ProxyProtocol.body(input, out, chunked)
+        assertEquals("b\r\nhello world\r\n0\r\n\r\n", out.toString())
+        assertEquals('N'.code, input.read())
+
+        val truncated = RecordingOutput()
+        assertThrows(EOFException::class.java) {
+            ProxyProtocol.body("0007FFFFFFFFFFFFFFF\r\n".byteInputStream(), truncated, chunked)
+        }
+        assertEquals("7fffffffffffffff\r\n", truncated.toString())
+    }
+
+    @Test fun invalidSizesNeverForwardEvenAPartialSize() {
+        for (size in listOf("", " ;x", "+1", "-0", " 1", "1 2", "aZ", "1;bad\u007f",
+            "8000000000000000", "000ffffffffffffffff", "10000000000000000", "0".repeat(8193))) {
+            val out = RecordingOutput()
+            assertThrows(ProxyFailure::class.java) {
+                ProxyProtocol.body("1\r\nx\r\n$size\r\n\r\n".byteInputStream(), out, chunked)
+            }
+            assertEquals("1\r\nx\r\n", out.toString())
+            assertEquals(listOf(4, 6), out.flushes)
+        }
+    }
+
+    @Test fun trailerBudgetIncludesFinalEmptyLineAndPerLineLimitStillApplies() {
+        val fullLine = "x".repeat(8192)
+        val prefix = "$fullLine\r\n".repeat(3)
+        val exact = prefix + "y".repeat(8182)
+        val out = RecordingOutput()
+        ProxyProtocol.body("0\r\n$exact\r\n\r\n".byteInputStream(), out, chunked)
+        assertEquals("0\r\n\r\n", out.toString())
+        for (trailers in listOf(exact + "y", fullLine + "x")) {
+            val rejected = RecordingOutput()
+            assertThrows(ProxyFailure::class.java) {
+                ProxyProtocol.body("0\r\n$trailers\r\n\r\n".byteInputStream(), rejected, chunked)
+            }
+            assertEquals("0\r\n", rejected.toString())
+            assertTrue(rejected.flushes.isEmpty())
+        }
+    }
+
     @Test fun truncatedSecondChunkDoesNotFlushPartialPayload() {
         val out = RecordingOutput()
         assertThrows(EOFException::class.java) {
