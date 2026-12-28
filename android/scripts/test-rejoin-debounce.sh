@@ -11,7 +11,10 @@ sed -n '/^class RejoinBackoff {/,/^}/p' Logic.kt
 cat <<'KT'
 object SystemClock { fun uptimeMillis() = System.nanoTime() / 1_000_000 }
 object NativeBridge { const val RECONNECT = 0; const val SESSION_ENDED = -2 }
-object R { object string { const val rejoin_wait = 1; const val rejoin_failed = 2; const val no_settings = 3 } }
+object R { object string { const val rejoin_wait = 1; const val rejoin_failed = 2; const val no_settings = 3
+    const val long_unreachable = 4; const val connection_ended = 5; const val save_session_failed = 6 } }
+object android { object system { object Os { fun strerror(errno: Int) = "" } } }
+object store { fun session() = 1 }
 object TunnelConfig { fun from(value: Int) = value }
 object native { fun config(session: Long): Int? = 1 }
 
@@ -21,6 +24,9 @@ class Probe(val scenario: String) {
     var pendingRejoin: ScheduledFuture<*>? = null
     var debounce: ScheduledFuture<*>? = null
     var stopping = false
+    var generation = 0
+    var givingUp = false
+    var endedOnPurpose: String? = null
     var session = 0L
     var lastKick = 0L
     var attempts = 0
@@ -38,9 +44,10 @@ class Probe(val scenario: String) {
     fun saveSession(value: Int) {}
     fun sessionEnded() = finish(null)
     fun finish(error: String?) { stopping = true; debounce?.cancel(false); pendingRejoin?.cancel(false) }
-    fun freeSession() { session = 0 }
+    fun freeSession() { session = 0; generation++ }
     fun resume(saved: Int): Int {
         attempts++
+        generation++
         if (attempts == 1) when (scenario) {
             "resume failure" -> return -1
             "expired" -> return NativeBridge.SESSION_ENDED
@@ -51,7 +58,19 @@ class Probe(val scenario: String) {
         return 0
     }
     fun applyConfig(cfg: Int) { if (scenario == "apply failure" && attempts == 1) error("apply") }
-    fun run() { starts++ }
+    fun run() {
+        starts++
+        if (starts == 1 && scenario == "later change") queue.schedule({ change(2) }, 1250, TimeUnit.MILLISECONDS)
+        if (starts != 1 || scenario != "immediate drop") return
+        val s = session
+        val result = 0
+KT
+# Deliver an immediate native exit through the service's actual completion handler.
+sed -n '/^    private fun run()/,/^    }$/ {
+    /^            queue.execute {/,/^            }$/p
+}' ConnectVpnService.kt
+cat <<'KT'
+    }
 
     fun change(n: Int?) {
 KT
@@ -80,7 +99,8 @@ fun main() {
         "during resume" to listOf(1, 1, 1), "live" to listOf(0, 0, 1),
         "resume failure" to listOf(2, 1, 0), "apply failure" to listOf(2, 1, 0),
         "expired" to listOf(1, 0, 0), "stop" to listOf(1, 0, 0),
-        "early" to listOf(1, 1, 0),
+        "early" to listOf(1, 1, 0), "immediate drop" to listOf(2, 2, 0),
+        "later change" to listOf(1, 1, 1),
     )
     val probes = expected.keys.map(::Probe)
     try {
@@ -89,7 +109,7 @@ fun main() {
         check(early.queue.schedule(Callable { early.starts }, 3, TimeUnit.SECONDS).get() == 1)
         val results = probes.map { p -> p.queue.schedule(Callable {
             listOf(p.attempts, p.starts, p.commands)
-        }, 5, TimeUnit.SECONDS) }
+        }, 6, TimeUnit.SECONDS) }
         for ((p, result) in probes.zip(results)) {
             val actual = result.get()
             println("${p.scenario}: $actual")

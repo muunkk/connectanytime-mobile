@@ -365,9 +365,6 @@ class ConnectVpnService : VpnService() {
             applyConfig(cfg)
             connected()
             run()
-            // This session started after the pending change. Changes reported
-            // during rejoin can only arm their own debounce later on this same queue.
-            debounce?.cancel(false)
         } catch (e: Exception) {
             freeSession()
             if (stopping) finish(null)
@@ -441,10 +438,16 @@ class ConnectVpnService : VpnService() {
                     log(if (n == null) getString(R.string.network_lost) else getString(R.string.network_changed))
                     reconnecting()
                     debounce?.cancel(false)
+                    val generationAtChange = generation
                     if (n != null) debounce = queue.schedule({
                         if (!stopping) {
+                            // Keep the fast retry if a fresh rejoin already dropped. Only
+                            // the session present at the change still needs a kick.
                             if (session == 0L) { backoff.reset(); scheduleRejoin(0) }
-                            else { lastKick = SystemClock.uptimeMillis(); command(NativeBridge.RECONNECT) }
+                            else if (generation == generationAtChange) {
+                                lastKick = SystemClock.uptimeMillis()
+                                command(NativeBridge.RECONNECT)
+                            }
                         }
                     }, 2, TimeUnit.SECONDS)
                 }
