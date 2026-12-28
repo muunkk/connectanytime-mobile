@@ -23,7 +23,8 @@ class ConnectVpnService : VpnService() {
     private val sessionLock = Any()
     private var session = 0L
     @Volatile private var generation = 0 // written under sessionLock; nextTun reads it on OpenConnect's thread
-    @Volatile private var stopping = false
+    private val stopSignal = RetryStopSignal(SystemClock::uptimeMillis)
+    private val stopping get() = stopSignal.stopping
     @Volatile private var logout = false
     @Volatile private var manualRequested = false
     private var launched = false // on Android's main thread only
@@ -113,7 +114,7 @@ class ConnectVpnService : VpnService() {
             stopSelfResult(latestStartId)
             return START_NOT_STICKY
         }
-        stopping = false
+        stopSignal.reset()
         logout = false
         finished = false
         if (manual) store.disconnected = false
@@ -287,8 +288,7 @@ class ConnectVpnService : VpnService() {
     private fun command(cmd: Int) = synchronized(sessionLock) { if (session != 0L) native.command(session, cmd) }
     private fun checkNotStopping() { check(!stopping) { getString(R.string.cancelled) } }
     private fun pause(ms: Long) {
-        val end = SystemClock.uptimeMillis() + ms
-        while (!stopping && SystemClock.uptimeMillis() < end) Thread.sleep(minOf(100, end - SystemClock.uptimeMillis()).coerceAtLeast(1))
+        stopSignal.await(ms)
         checkNotStopping()
     }
     private fun resume(saved: SavedSession): Int {
@@ -538,7 +538,7 @@ class ConnectVpnService : VpnService() {
     }
     private fun requestStop(logOut: Boolean) {
         synchronized(sessionLock) {
-            stopping = true
+            stopSignal.stop()
             logout = logout || logOut
             if (session != 0L) native.command(session, if (logout) NativeBridge.CANCEL else NativeBridge.DETACH)
             store.running = false
@@ -551,7 +551,7 @@ class ConnectVpnService : VpnService() {
     private fun finish(error: String?) {
         if (finished) return
         finished = true
-        stopping = true
+        stopSignal.stop()
         pendingRejoin?.cancel(false); debounce?.cancel(false); watchdog?.cancel(false)
         watch?.close(); watch = null
         synchronized(sessionLock) {
