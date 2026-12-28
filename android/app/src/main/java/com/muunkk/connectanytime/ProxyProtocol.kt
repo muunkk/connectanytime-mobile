@@ -245,6 +245,18 @@ internal fun tetherLink(name: String, tethered: Set<String>?, upstream: Set<Stri
     else -> null
 }
 
+// An upstream can only rule out more names. A possible match still needs both
+// upstream checks in bindings(), and an unknown list still permits USB by name.
+internal fun needsTetherScan(listed: Set<String>?, usbOn: Boolean, hotspotOn: Boolean): Boolean =
+    listed == null || listed.any { name: Any? ->
+        // A malformed broadcast extra cannot rule out a match.
+        name !is String || when (tetherLink(name, listed, emptySet())) {
+            TetherLink.Usb -> usbOn
+            TetherLink.Hotspot -> hotspotOn
+            null -> false
+        }
+    }
+
 /** Android's sticky tether-state broadcast (ConnectivityManager.ACTION_TETHER_STATE_CHANGED and
  *  EXTRA_ACTIVE_TETHER, both hidden), sent by the system's Tethering module. */
 internal const val TETHER_STATE_CHANGED = "android.net.conn.TETHER_STATE_CHANGED"
