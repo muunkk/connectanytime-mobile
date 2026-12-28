@@ -249,6 +249,18 @@ class LogicTest {
         assertEquals(RunStamp.Cause.Reboot, RunStamp.cause("", now))
     }
 
+    @Test fun sessionDisplayTracksVisiblePrecisionAndRoundsUpBeforeChoosingUnits() {
+        val day = 86_400_000L
+        fun left(ms: Long) = SessionClock.displayMillis(SessionClock.LIMIT_MS - ms, remaining = true)
+        assertEquals(day - 1000, SessionClock.displayMillis(day - 1, remaining = false))
+        assertEquals(day, SessionClock.displayMillis(day + 59_999, remaining = false))
+        assertEquals(day + 60_000, left(day + 59_001))
+        assertEquals(day, left(day - 999))
+        assertEquals(day - 1000, left(day - 1000))
+        assertEquals(1000L, left(1))
+        assertEquals(0L, left(0))
+        assertEquals(0L, left(-1000))
+    }
     @Test fun sessionSpanKeepsTheHourUnderADay() {
         assertEquals("0:00:00", SessionClock.span(0))
         assertEquals("0:14:07", SessionClock.span((14 * 60 + 7) * 1000L))

@@ -279,33 +279,39 @@ private fun SessionSection(store: Store, state: VpnState) {
     val live = phase == Phase.Connected || phase == Phase.Reconnecting
     // Ticks only while live and on screen (the VPN service keeps the process alive in the
     // background); set first, so it's current as soon as the app comes back.
-    var now by remember(live) { mutableLongStateOf(System.currentTimeMillis()) }
+    val now = remember(store, phase) { mutableLongStateOf(System.currentTimeMillis()) }
+    var loginAt by remember(store, phase) { mutableLongStateOf(if (live) store.loginAt else 0L) }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    if (live) LaunchedEffect(lifecycle) {
+    if (live) LaunchedEffect(lifecycle, now) {
         lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-            // On the login's second, so Duration and Remaining move together.
-            while (true) { now = System.currentTimeMillis(); kotlinx.coroutines.delay(1000 - (now - store.loginAt).mod(1000L)) }
+            while (true) {
+                // A replacement login can arrive under the same Connected state.
+                loginAt = store.loginAt
+                val tick = System.currentTimeMillis()
+                now.longValue = tick
+                // On the login's second, so Duration and Remaining move together.
+                kotlinx.coroutines.delay(1000 - (tick - loginAt).mod(1000L))
+            }
         }
     }
-    val tick = now
-    // Read on each tick rather than cached by state: a new login while the app was in the
-    // background can arrive under the same Connected state.
-    val loginAt = if (live) store.loginAt else 0L
     // Kept while the section animates away, so it doesn't count from 1970 on the way out.
     val shownLogin = remember { longArrayOf(0L) }
     if (loginAt > 0) shownLogin[0] = loginAt
+    val login = shownLogin[0]
     val motion = MaterialTheme.motionScheme
     AnimatedVisibility(loginAt > 0,
         enter = expandVertically(motion.defaultSpatialSpec()) + fadeIn(motion.defaultEffectsSpec()),
         exit = shrinkVertically(motion.fastSpatialSpec()) + fadeOut(motion.fastEffectsSpec())) {
-        var remaining by remember { mutableStateOf(store.sessionShowsRemaining) }
-        val elapsed = tick - shownLogin[0]
-        // Time left rounds up, so it reads 0:00:00 only at the limit.
-        val shown = if (remaining) SessionClock.LIMIT_MS - elapsed + 999 else elapsed
+        val mode = remember { mutableStateOf(store.sessionShowsRemaining) }
+        val remaining = mode.value
+        // Read the clock only in the rows. A quick reconnect can replace it during exit.
+        val shown by remember(now, login, remaining) {
+            derivedStateOf { SessionClock.displayMillis(now.longValue - login, remaining) }
+        }
         val label = stringResource(if (remaining) R.string.session_remaining else R.string.session_duration)
         val toggleLabel = stringResource(if (remaining) R.string.session_show_duration else R.string.session_show_remaining)
         val tabular = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
-        val toggle = { remaining = !remaining; store.sessionShowsRemaining = remaining }
+        val toggle = { mode.value = !mode.value; store.sessionShowsRemaining = mode.value }
         Column {
             SectionTitle(R.string.session)
             Group(2) { index ->
@@ -322,7 +328,10 @@ private fun SessionSection(store: Store, state: VpnState) {
                     supportingContent = { Text(label) }) {
                     Text((if (remaining && shown >= 1000) "−" else "") + SessionClock.span(shown),
                         style = MaterialTheme.typography.headlineSmall.merge(tabular))
-                } else SessionEnd(SessionClock.end(shownLogin[0], tick), tick, tabular)
+                } else {
+                    val tick = now.longValue
+                    SessionEnd(SessionClock.end(login, tick), tick, tabular)
+                }
             }
             Footnote(R.string.session_help)
         }
