@@ -1,8 +1,11 @@
 package com.muunkk.connectanytime
 
+import android.app.Application
 import android.net.*
 import android.os.CancellationSignal
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.WorkManager
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
@@ -44,9 +47,14 @@ class TetherDnsTest {
         }
     }
 
-    @org.junit.After fun resetResolver() {
+    @org.junit.After fun tearDown() {
         Resolver.queries.clear()
         Resolver.duringQuery = null
+        // Drain background SQLite startup before Robolectric switches SDKs.
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        if (app is Configuration.Provider) {
+            WorkManager.getInstance(app).getWorkInfosByTag("startup-test").get(10, TimeUnit.SECONDS)
+        }
     }
 
     @Test fun lookupsHaveIndependentResultsAndReleaseTheirWaits() {
