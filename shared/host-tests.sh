@@ -45,3 +45,6 @@ run_test() {
 build patched "${PATCHES[@]}"
 run_test patched ../../shared/http-retry-test.c -Werror
 run_test patched tests/strap-cookie-test.c
+run_test patched ../../shared/patches/cstp-queue-test.c -Werror
+run_test patched ../../shared/patches/cstp-queue-test.c -Werror \
+  -Dqueue_new_packet=fail_copy "$HOST/patched/openconnect-9.21/cstp.c"
