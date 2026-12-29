@@ -191,7 +191,10 @@ class Store(private val context: Context) {
      *  carries another login's time. Null on rejoins, which keep theirs. */
     fun saveSession(s: SavedSession, loginAt: Long? = null) =
         write("session", s.json()) { e -> loginAt?.let { e.putLong("loginAt", it) } }
-    fun clearSession() { check(prefs.edit().remove("session").remove("loginAt").commit()) }
+    fun clearSession() { check(prefs.edit().removeSession().commit()) }
+    /** A notification can send Disconnect directly to the service, bypassing Controls. */
+    fun disconnectSession() { check(prefs.edit().putBoolean("disconnected", true).removeSession().commit()) }
+    private fun android.content.SharedPreferences.Editor.removeSession() = remove("session").remove("loginAt")
     /** When the saved session's login was (ms since the epoch), or 0: written at each login,
      *  not on rejoining, and cleared with the session. A session saved by an older version has none,
      *  so the Session section stays hidden for it. Not secret, so in plain preferences. */
