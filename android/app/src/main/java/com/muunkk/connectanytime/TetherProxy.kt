@@ -10,12 +10,15 @@ import android.net.DnsResolver
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.CancellationSignal
+import java.io.IOException
+import java.io.PushbackInputStream
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.SynchronousQueue
@@ -50,6 +53,12 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     private val workers = ThreadPoolExecutor(0, 512, 30, TimeUnit.SECONDS, SynchronousQueue())
     private val listeners = mutableMapOf<Binding, Listener>()
     private val sessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Session>()
+    /** One thread for every client whose connection is slow to set up. It exits when there are none. */
+    private val clientChecks = java.util.concurrent.ScheduledThreadPoolExecutor(1).apply {
+        setKeepAliveTime(5, TimeUnit.SECONDS)
+        allowCoreThreadTimeOut(true)
+        removeOnCancelPolicy = true
+    }
     private val closed = AtomicBoolean()
     @Volatile private var connected = false
     @Volatile private var reconnecting = false
@@ -302,8 +311,62 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             activity = now
             meter.traffic(link, device, up, n, now)
         }
+        /**
+         * Closes the session if the client goes away while its name lookup or connect is running.
+         *
+         * A reset proves that. End of input doesn't: a client may finish sending and still wait for
+         * the answer. Over HTTP that client is then sent the start of its reply, a byte at a time.
+         * If it only finished sending, those bytes are part of its answer. If it closed, it replies
+         * with a reset and the next byte fails. SOCKS has only one such byte, not enough to tell,
+         * so there only a reset counts.
+         *
+         * Nothing is read or changed until setup has taken 100 ms.
+         */
+        private inner class ClientCheck(private val input: PushbackInputStream, private val http: Boolean) : Runnable, AutoCloseable {
+            /** How much of [HTTP_REPLY_START] the client already has. Read it after [close]. */
+            var sent = 0
+                private set
+            private var done = false
+            private var timeoutSet = false
+            private var checksSinceEnd = 0
+            private val task = clientChecks.scheduleWithFixedDelay(this, 100, 100, TimeUnit.MILLISECONDS)
+            @Synchronized override fun run() {
+                if (done) return
+                try {
+                    if (checksSinceEnd == 0) {
+                        client.soTimeout = 1
+                        timeoutSet = true
+                        val before = activity
+                        val next = input.read()
+                        if (next >= 0) {
+                            // Sent early, for the server: keep it for the relay. It doesn't extend the setup limit.
+                            input.unread(next)
+                            activity = before
+                        }
+                        if (next >= 0 || !http) { done = true; return }
+                    }
+                    // Send at 1, 2, 4... checks after the end, so a slow link has time to answer.
+                    if ((++checksSinceEnd).countOneBits() == 1) client.getOutputStream().write(HTTP_REPLY_START[sent++].code)
+                    done = sent == HTTP_REPLY_START.length
+                } catch (_: SocketTimeoutException) {
+                    // Still connected, nothing sent.
+                } catch (_: IOException) {
+                    done = true
+                    this@Session.close()
+                }
+            }
+            /** Gives the client back to the session, after any check in progress. */
+            override fun close() {
+                task.cancel(false)
+                synchronized(this) {
+                    done = true
+                    if (timeoutSet) runCatching { client.soTimeout = 0 }
+                }
+            }
+        }
         fun run() {
             var socks = false; var tunnel = false; var replied = false
+            var check: ClientCheck? = null
             try {
                 val input = ProxyInput(client.getInputStream()) { traffic(true, it) }
                 val first = input.read(); if (first < 0) return
@@ -318,12 +381,14 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                         port, Ipv4Range.from(binding.address, binding.prefix)!!, app.store.directRanges))
                     return
                 }
-                val remote = connectViaVpn(vpn(this), target, ::register)
+                check = ClientCheck(input, http = !socks)
+                val remote = check.use { connectViaVpn(vpn(this), target, ::register) }
+                var sent = check.sent
                 ready = true
                 count()
                 tunnel = socks || http!!.connect
                 if (socks) ProxyProtocol.socksReply(client.getOutputStream(), 0)
-                else if (tunnel) client.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
+                else if (tunnel) client.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".drop(sent).toByteArray())
                 else ProxyProtocol.writeHead(remote.getOutputStream(), http!!.head)
                 replied = true
                 val uploadDone = CountDownLatch(1)
@@ -342,7 +407,8 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                         if (!response.first.matches(Regex("HTTP/1\\.[01] [0-9]{3}( .*)?"))) throw ProxyFailure()
                         val code = response.first.substring(9, 12).toInt()
                         if (code == 101) throw ProxyFailure()
-                        ProxyProtocol.writeHead(client.getOutputStream(), response)
+                        ProxyProtocol.writeHead(client.getOutputStream(), response.copy(first = response.first.drop(sent)))
+                        sent = 0
                     } while (code in 100..199)
                     val code = response.first.substring(9, 12).toInt()
                     if (!http!!.head.first.startsWith("HEAD ") && code != 204 && code != 304) {
@@ -357,7 +423,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             } catch (e: Exception) {
                 if (!replied) runCatching {
                     if (socks && e !is java.io.EOFException) ProxyProtocol.socksReply(client.getOutputStream(), (e as? ProxyFailure)?.socksCode ?: 1)
-                    else if (!socks) client.getOutputStream().write("HTTP/1.1 ${if ((e as? ProxyFailure)?.socksCode == 2) "403 Forbidden" else "503 Service Unavailable"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toByteArray())
+                    else if (!socks) client.getOutputStream().write("HTTP/1.1 ${if ((e as? ProxyFailure)?.socksCode == 2) "403 Forbidden" else "503 Service Unavailable"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".drop(check?.sent ?: 0).toByteArray())
                 }
             } finally { close() }
         }
@@ -378,11 +444,15 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         // reconcile uses this same monitor; a timed executor wait alone cannot protect the map.
         listeners.values.toList().forEach { runCatching { it.close() } }; listeners.clear()
         synchronized(sessions) { sessions.toList().forEach { it.close() } }
+        clientChecks.shutdownNow()
         workers.shutdownNow(); workers.awaitTermination(3, TimeUnit.SECONDS)
         ConnectApp.mutableTetherShare.value = if (app.store.sharing) TetherShare.VpnNotConnected else TetherShare.Off
         ConnectApp.mutableTetherUsage.value = TetherUsage()
     }
 }
+
+/** Every HTTP reply sent to a client starts with this, so any of it can go out before the rest is known. */
+private const val HTTP_REPLY_START = "HTTP/1."
 
 /** Explicit network DNS with cancellation: stopping the proxy interrupts the bounded wait. */
 internal class AndroidProxyNetwork(
