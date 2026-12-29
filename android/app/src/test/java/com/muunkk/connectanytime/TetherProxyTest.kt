@@ -3,6 +3,8 @@ package com.muunkk.connectanytime
 import androidx.test.core.app.ApplicationProvider
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
@@ -92,6 +94,35 @@ class TetherProxyTest {
             proxy.close()
             @Suppress("DEPRECATION") app.removeStickyBroadcast(android.content.Intent(TETHER_STATE_CHANGED))
             app.store.shareWithTether = false; app.store.shareOverHotspot = false
+        }
+    }
+    @Test fun idleWorkersRetireAfterTheLastShareIsDisabledAndCanRestart() {
+        val app = ApplicationProvider.getApplicationContext<ConnectApp>()
+        app.store.shareWithTether = true
+        app.store.shareOverHotspot = true
+        val service = Robolectric.buildService(ConnectVpnService::class.java).get()
+        TetherProxy(service, app, 0) { emptySet() }.use { proxy ->
+            fun field(name: String) = TetherProxy::class.java.getDeclaredField(name).apply { isAccessible = true }.get(proxy)
+            val workers = field("workers") as ThreadPoolExecutor
+            val timer = field("timer") as ScheduledExecutorService
+            fun checkTimeout(seconds: Long) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                timer.submit {}.get(5, TimeUnit.SECONDS)
+                assertEquals(seconds, workers.getKeepAliveTime(TimeUnit.SECONDS))
+            }
+            proxy.state(connected = true, reconnecting = false)
+            checkTimeout(30)
+            val worker = workers.submit<Thread> { Thread.currentThread() }.get(5, TimeUnit.SECONDS)
+            app.store.shareWithTether = false
+            checkTimeout(30)
+            app.store.shareOverHotspot = false
+            checkTimeout(1)
+            worker.join(5000)
+            assertFalse(worker.isAlive)
+
+            app.store.shareWithTether = true
+            checkTimeout(30)
+            workers.submit {}.get(5, TimeUnit.SECONDS)
         }
     }
     @Test fun reconnectRefusesTcpOnAutomaticAndResumesTheSameBinding() {
