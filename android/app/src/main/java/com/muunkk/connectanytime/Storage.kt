@@ -7,6 +7,7 @@ import android.util.Base64
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.security.KeyStore
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -220,8 +221,7 @@ internal fun replaceLog(file: File, snapshot: List<String>) {
 internal fun appendLog(file: File, bytes: ByteArray) = FileOutputStream(file, true).use { it.write(bytes) }
 
 private const val KEEP = 1500
-/** The file may hold older lines too, until it reaches either limit and is rewritten with only the kept ones. */
-internal const val LOG_FILE_LINES = 2 * KEEP
+/** The file may hold older lines too, until it would pass this size and is rewritten with only the kept ones. */
 internal const val LOG_FILE_BYTES = 1L shl 20
 /** Ends every line, including the last, so an append cut short can be told from a whole one. Versions that
  *  rewrote the file on every save wrote "\n" between lines and nothing after the last. All of them read both. */
@@ -232,44 +232,57 @@ private class LogFile(
     private val file: File,
     private val append: (File, ByteArray) -> Unit,
     private val replace: (File, List<String>) -> Unit,
+    private val limit: Long,
 ) {
-    // What the file holds, or 0 bytes when only a full rewrite is safe.
-    private var count = 0
+    /** The file's size, or 0 when only a full rewrite is safe. */
     private var bytes = 0L
 
+    /** Reads back from the end only as far as the kept lines, so a longer file doesn't take longer to open. */
     fun read(): List<String> {
         if (!file.exists()) return emptyList()
-        val data = file.readBytes()
-        val text = String(data, Charsets.ISO_8859_1) // A character per byte, so indexes match.
-        val last = text.lastIndexOf('\n')
-        val appended = last > 0 && text[last - 1] == '\r'
-        // Anything after the last ending is then an append that was cut short.
-        val end = if (appended) last + 1 else data.size
-        // Decode only the kept lines, so a longer file doesn't take longer to open.
-        var start = 0
-        var ends = 0
-        var at = text.lastIndexOf('\n', end - 1)
-        while (at >= 0) {
-            if (++ends == KEEP + 1) start = at + 1
-            at = text.lastIndexOf('\n', at - 1)
+        val newline = '\n'.code.toByte()
+        val parts = ArrayDeque<List<String>>()
+        var found = 0
+        RandomAccessFile(file, "r").use { input ->
+            val size = input.length()
+            var at = size
+            var rest = ByteArray(0) // Read, but its first line starts further back.
+            while (at > 0 && found < KEEP) {
+                val block = ByteArray(minOf(at, 16_384L).toInt())
+                at -= block.size
+                input.seek(at)
+                input.readFully(block)
+                val data = block + rest
+                var end = data.size
+                if (parts.isEmpty()) {
+                    val last = data.lastIndexOf(newline)
+                    if (at > 0 && last < 1) { rest = data; continue }
+                    if (last > 0 && data[last - 1] == '\r'.code.toByte()) {
+                        end = last + 1 // Anything after it is an append that was cut short.
+                        if (end == data.size) bytes = size
+                    }
+                }
+                val start = if (at == 0L) 0 else data.indexOf(newline) + 1
+                if (at > 0 && start == 0) { rest = data; continue }
+                rest = data.copyOf(start)
+                if (start == end) { parts.addFirst(emptyList()); continue }
+                val part = String(data, start, end - start, Charsets.UTF_8).removeSuffix("\n").split('\n').map { it.removeSuffix("\r") }
+                parts.addFirst(part)
+                found += part.size
+            }
         }
-        if (appended && end == data.size) {
-            count = ends
-            bytes = end.toLong()
-        }
-        return data.inputStream(start, end - start).bufferedReader().readLines().takeLast(KEEP)
+        return parts.flatten().takeLast(KEEP)
     }
 
     /** Saves [lines], the last [added] of which aren't in the file yet. [cleared]: nothing older may stay in it. */
     fun save(lines: List<String>, added: Int, cleared: Boolean) {
         val size = bytes
         bytes = 0 // Until a write below succeeds.
-        if (!cleared && added <= lines.size && count + added <= LOG_FILE_LINES && size > 0 && file.length() == size) {
+        if (!cleared && added <= lines.size && size > 0 && file.length() == size) {
             val data = lines.takeLast(added).joinToString("") { it + EOL }.toByteArray()
-            if (size + data.size <= LOG_FILE_BYTES) try {
+            if (size + data.size <= limit) try {
                 append(file, data)
                 check(file.length() == size + data.size)
-                count += added
                 bytes = size + data.size
                 return
             } catch (_: Exception) {
@@ -278,7 +291,6 @@ private class LogFile(
         }
         try {
             replace(file, lines)
-            count = lines.size
             bytes = file.length()
         } catch (_: Exception) {
             // The next add retries the full history, including adds during this write.
@@ -293,10 +305,11 @@ private class LogFile(
 /** Single process, shared by the activity and service. One file write per burst. */
 class ActivityLog internal constructor(
     context: Context,
+    limit: Long = LOG_FILE_BYTES,
     append: (File, ByteArray) -> Unit = ::appendLog,
     replace: (File, List<String>) -> Unit = ::replaceLog,
 ) {
-    private val disk = LogFile(File(context.filesDir, "activity.txt"), append, replace)
+    private val disk = LogFile(File(context.filesDir, "activity.txt"), append, replace, limit)
     private val writes = Executors.newSingleThreadScheduledExecutor()
     private val lines = ArrayDeque<String>(disk.read())
     private val mutable = MutableStateFlow(lines.toList())

@@ -43,7 +43,7 @@ class ActivityLogAppendTest {
         opened.remove(log)
     }
 
-    private fun open() = ActivityLog(app, append = { file, bytes ->
+    private fun open(limit: Long = LOG_FILE_BYTES) = ActivityLog(app, limit, append = { file, bytes ->
         appends++
         val limit = appendLimit
         appendLog(file, if (limit == null) bytes else bytes.copyOf(minOf(limit, bytes.size)))
@@ -136,32 +136,45 @@ class ActivityLogAppendTest {
         assertEquals(0, appends)
     }
 
-    @Test fun theFileIsBoundedInLinesAndBytes() {
-        val log = open()
-        var most = 0
-        repeat(320) { i ->
+    @Test fun theFileIsBounded() {
+        val limit = 200_000L
+        val log = open(limit)
+        var rewrites = 0
+        repeat(400) { i ->
+            val before = file.length()
             log.save(*Array(20) { "line $i $it" })
-            most = maxOf(most, file.readLines().size)
+            if (file.length() < before) {
+                rewrites++
+                assertEquals(1500, file.readLines().size)
+            }
+            assertTrue(file.length() <= limit)
             assertEquals(log.state.value, oldReader())
         }
-        assertEquals(LOG_FILE_LINES, most)
-        // The next line would pass the limit, so the file goes back to the kept lines.
-        while (file.readLines().size < LOG_FILE_LINES) log.save("fill")
-        log.save("over")
-        assertEquals(1500, file.readLines().size)
-        val long = "é".repeat(300)
-        repeat(100) {
-            log.save(*Array(50) { long })
-            assertTrue(file.length() <= LOG_FILE_BYTES)
-        }
-        assertEquals(log.state.value, oldReader())
+        assertTrue("$rewrites", rewrites in 1..3)
         assertEquals(log.state.value, reopen())
         // More kept text than the limit: every save replaces the file, as before.
-        log.save(*Array(1500) { long + long })
+        log.save(*Array(1500) { "é".repeat(100) })
         val tried = appends
         log.save("last")
         assertEquals(tried, appends)
         assertEquals(1500, file.readLines().size)
+    }
+
+    @Test fun anyFileOpensAsItAlwaysDid() {
+        for (seed in 1..150) {
+            val random = Random(seed)
+            val width = listOf(1, 80, 400, 20_000)[seed % 4]
+            val lines = List(random.nextInt(if (width > 400) 40 else 4000)) { "é🎉x ".repeat(width / 4 + 1).take(random.nextInt(width + 1)) }
+            // Every version's format, without the empty last line that a file can't tell from no line.
+            val end = listOf("\n", "\r\n")[seed / 4 % 2]
+            file.writeText(lines.joinToString(end) + if (end == "\r\n" && lines.isNotEmpty()) end else "")
+            assertEquals("seed $seed", oldReader(), reopen())
+        }
+        // Lines that end exactly at and around where the reader's blocks meet.
+        for (shift in -3..3) {
+            file.writeText((0 until 40).joinToString("") { "y".repeat(if (it == 39) 1022 + shift else 1022) + "\r\n" })
+            assertEquals("shift $shift", oldReader(), reopen())
+        }
     }
 
     @Test fun clearWaitsForAnAppendAndNothingOldComesBack() = clearDuring(1)
@@ -172,7 +185,7 @@ class ActivityLogAppendTest {
         val writing = CountDownLatch(1)
         val release = CountDownLatch(1)
         fun block() { if (writing.count > 0) { writing.countDown(); assertTrue(release.await(10, SECONDS)) } }
-        val log = ActivityLog(app, { file, bytes -> block(); appendLog(file, bytes) }, { file, all -> block(); replaceLog(file, all) }).also(opened::add)
+        val log = ActivityLog(app, append = { file, bytes -> block(); appendLog(file, bytes) }, replace = { file, all -> block(); replaceLog(file, all) }).also(opened::add)
         repeat(lines + 1) { log.add("old") }
         val saving = pool.submit { log.flush() }
         assertTrue(writing.await(5, SECONDS))
@@ -229,13 +242,14 @@ class ActivityLogAppendTest {
             val random = Random(seed)
             file.delete(); other.delete(); temp.deleteRecursively()
             if (random.nextBoolean()) history(random.nextInt(1, 1501)).joinToString("\n").let { file.writeText(it); other.writeText(it) }
-            var log = open()
+            val limit = listOf(2_000L, 60_000L, LOG_FILE_BYTES)[seed % 3]
+            var log = open(limit)
             var main = RewritingLog(other)
             // Main's file, plus lines whose save failed: some of those may have reached this file.
             var unsaved = listOf<String>()
             fun restart() {
                 kill(log)
-                log = open()
+                log = open(limit)
                 val saved = RewritingLog(other).lines.toList().text()
                 val got = log.state.value.text()
                 val extra = (0..unsaved.size).firstOrNull { got == (saved + unsaved.take(it)).takeLast(1500) }
