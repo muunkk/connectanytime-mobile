@@ -22,6 +22,7 @@ class HotspotWatchTest {
 
     @Before fun setup() {
         app = ApplicationProvider.getApplicationContext()
+        app.hotspot.start() // Exercise the observer without a launcher binding.
         shadowOf(Looper.getMainLooper()).idle()
     }
 

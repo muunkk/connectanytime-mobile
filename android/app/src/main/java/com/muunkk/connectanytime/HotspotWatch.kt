@@ -97,7 +97,7 @@ internal fun androidHotspot(e: HotspotEvidence): AndroidHotspot {
 }
 
 /**
- * Follows Android's hotspot for the widget, for the life of the app's process. Nothing polls:
+ * Follows Android's hotspot for the widget, while at least one widget is bound. Nothing polls:
  * one receiver (and on Android 16 one tethering callback) that the system calls when tethering,
  * the hotspot or a tethering restriction changes. Only interface names and states are read;
  * no SSID, clients or addresses, and nothing is stored or logged.
@@ -115,20 +115,25 @@ internal class HotspotWatch(private val context: Context, private val publish: (
     private var handoffAt = 0L
     private val main = Handler(Looper.getMainLooper())
     private val typed = typedSource?.let { Typed(it) }
-    private val receiver = object : BroadcastReceiver() {
-        // The sticky handed over at registration is cached, not news.
-        override fun onReceive(context: Context, intent: Intent) = heard(intent, live = !isInitialStickyBroadcast)
-    }
+    private var receiver: BroadcastReceiver? = null
 
-    fun start() {
+    @Synchronized fun start() {
+        if (receiver != null) return
+        val listener = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) = synchronized(lock) {
+                // Ignore a queued delivery from an earlier binding, even after a re-add.
+                if (receiver === this) heard(intent, live = !isInitialStickyBroadcast)
+            }
+        }
+        synchronized(lock) { receiver = listener }
         val filter = IntentFilter().apply {
             addAction(TETHER_STATE_CHANGED); addAction(WIFI_AP_STATE_CHANGED); addAction(USER_RESTRICTIONS_CHANGED)
         }
         // Protected broadcasts only the system sends; the senders (Tethering, Wi-Fi modules) aren't
         // the system UID that NOT_EXPORTED admits, as in TetherProxy.
         runCatching {
-            if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-            else context.registerReceiver(receiver, filter)
+            if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(listener, filter, Context.RECEIVER_EXPORTED)
+            else context.registerReceiver(listener, filter)
         }
         refresh()
     }
@@ -136,7 +141,8 @@ internal class HotspotWatch(private val context: Context, private val publish: (
     /** Reads what Android holds now: the sticky broadcasts, the tethering restriction and, on
      *  Android 16, the tethering callback (registered once; it stays live). Called at app start and
      *  before the widget draws. */
-    fun refresh() {
+    @Synchronized fun refresh() {
+        if (receiver == null) return
         // Tether first, AP second: on Android 10–12, where both are sticky, the radio's state counts as the newer.
         readSticky(TETHER_STATE_CHANGED); readSticky(WIFI_AP_STATE_CHANGED)
         typed?.ensure()
@@ -149,15 +155,23 @@ internal class HotspotWatch(private val context: Context, private val publish: (
 
     /** The widget opened Android's hotspot settings: show neutral until Android reports again,
      *  and look again in [HANDOFF_MS] in case nothing changed there. */
-    fun handedOff() {
+    @Synchronized fun handedOff() {
+        if (receiver == null) return
         synchronized(lock) { handoffSeq = ++seq; handoffAt = SystemClock.elapsedRealtime(); recompute() }
         main.postDelayed({ refresh() }, HANDOFF_MS)
     }
 
-    fun close() {
-        runCatching { context.unregisterReceiver(receiver) }
+    @Synchronized fun close() {
+        val listener = receiver ?: return
+        synchronized(lock) { receiver = null }
+        runCatching { context.unregisterReceiver(listener) }
         typed?.unregister()
         main.removeCallbacksAndMessages(null)
+        synchronized(lock) {
+            evidence = HotspotEvidence()
+            handoffSeq = null
+            recompute()
+        }
     }
 
     private fun readSticky(action: String) {

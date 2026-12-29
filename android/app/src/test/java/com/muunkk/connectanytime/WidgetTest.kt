@@ -32,9 +32,11 @@ class WidgetTest {
 
     @Before fun reset() {
         app = ApplicationProvider.getApplicationContext()
+        app.hotspot.start() // Exercise the observer without a launcher binding.
         app.store.prefs.edit().clear().commit()
     }
     @After fun clear() {
+        app.hotspot.close()
         ConnectApp.mutableState.value = VpnState()
         ConnectApp.mutableTetherShare.value = TetherShare.Off
         ConnectApp.mutableTetherUsage.value = TetherUsage()
