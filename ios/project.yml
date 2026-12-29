@@ -120,6 +120,7 @@ targets:
     sources:
       - Tests
       - Tunnel/ReconnectWindow.swift
+      - Tunnel/OfflineWait.swift
       - Tunnel/SplitRoute.swift
       - Tunnel/RefusedStarts.swift
       - Tunnel/SavedSession.swift

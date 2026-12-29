@@ -19,6 +19,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var stopping: Bool { sessionLock.withLock { _stopping } }
     private var pathMonitor: NWPathMonitor?
     private var lastNetwork: String?
+    /// The last path update said there's no network, not just one that needs starting.
+    private var pathUnsatisfied = false
+    private var offlineWait = OfflineWait()
     private var watchdog: DispatchSourceTimer?
     private var outage: ReconnectWindow?
     private var givingUp = false
@@ -514,6 +517,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         wanted = nil
         applyingSettings = false
         tunFD = -1
+        pathUnsatisfied = false
+        offlineWait = OfflineWait()
         freeSession()
     }
 
@@ -549,12 +554,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// Rejoin right away the first time; back off while it keeps failing or dropping.
-    private func scheduleRejoin() {
+    /// `quiet`: don't log the wait, after a try that was skipped.
+    private func scheduleRejoin(quiet: Bool = false) {
         pendingRejoin?.cancel()
         if let lastRejoin, ContinuousClock.now - lastRejoin > .seconds(120) { rejoinTries = 0 }
         let delay = rejoinTries == 0 ? 0 : min(5 * pow(2, Double(rejoinTries - 1)), 60)
         rejoinTries += 1
-        if delay > 0 { log("Trying to rejoin again in \(Int(delay)) s") }
+        if delay > 0, !quiet { log("Trying to rejoin again in \(Int(delay)) s") }
         let work = DispatchWorkItem { [weak self] in self?.rejoin() }
         pendingRejoin = work
         queue.asyncAfter(deadline: .now() + delay, execute: work)
@@ -574,6 +580,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // Can't read it before the first unlock after a restart; it may still be valid.
             if KeychainItem.isLocked(SavedSessionItem.account) { return scheduleRejoin() }
             return end("The VPN session has ended. Tap Connect in ConnectAnytime to log in again.")
+        }
+        if case .skip(let first) = offlineWait.next(offline: pathUnsatisfied && !PhysicalNetwork.exists) {
+            if first { log("No network; waiting for one to rejoin the session") }
+            return scheduleRejoin(quiet: true)
         }
         var err = [CChar](repeating: 0, count: 512)
         let (s, result) = resume(saved, err: &err)
@@ -614,6 +624,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other, .loopback]) // skip our own tunnel
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self, self.tunFD >= 0 else { return }
+            self.pathUnsatisfied = path.status == .unsatisfied
             // The first interface is the one in use. Its name alone misses Wi-Fi → Wi-Fi
             // (both en0); the gateway differs.
             let network = path.status != .satisfied ? "offline"

@@ -129,6 +129,10 @@ xcodebuild test -project ConnectAnytime.xcodeproj -scheme ConnectAnytimeTests \
 The unit tests cover logic that needs no VPN or Keychain, and run on the Simulator
 without the app or the libraries above.
 
+`scripts/test-offline-rejoin.sh` runs on the Mac and needs neither. It takes the real
+packet tunnel through hours without a network in virtual time, and checks that it
+reconnects exactly when it would if it kept retrying.
+
 ```sh
 scripts/test-strap-cookie.sh
 ```

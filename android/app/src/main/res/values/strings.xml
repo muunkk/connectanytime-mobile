@@ -98,6 +98,7 @@
     <string name="try_again">%1$s Trying again</string>
     <string name="rejoin_error">Couldn\'t rejoin the session: %1$s</string>
     <string name="connection_ended">The connection ended (%1$s); rejoining the session</string>
+    <string name="rejoin_offline">No network; waiting for one to rejoin the session</string>
     <string name="rejoin_wait">Trying to rejoin again in %1$d s</string>
     <string name="rejoin_failed">Couldn\'t rejoin: %1$s</string>
     <string name="woke">Woke after %1$d min asleep</string>

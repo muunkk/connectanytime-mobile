@@ -52,6 +52,7 @@ class ConnectVpnService : VpnService() {
     private var debounce: ScheduledFuture<*>? = null
     private var pendingRejoin: ScheduledFuture<*>? = null
     private val backoff = RejoinBackoff()
+    private val offlineWait = OfflineWait()
     private var down = false
     private var downOnline = 0L
     private var lastCheck = SystemClock.uptimeMillis()
@@ -343,12 +344,13 @@ class ConnectVpnService : VpnService() {
             }
         }, "connectanytime.openconnect").start()
     }
-    private fun scheduleRejoin(delay: Long? = null) {
+    /** [quiet]: don't log the wait, after a try that was skipped. */
+    private fun scheduleRejoin(delay: Long? = null, quiet: Boolean = false) {
         if (stopping) return finish(null)
         reconnecting()
         pendingRejoin?.cancel(false)
         val wait = delay ?: backoff.next(SystemClock.uptimeMillis())
-        if (wait > 0) log(getString(R.string.rejoin_wait, wait / 1000))
+        if (wait > 0 && !quiet) log(getString(R.string.rejoin_wait, wait / 1000))
         pendingRejoin = queue.schedule({ rejoin() }, wait, TimeUnit.MILLISECONDS)
     }
     private fun rejoin() {
@@ -356,6 +358,12 @@ class ConnectVpnService : VpnService() {
         try {
             checkNotStopping()
             val saved = savedSession() ?: return sessionEnded()
+            val offline = !online && noPhysicalNetwork(getSystemService(ConnectivityManager::class.java))
+            val step = offlineWait.next(offline, SystemClock.elapsedRealtime())
+            if (step != OfflineWait.Step.Attempt) {
+                if (step == OfflineWait.Step.FirstSkip) log(getString(R.string.rejoin_offline))
+                return scheduleRejoin(quiet = true)
+            }
             val result = resume(checkNotNull(saved))
             if (stopping) return finish(null)
             if (result == NativeBridge.SESSION_ENDED) return sessionEnded()
@@ -573,7 +581,7 @@ class ConnectVpnService : VpnService() {
         // Leave nothing from this run for a restart in the same instance.
         installed = null; serverConfig = null; networkBaseline = NetworkBaseline(); online = false; underlying = null
         down = false; downOnline = 0; givingUp = false; endedOnPurpose = null
-        backoff.reset()
+        backoff.reset(); offlineWait.reset()
         main.post {
             val pending = pendingConnect
             if (pending != null && !destroyed && commands.isCurrent(pending)) restart(pending)
