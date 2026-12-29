@@ -65,6 +65,7 @@ class UpdaterTest {
 
     private val replies = ArrayDeque<Response>()
     private val offsets = mutableListOf<Long>()
+    private var connectionFailure: IOException? = null
     private val http = Http { url, _, etag, offset ->
         requests += url to etag
         if (url == ReleaseFeed.API) {
@@ -72,6 +73,7 @@ class UpdaterTest {
             else Response(feedCode, "\"e-${feedJson.hashCode()}\"", feedJson.byteInputStream())
         } else {
             offsets += offset
+            connectionFailure?.let { throw it }
             replies.removeFirstOrNull() ?: Response(downloadCode, null, served[url]?.inputStream())
         }
     }
@@ -525,6 +527,40 @@ class UpdaterTest {
         val ready = u.state.value as UpdateState.Ready
         assertEquals(sha(large), sha(File(dir, ready.release.fileName).readBytes()))
         assertFalse(staging.exists())
+    }
+
+    @Test fun oneTimeoutBeforeHeadersKeepsTheRangeForTheNextCheck() {
+        publish(current + 1 to large)
+        val u = updater()
+        replies += transfer(until = cut)
+        u.checkIfDue()
+        connectionFailure = SocketTimeoutException()
+        u.checkIfDue()
+        assertEquals(UpdateState.Failed(R.string.update_offline), u.state.value)
+        assertEquals(cut.toLong(), staging.length())
+        connectionFailure = null
+        replies += transfer(cut)
+        u.checkIfDue()
+        assertEquals(listOf(0L, cut.toLong(), cut.toLong()), offsets)
+        assertEquals(sha(large), (u.state.value as UpdateState.Ready).release.sha256)
+    }
+
+    @Test fun aSecondStallRestartsFromZeroEvenIfTheFirstReadTimesOut() {
+        publish(current + 1 to large)
+        val u = updater()
+        replies += transfer(until = cut)
+        replies += Response(429, null, null)
+        replies += transfer(cut, cut, SocketTimeoutException())
+        u.checkIfDue()
+        u.checkIfDue()
+        assertEquals(UpdateState.Failed(R.string.update_busy), u.state.value)
+        assertEquals(cut.toLong(), staging.length())
+        u.checkIfDue()
+        assertEquals(UpdateState.Failed(R.string.update_offline), u.state.value)
+        assertFalse(staging.exists())
+        u.checkIfDue()
+        assertEquals(listOf(0L, cut.toLong(), cut.toLong(), 0L), offsets)
+        assertTrue(u.state.value is UpdateState.Ready)
     }
 
     @Test fun ignoredRangeOr416RestartsTheFileAndDigest() {

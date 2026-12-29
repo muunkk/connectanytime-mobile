@@ -26,9 +26,11 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -169,7 +171,10 @@ class Updater internal constructor(
     private val dir get() = File(app.noBackupFilesDir, "updates")
     // Only a read failure in this process can authorize appending. The digest covers
     // bytes received so far. verify() still hashes the complete file independently.
-    private class Partial(val release: Release, val size: Long, val digest: MessageDigest)
+    private class Partial(val release: Release, val size: Long, val digest: MessageDigest, private val stalled: Boolean = false) {
+        // Allow one check without progress. A second stall must not trap us on the same range.
+        fun afterStall(): Partial? = if (stalled) null else Partial(release, size, digest, stalled = true)
+    }
     private var partial: Partial? = null
     // A new cache file keeps the first monorepo request from using the legacy feed's ETag.
     private val feed get() = File(app.noBackupFilesDir, "release-feed-v2.json")
@@ -304,13 +309,20 @@ class Updater internal constructor(
             val offset = prefix?.size ?: 0L
             // Reserve the rest of staging plus a full install copy.
             if (dir.usableSpace < release.size * 2 - offset) throw UpdateFailure(R.string.update_storage, "low space")
-            var response = http.get(release.apkUrl, "application/octet-stream", null, offset)
+            var response = try {
+                http.get(release.apkUrl, "application/octet-stream", null, offset)
+            } catch (e: IOException) {
+                if (e is SocketTimeoutException || e is UnknownHostException || e is ConnectException)
+                    partial = prefix?.afterStall()
+                throw e
+            }
             if (response.code == 416 && prefix != null) {
                 response.close()
                 prefix = null
                 response = http.get(release.apkUrl, "application/octet-stream", null)
             }
             response.use { r ->
+                if (r.code == 429 || r.code == 503) partial = prefix?.afterStall()
                 when (r.code) {
                     206 -> if (prefix == null || r.contentRange != "bytes $offset-${release.size - 1}/${release.size}")
                         throw UpdateFailure(R.string.update_corrupt, "unexpected range")
@@ -366,7 +378,7 @@ class Updater internal constructor(
         // Only keep a substantial prefix once the buffered writes and close succeeded.
         interrupted?.let {
             if (done in MIN_RESUME_BYTES until release.size && staging.length() == done)
-                partial = Partial(release, done, digest)
+                partial = if (prefix != null && done == prefix.size) prefix.afterStall() else Partial(release, done, digest)
             throw it
         }
         if (done != release.size || hex(digest.digest()) != release.sha256)
