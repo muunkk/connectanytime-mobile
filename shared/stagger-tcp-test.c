@@ -6,7 +6,7 @@
 #include <fcntl.h>
 #include <poll.h>
 
-enum scenario { FAST, FIRST, SECOND, TIE, READY_AT_TIMEOUT, FIRST_FIN, FIRST_RESET,
+enum scenario { FAST, SYN_RESENT, FIRST, SECOND, TIE, READY_AT_TIMEOUT, FIRST_FIN, FIRST_RESET,
                 REFUSE_FIRST, REFUSE_SECOND, REFUSE_BOTH, CANCEL_EARLY, CANCEL_AT_TIMEOUT,
                 CANCEL, PAUSE, DETACH, REJOIN, COOKIE, CACHED, RETRY };
 static enum scenario test;
@@ -18,7 +18,7 @@ static int elapsed;
 static int test_clock(clockid_t clock, struct timespec *ts)
 {
     assert(clock == CLOCK_MONOTONIC);
-    *ts = (struct timespec){ .tv_nsec = elapsed * 1000000 };
+    *ts = (struct timespec){ .tv_sec = elapsed / 1000, .tv_nsec = elapsed % 1000 * 1000000 };
     return 0;
 }
 
@@ -60,7 +60,15 @@ static int readiness(struct pollfd *p, nfds_t count, int timeout)
 {
     assert(count == 3 && ++polls < 20);
     if (attempts == 1 && p[0].fd >= 0 && test != FAST && test != CANCEL_EARLY) {
-        assert(timeout == 250 - elapsed);
+        assert(timeout == 1250 - elapsed);
+        if (test == SYN_RESENT) {
+            // Still only one socket when an answer to a resent SYN arrives.
+            if (elapsed)
+                return poll(p, count, timeout);
+            elapsed = 1100;
+            errno = EINTR;
+            return -1;
+        }
         if (test == SECOND && !elapsed) {
             // Signals must not restart the head start.
             elapsed = 100;
@@ -74,7 +82,7 @@ static int readiness(struct pollfd *p, nfds_t count, int timeout)
         }
         if (!timeout && (test == CANCEL_AT_TIMEOUT || test == READY_AT_TIMEOUT))
             return poll(p, count, 0);
-        elapsed = 250;
+        elapsed = 1250;
         return 0; // Simulate the first family's head start expiring.
     }
     if ((test == CANCEL_EARLY && attempts == 1) ||
@@ -175,7 +183,7 @@ static void run(void)
     attempts = protects = lookups = polls = elapsed = 0;
     int out = test == REJOIN ? connect_https_socket(v) : openconnect_obtain_cookie(v);
     assert(lookups == 1 + (test == RETRY) && !!polls == (test < REJOIN));
-    int single = test == FAST || test == READY_AT_TIMEOUT || test == CANCEL_EARLY ||
+    int single = test == FAST || test == SYN_RESENT || test == READY_AT_TIMEOUT || test == CANCEL_EARLY ||
                  test == CANCEL_AT_TIMEOUT || test >= REJOIN;
     assert(attempts == (single ? 1 : 2));
     assert(protects == attempts);

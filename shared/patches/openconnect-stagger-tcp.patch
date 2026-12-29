@@ -66,7 +66,7 @@
 +	int err;
 +
 +	/* Check whether connect() succeeded or failed by using
-@@ -265,1 +283,133 @@
+@@ -265,1 +283,137 @@
 -int connect_https_socket(struct openconnect_info *vpninfo)
 +/* The bridges install a pin only on rejoin, which skips obtain_cookie.
 + * Keep the resolver's order for all other lists and all later requests. */
@@ -113,6 +113,10 @@
 +	clock_gettime(CLOCK_MONOTONIC, &now);
 +	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 +}
++
++/* Long enough for a lost first SYN to be resent (after 1 s) and answered, so a
++ * slow but working first address isn't passed over for the other one. */
++#define HEAD_START_MS 1250
 +
 +/* Stagger only TCP. Keep the first socket alive until either succeeds.
 + * Return one socket and its address to the usual peer and TLS setup. */
@@ -162,7 +166,7 @@
 +					failed_address(vpninfo, &p[i], addr[i], err);
 +			}
 +			if (!i)
-+				due = monotonic_ms() + 250;
++				due = monotonic_ms() + HEAD_START_MS;
 +			continue;
 +		}
 +		for (int i = 0; i < 2; i++) {
@@ -201,7 +205,7 @@
 +}
 +
 +int connect_https_socket(struct openconnect_info *vpninfo)
-@@ -269,2 +419,5 @@
+@@ -269,2 +423,5 @@
 -
 -	/* A phone changes networks, and an address from one (e.g. a NAT64-translated
 +	int initial = vpninfo->initial_login;
@@ -209,7 +213,7 @@
 +	vpninfo->initial_login = 0;
 +
 +	/* A phone changes networks, and an address from one (e.g. a NAT64-translated
-@@ -448,1 +601,12 @@
+@@ -448,1 +605,12 @@
 -		for (rp = result; rp ; rp = rp->ai_next) {
 +		rp = result;
 +		if (initial && direct_pair(vpninfo, result)) {
@@ -223,10 +227,10 @@
 +		}
 +
 +		for (; rp ; rp = rp->ai_next) {
-@@ -453,1 +617,1 @@
+@@ -453,1 +621,1 @@
 -					 sizeof(host), NULL, 0, NI_NUMERICHOST))
 +					 sizeof(host), NULL, 0, NI_NUMERICHOST) && ssl_sock < 0)
-@@ -462,7 +626,7 @@
+@@ -462,7 +630,7 @@
 -			ssl_sock = socket(rp->ai_family, rp->ai_socktype,
 -					  rp->ai_protocol);
 -			if (ssl_sock < 0)
