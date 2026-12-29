@@ -33,7 +33,7 @@ build() {
 }
 
 
-# Compile the HTTP loop and session tests against this platform's actual patches.
+# Compile the host tests against this platform's actual patches.
 run_test() {
   local oc="$HOST/$1/openconnect-9.21" src="$2" out="$HOST/$1/$(basename "$2" .c)"
   shift 2
@@ -44,4 +44,5 @@ run_test() {
 
 build patched "${PATCHES[@]}"
 run_test patched ../../shared/http-retry-test.c -Werror
+run_test patched ../../shared/auth-form-test.c -Werror
 run_test patched tests/strap-cookie-test.c

@@ -1,0 +1,33 @@
+--- a/auth.c
++++ b/auth.c
+@@ -186,9 +186,10 @@
+ 		      xmlNode *xml_node)
+ {
+ 	char *input_type, *input_name, *input_label;
++	struct oc_form_opt **tail = &form->opts;
+ 
+ 	for (xml_node = xml_node->children; xml_node; xml_node = xml_node->next) {
+-		struct oc_form_opt *opt, **p;
++		struct oc_form_opt *opt;
+ 
+ 		if (xml_node->type != XML_ELEMENT_NODE)
+ 			continue;
+@@ -264,12 +265,13 @@
+ 		}
+ 
+ 		free(input_type);
+-
+-		p = &form->opts;
+-		while (*p)
+-			p = &(*p)->next;
+ 
+-		*p = opt;
++		/* Skip earlier forms and leading selects on the first input.
++		 * Later selects prepend, so they leave the tail intact. */
++		while (*tail)
++			tail = &(*tail)->next;
++		*tail = opt;
++		tail = &opt->next;
+ 	}
+ 
+ 	return 0;
