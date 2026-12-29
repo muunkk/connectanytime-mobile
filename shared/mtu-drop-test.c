@@ -1,8 +1,9 @@
 /* DTLS can detect a smaller MTU than the tunnel interface was given, and the interface
  * keeps handing over larger packets. Run OpenConnect's own TUN, DTLS and CSTP loops and
  * check that each packet still leaves once and whole: over TLS, in order, if it is too
- * big for DTLS, and otherwise over DTLS without waiting for the big ones. Only the TLS
- * and DTLS record calls are replaced. No network. */
+ * big for DTLS, and otherwise over DTLS without waiting for the big ones. Only a full
+ * queue for TLS may lose packets, the oldest big ones. Only the TLS and DTLS record calls
+ * are replaced. No network. */
 #include <config.h>
 #include "openconnect-internal.h"
 #include <assert.h>
@@ -10,16 +11,26 @@
 #include <pthread.h>
 #include <openssl/ssl.h>
 
-enum { NEGOTIATED = 1294, DETECTED = 577, MAX_SENT = 64 };
+enum { NEGOTIATED = 1294, DETECTED = 577, MAX_SENT = 2048 };
+#ifndef TLS_QUEUE_MAX /* without the patch */
+enum { TLS_QUEUE_MAX = 1024 };
+#endif
 enum fault { NONE, TLS_BLOCKED, TLS_STUCK, DTLS_BLOCKED, DTLS_DEAD };
 
 static struct openconnect_info *vpn;
 static struct vpn_proto proto;
-static int tun[2], tls[2], cmd, passes, failures, ssl_error;
+static int tun[2], tls[2], cmd, passes, failures, ssl_error, shortest_wait;
 static enum fault fault;
 static _Atomic int blocked;
-static struct { int dtls, len, seq, whole; } sent[MAX_SENT];
+static struct { int dtls, len, seq, whole; double at; } sent[MAX_SENT];
 static int nsent, expected;
+
+static double ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
 
 static void quiet(void *ctx, int level, const char *fmt, ...) {}
 
@@ -57,11 +68,12 @@ int SSL_write(SSL *ssl, const void *buf, int size)
     p += head;
     size -= head;
     int whole = load_be16(p + 2) == size;
-    for (int i = 5; i < size; i++)
-        whole = whole && p[i] == (unsigned char)(p[4] + i);
+    for (int i = 6; i < size; i++)
+        whole = whole && p[i] == (unsigned char)(p[5] + i);
     sent[nsent].dtls = dtls;
     sent[nsent].len = size;
-    sent[nsent].seq = p[4];
+    sent[nsent].seq = load_be16(p + 4);
+    sent[nsent].at = ms();
     sent[nsent++].whole = whole;
     if (nsent == expected)
         command(OC_CMD_CANCEL);
@@ -70,8 +82,12 @@ int SSL_write(SSL *ssl, const void *buf, int size)
 
 static int count_tcp(struct openconnect_info *v, int *timeout, int readable)
 {
+    int before = *timeout;
     passes++;
-    return cstp_mainloop(v, timeout, readable);
+    int work = cstp_mainloop(v, timeout, readable);
+    if (*timeout < before && *timeout < shortest_wait)
+        shortest_wait = *timeout;
+    return work;
 }
 
 /* What the server sends in its CONNECT reply. */
@@ -103,7 +119,7 @@ static void start(int mtu)
     vpn->proto = &proto;
     negotiate(mtu);
     assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, tun));
-    int size = 1 << 18;
+    int size = 1 << 21;
     for (int i = 0; i < 2; i++) {
         assert(!setsockopt(tun[i], SOL_SOCKET, SO_SNDBUF, &size, sizeof size));
         assert(!setsockopt(tun[i], SOL_SOCKET, SO_RCVBUF, &size, sizeof size));
@@ -127,6 +143,7 @@ static void start(int mtu)
     cmd = openconnect_setup_cmd_pipe(vpn);
     assert(cmd >= 0);
     nsent = passes = blocked = 0;
+    shortest_wait = INT_MAX;
     fault = NONE;
 }
 
@@ -146,8 +163,9 @@ static void packets(const int *len, int count)
         p[4] = 0x45;
         p[5] = 0;
         store_be16(p + 6, len[i]);
-        for (int j = 4; j < len[i]; j++)
-            p[4 + j] = i + j - (j == 4 ? 4 : 0);
+        store_be16(p + 8, i);
+        for (int j = 6; j < len[i]; j++)
+            p[4 + j] = i + j;
         assert(write(tun[1], p, len[i] + 4) == len[i] + 4);
     }
 }
@@ -214,6 +232,60 @@ static void run(const char *name, enum fault which, int mtu, const int *len, int
         check(name, len, count, way);
 }
 
+/* More big packets than may wait for a stalled TLS, then small ones. */
+enum { BIG = TLS_QUEUE_MAX + 100, SMALL = 10, STALL_MS = 500 };
+
+static void *stall(void *unused)
+{
+    char buf[4096];
+    usleep(STALL_MS * 1000);
+    blocked = 0;
+    while (recv(tls[1], buf, sizeof buf, MSG_DONTWAIT) > 0) {}
+    usleep(300000);
+    command(OC_CMD_CANCEL);
+    return NULL;
+}
+
+static void full_queue(const char *name, int dtls_state)
+{
+    int len[BIG + SMALL], got[BIG + SMALL] = { 0 }, big = 0, small = 0, bad = 0, last = -1;
+    int dtls = dtls_state == DTLS_ESTABLISHED;
+    double small_wait = 0;
+    pthread_t thread;
+    for (int i = 0; i < BIG + SMALL; i++)
+        len[i] = i < BIG ? NEGOTIATED : 100;
+    start(NEGOTIATED);
+    fault = TLS_STUCK;
+    vpn->ip_info.mtu = DETECTED;
+    vpn->dtls_state = dtls_state;
+    packets(len, BIG + SMALL);
+    expected = -1;
+    block_tls();
+    double began = ms();
+    assert(!pthread_create(&thread, NULL, stall, NULL));
+    assert(openconnect_mainloop(vpn, 0, 0) == -EINTR);
+    assert(!pthread_join(thread, NULL));
+    for (int i = 0; i < nsent; i++) {
+        int seq = sent[i].seq;
+        bad += !sent[i].whole || seq >= BIG + SMALL || got[seq]++ || sent[i].len != len[seq];
+        if (seq < BIG) {
+            bad += sent[i].dtls || seq < last;
+            last = seq;
+            big++;
+        } else {
+            small++;
+            small_wait = MAX(small_wait, sent[i].at - began);
+        }
+    }
+    /* Packet 0 must stay: TLS may have sent part of it. Then the newest that fit. */
+    int ok = !bad && got[0] && got[BIG - 1] && small == SMALL && passes < 200 && shortest_wait > 1000;
+    ok = ok && (dtls ? big == TLS_QUEUE_MAX + 1 && small_wait < STALL_MS / 2 : big == BIG);
+    printf("%s: %d/%d big, %d/%d small within %.0f ms, %d passes: %s\n", name, big, BIG, small, SMALL,
+           small_wait, passes, ok ? "ok" : "FAILED");
+    failures += !ok;
+    stop();
+}
+
 static int blocks_in_use(void)
 {
     malloc_statistics_t s;
@@ -254,6 +326,9 @@ int main(void)
     start(NEGOTIATED);
     RUN("DTLS fails", DTLS_DEAD, DETECTED, "DTTTTT", 100, 1294, 60, 1294, 200, 1000);
     stop();
+
+    full_queue("TLS stalls with its queue full", DTLS_ESTABLISHED);
+    full_queue("TLS stalls without DTLS", DTLS_DISABLED);
 
     /* iOS changes the MTU of the same interface after a reconnect. */
     start(1200);
