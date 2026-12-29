@@ -300,6 +300,17 @@ int ocb_run(ocb_session *s, int tun_fd, int reconnect_timeout) {
     return ret;
 }
 
+bool ocb_lookup_can_stop(void) {
+#if __has_include("../../../../../shared/oc-dns.inc")
+    pthread_mutex_lock(&dns_lock);
+    bool can = dns_workers < DNS_WORKER_LIMIT - 1;
+    pthread_mutex_unlock(&dns_lock);
+    return can;
+#else
+    return false; // getaddrinfo on OpenConnect's thread, which nothing interrupts
+#endif
+}
+
 void ocb_switch_tun(ocb_session *s) {
     send_command(s, OC_CMD_STATS);
 }

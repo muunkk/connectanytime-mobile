@@ -40,10 +40,10 @@ import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowNetworkInfo
 
 /** Connect tapped with no network. Robolectric's uptime follows the host clock here, so the
- *  3 s and 6 s retry waits are real. Nothing leaves the machine: JNI and DNS are stubs. */
+ *  3 s and 6 s retry waits are real. Nothing leaves the machine: JNI is a stub. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29, 35], shadows = [OfflineConnectTest.Bridge::class, OfflineConnectTest.Sessions::class,
-    OfflineConnectTest.Tun::class, OfflineConnectTest.Dns::class, StartupNetworkTest.Networks::class])
+    OfflineConnectTest.Tun::class, StartupNetworkTest.Networks::class])
 class OfflineConnectTest {
     @Implements(Store::class, isInAndroidSdk = false)
     class Sessions {
@@ -68,9 +68,15 @@ class OfflineConnectTest {
             @Volatile var duringOfflineLogin: () -> Unit = {}
             @Volatile var resumed: () -> Int = { 0 }
             @Volatile var detached = CountDownLatch(1)
+            @Volatile var cancelled = CountDownLatch(1)
+            @Volatile var canStop = true
         }
         @Implementation fun setNetwork(handle: Long) { network = handle }
-        @Implementation fun create(s: ByteArray, u: ByteArray, p: ByteArray, cb: NativeBridge.Callbacks) = 1L
+        @Implementation fun create(s: ByteArray, u: ByteArray, p: ByteArray, cb: NativeBridge.Callbacks): Long {
+            ended.clear() // Commands belong to one session.
+            return 1L
+        }
+        @Implementation fun lookupCanStop() = canStop
         @Implementation fun resume(handle: Long, saved: Array<String>): Int {
             if (network == 0L) return -1
             contacts.add(Contact("resume", network, SystemClock.uptimeMillis()))
@@ -89,6 +95,7 @@ class OfflineConnectTest {
         @Implementation fun run(handle: Long, fd: Int): Int = ended.take()
         @Implementation fun command(handle: Long, command: Int) {
             if (command == NativeBridge.DETACH) detached.countDown()
+            if (command == NativeBridge.CANCEL) cancelled.countDown()
             if (command != NativeBridge.RECONNECT) ended.add(-4)
         }
         @Implementation fun free(handle: Long) {}
@@ -106,19 +113,6 @@ class OfflineConnectTest {
             ParcelFileDescriptor.open(File("/dev/null"), ParcelFileDescriptor.MODE_READ_WRITE)
     }
 
-    @Implements(Network::class)
-    class Dns : ShadowNetwork() {
-        companion object {
-            @Volatile var lookup: () -> Unit = {}
-            val hosts = LinkedBlockingQueue<String>()
-        }
-        @Implementation fun getAllByName(host: String): Array<InetAddress> {
-            hosts.add(host)
-            lookup()
-            return arrayOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 1)))
-        }
-    }
-
     private val app = ApplicationProvider.getApplicationContext<ConnectApp>()
     private val controller = Robolectric.buildService(ConnectVpnService::class.java).create()
     private val service = controller.get()
@@ -129,7 +123,6 @@ class OfflineConnectTest {
     private val mobile = ShadowNetwork.newInstance(87)
     private val validated = caps(NetworkCapabilities.NET_CAPABILITY_INTERNET,
         NetworkCapabilities.NET_CAPABILITY_NOT_VPN, NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-    private val held = CountDownLatch(1) // releases stubs a test left blocked
     private var tapped = 0L
     private var destroyed = false
     private val clock = Thread {
@@ -148,14 +141,13 @@ class OfflineConnectTest {
         networks.clearAllNetworks()
         Bridge.contacts.clear(); Bridge.ended.clear(); Bridge.network = 0
         Bridge.duringOfflineLogin = {}; Bridge.resumed = { 0 }; Bridge.detached = CountDownLatch(1)
-        Dns.lookup = {}; Dns.hosts.clear()
+        Bridge.cancelled = CountDownLatch(1); Bridge.canStop = true
         app.store.prefs.edit().clear().putString("user", "demo").putString("server", "example.invalid")
             .putString("session", "stub").commit()
         clock.start()
     }
 
     @After fun stop() {
-        held.countDown()
         if (!destroyed) controller.destroy()
         val ended = queue.awaitTermination(5, TimeUnit.SECONDS)
         clock.interrupt(); clock.join()
@@ -202,7 +194,6 @@ class OfflineConnectTest {
         awaitConnected(1_500)
         assertEquals(listOf("resume"), kinds())
         assertEquals(wifi.networkHandle, Bridge.contacts[0].network)
-        assertEquals("example.invalid", Dns.hosts.poll())
         assertSame(callback, networks.removed.poll(1, TimeUnit.SECONDS))
         // Late callbacks and the original deadline change nothing.
         callback.onCapabilitiesChanged(wifi, validated)
@@ -224,7 +215,7 @@ class OfflineConnectTest {
         connectOffline()
         awaitConnected(1_500)
         assertEquals(listOf("resume"), kinds())
-        assertTrue(networks.registered.isEmpty() && Dns.hosts.isEmpty())
+        assertTrue(networks.registered.isEmpty())
     }
 
     @Test fun returnDuringTheSecondWaitRejoins() {
@@ -300,7 +291,6 @@ class OfflineConnectTest {
         up(wifi, portal)
         repeat(20) { callback.onCapabilitiesChanged(mobile, vpn); callback.onCapabilitiesChanged(wifi, portal) }
         awaitConnected(4_500)
-        assertTrue(Dns.hosts.isEmpty())
         assertEquals(listOf("login"), kinds()) // as before this wait existed
         assertEquals(wifi.networkHandle, Bridge.contacts[0].network)
         assertScheduled(Bridge.contacts[0])
@@ -330,33 +320,32 @@ class OfflineConnectTest {
         assertScheduled(Bridge.contacts[1])
     }
 
-    @Test fun stalledLookupNeverHoldsUpTheScheduledAttempt() {
-        Dns.lookup = { held.await() }
+    @Test fun lookupThatCannotStopLeavesOnlyTheScheduledAttempt() {
+        Bridge.canStop = false
         connectOffline()
         val callback = listener()
         up(wifi)
-        callback.onCapabilitiesChanged(wifi, validated)
-        assertNotNull(Dns.hosts.poll(1, TimeUnit.SECONDS))
-        networks.removeNetwork(wifi)
-        up(mobile)
-        awaitConnected(4_500)
-        assertEquals(listOf("login"), kinds())
-        assertEquals(mobile.networkHandle, Bridge.contacts[0].network)
-        assertScheduled(Bridge.contacts[0])
-    }
-
-    @Test fun handoffDuringTheLookupWaitsForTheSchedule() {
-        Dns.lookup = { networks.removeNetwork(wifi); up(mobile) } // Nothing checked DNS on this one.
-        connectOffline()
-        val callback = listener()
-        up(wifi)
-        callback.onCapabilitiesChanged(wifi, validated)
+        repeat(20) { callback.onCapabilitiesChanged(wifi, validated) }
         awaitConnected(4_500)
         assertEquals(listOf("login"), kinds())
         assertScheduled(Bridge.contacts[0])
     }
 
-    private fun assertDisconnects(callback: NetworkCallback) {
+    @Test fun rejoinThatSucceedsAsItIsDetachedLeavesTheScheduledAttempt() {
+        Bridge.resumed = { assertTrue(Bridge.detached.await(5, TimeUnit.SECONDS)); 0 }
+        connectOffline()
+        val callback = listener()
+        up(wifi)
+        callback.onCapabilitiesChanged(wifi, validated)
+        val shown = mutableSetOf<String>()
+        assertTrue(until(4_500) { ConnectApp.state.value.let { shown.add(it.status); it.connected } })
+        until(300) { shown.add(ConnectApp.state.value.status); false }
+        assertFalse("$shown", "Reconnecting…" in shown)
+        assertEquals(listOf("resume", "login"), kinds())
+        assertScheduled(Bridge.contacts[1])
+    }
+
+    private fun assertDisconnects(callback: NetworkCallback, contacts: Int = 0) {
         val from = System.nanoTime()
         service.onStartCommand(Intent(ConnectVpnService.DISCONNECT), 0, 2)
         queue.submit {}.get(1, TimeUnit.SECONDS)
@@ -366,7 +355,7 @@ class OfflineConnectTest {
         up(wifi)
         repeat(20) { callback.onCapabilitiesChanged(wifi, validated) }
         until(200) { false }
-        assertTrue(kinds().isEmpty())
+        assertEquals(contacts, kinds().size)
         assertFalse(ConnectApp.state.value.busy)
         assertFalse(app.store.hasSession)
     }
@@ -376,14 +365,14 @@ class OfflineConnectTest {
         assertDisconnects(listener())
     }
 
-    @Test fun disconnectDuringTheLookup() {
-        Dns.lookup = { held.await() }
+    @Test fun disconnectDuringTheRejoin() {
+        Bridge.resumed = { assertTrue(Bridge.cancelled.await(2, TimeUnit.SECONDS)); -1 }
         connectOffline()
         val callback = listener()
         up(wifi)
         callback.onCapabilitiesChanged(wifi, validated)
-        assertNotNull(Dns.hosts.poll(1, TimeUnit.SECONDS))
-        assertDisconnects(callback)
+        assertTrue(until(1_500) { kinds().isNotEmpty() })
+        assertDisconnects(callback, contacts = 1)
     }
 
     @Test fun destroyWhileWaiting() {

@@ -180,6 +180,9 @@ JNIEXPORT jint JNICALL API(run)(JNIEnv *e, jobject self, jlong handle, jint fd) 
 JNIEXPORT jboolean JNICALL API(abortBeforePassword)(JNIEnv *e, jobject self, jlong handle) {
     (void)e; (void)self; return ocb_cancel_unless_answered(B->s);
 }
+JNIEXPORT jboolean JNICALL API(lookupCanStop)(JNIEnv *e, jobject self) {
+    (void)e; (void)self; return ocb_lookup_can_stop();
+}
 JNIEXPORT void JNICALL API(command)(JNIEnv *e, jobject self, jlong handle, jint cmd) {
     (void)e; (void)self;
     if (cmd == 0) ocb_reconnect(B->s);

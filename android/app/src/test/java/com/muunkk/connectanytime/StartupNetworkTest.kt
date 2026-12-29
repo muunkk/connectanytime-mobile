@@ -51,6 +51,8 @@ class StartupNetworkTest {
             var slow = false
             val logins = LinkedBlockingQueue<Int>()
             var duringResume: () -> Unit = {}
+            var result = -1
+            var canStop = true
             var detached = CountDownLatch(0)
         }
         private var network = 0L
@@ -60,10 +62,11 @@ class StartupNetworkTest {
             if (slow) SystemClock.sleep(5100) // Advance Robolectric uptime past the first retry.
             attempts.add(network)
             duringResume()
-            return -1 // Ordinary transport failure, including a validated but unreachable server.
+            return result.also { result = -1 } // Ordinary transport failure, including a validated but unreachable server.
         }
         @Implementation fun error(handle: Long) = "offline"
         @Implementation fun free(handle: Long) {}
+        @Implementation fun lookupCanStop() = canStop
         @Implementation fun connect(handle: Long): Int { logins.add(attempts.size); return -1 }
         @Implementation fun command(handle: Long, command: Int) { if (command == NativeBridge.DETACH) detached.countDown() }
     }
@@ -108,6 +111,8 @@ class StartupNetworkTest {
         Bridge.attempts.clear()
         Bridge.slow = false
         Bridge.logins.clear()
+        Bridge.result = -1
+        Bridge.canStop = true
         Bridge.duringResume = {}
         app.store.prefs.edit().clear().putString("user", "demo").putString("server", "example.invalid")
             .putString("session", "stub").commit()
@@ -208,6 +213,36 @@ class StartupNetworkTest {
         assertEquals(true, yielded.poll(4, TimeUnit.SECONDS))
         SystemClock.sleep(1000)
         assertEquals(mobile.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        disconnect()
+    }
+
+    @Test fun resumeThatSucceedsAsItIsDetachedLeavesTheScheduledRetry() {
+        val callback = start()
+        restore()
+        SystemClock.sleep(4700)
+        Bridge.detached = CountDownLatch(1)
+        Bridge.duringResume = {
+            Bridge.duringResume = {}
+            assertTrue(Bridge.detached.await(3, TimeUnit.SECONDS))
+            Bridge.result = 0
+        }
+        callback.onCapabilitiesChanged(wifi, caps)
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        SystemClock.sleep(300)
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        disconnect()
+    }
+
+    @Test fun lookupThatCannotStopLeavesOnlyTheScheduledAttempt() {
+        Bridge.canStop = false
+        val callback = start()
+        restore()
+        SystemClock.sleep(4700)
+        callback.onCapabilitiesChanged(wifi, caps)
+        assertSame(callback, networks.removed.poll(2, TimeUnit.SECONDS))
+        assertNull(Bridge.attempts.poll(100, TimeUnit.MILLISECONDS))
+        SystemClock.sleep(300)
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
         disconnect()
     }
 
