@@ -31,7 +31,17 @@ class TetherProxyInputTest {
                 assertTrue(ProxyProtocol.http(input).connect)
             }
             assertTrue(reads.single() > prefix.size)
-            val forwarded = ByteArrayOutputStream()
+            val prefetched = reads.single() - prefix.size
+            val forwarded = object : ByteArrayOutputStream() {
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    if (size() == 0) {
+                        // The first write can block. Offer the prefetched payload before reading more.
+                        assertEquals(1, reads.size)
+                        assertEquals(prefetched, len)
+                    }
+                    super.write(b, off, len)
+                }
+            }
             val remote = object : Socket() {
                 var halfClosed = false
                 override fun getOutputStream() = forwarded
