@@ -125,13 +125,7 @@ class TetherProxyTest {
             val peer = java.net.Socket(address, pairServer.localPort)
             val accepted = pairServer.accept()
             pairServer.close()
-            val sessionType = TetherProxy::class.java.declaredClasses.single { it.simpleName == "Session" }
-            val session = sessionType.declaredConstructors.single().apply { isAccessible = true }
-                .newInstance(proxy, binding, accepted)
-            @Suppress("UNCHECKED_CAST")
-            val sessions = TetherProxy::class.java.getDeclaredField("sessions").apply { isAccessible = true }
-                .get(proxy) as MutableSet<Any>
-            sessions.add(session)
+            val done = proxy.startLoopbackSession(binding, accepted)
             scan(false, true); refuses()
             assertFalse(accepted.isClosed)
             scan(true, false); accepts()
@@ -150,6 +144,7 @@ class TetherProxyTest {
             present = false
             scan(true, false); refuses()
             assertTrue(accepted.isClosed)
+            done.get(3, TimeUnit.SECONDS)
             peer.close()
         } finally { proxy.close(); app.store.shareWithTether = false; app.store.proxySetup = ProxySetup.Manual }
         refuses()
@@ -181,6 +176,50 @@ class TetherProxyTest {
             scan(false, true); accepts()
         } finally { proxy.close(); app.store.shareWithTether = false; app.store.proxySetup = ProxySetup.Manual }
     }
+    // Loopback is deliberately excluded by the listener's peer policy. Register the
+    // accepted socket like the listener does, then run the real session on its worker pool.
+    private fun TetherProxy.startLoopbackSession(
+        binding: TetherProxy.Binding, accepted: java.net.Socket
+    ): java.util.concurrent.Future<*> {
+        val type = TetherProxy::class.java.declaredClasses.single { it.simpleName == "Session" }
+        val session = type.declaredConstructors.single().apply { isAccessible = true }.newInstance(this, binding, accepted)
+        val run = type.getDeclaredMethod("run").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val sessions = TetherProxy::class.java.getDeclaredField("sessions").apply { isAccessible = true }
+            .get(this) as MutableSet<Any>
+        val workers = TetherProxy::class.java.getDeclaredField("workers").apply { isAccessible = true }
+            .get(this) as java.util.concurrent.ExecutorService
+        sessions.add(session)
+        return workers.submit { run.invoke(session) }
+    }
+
+    @Test fun closeStopsWorkerWaitingForRestOfSocksHandshake() {
+        val app = ApplicationProvider.getApplicationContext<ConnectApp>()
+        val service = Robolectric.buildService(ConnectVpnService::class.java).get()
+        val binding = TetherProxy.Binding("usb0", TetherLink.Usb, java.net.InetAddress.getLoopbackAddress(), 24)
+        TetherProxy(service, app, 0) { emptySet() }.use { proxy ->
+            java.net.ServerSocket(0, 1, binding.address).use { server ->
+                java.net.Socket(binding.address, server.localPort).use { client ->
+                    client.soTimeout = 3000
+                    server.accept().use { accepted ->
+                        val done = proxy.startLoopbackSession(binding, accepted)
+                        // Wait for the greeting reply, then withhold CONNECT and keep the client open.
+                        client.getOutputStream().write(byteArrayOf(5, 1, 0))
+                        val reply = client.getInputStream()
+                        assertEquals(5, reply.read())
+                        assertEquals(0, reply.read())
+                        assertFalse(done.isDone)
+                        proxy.close()
+                        assertTrue(accepted.isClosed)
+                        assertTrue(done.isDone)
+                        done.get(1, TimeUnit.SECONDS)
+                        assertEquals(-1, reply.read())
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun sessionServesPacOverLoopbackWithoutAVpn() {
         val app = ApplicationProvider.getApplicationContext<ConnectApp>()
         app.store.shareWithTether = true
@@ -188,17 +227,13 @@ class TetherProxyTest {
         val service = Robolectric.buildService(ConnectVpnService::class.java).get()
         val proxy = TetherProxy(service, app, 1080) { emptySet() }
         proxy.state(connected = true, reconnecting = false)
-        val pool = Executors.newSingleThreadExecutor()
         try {
             for (method in listOf("GET", "HEAD")) {
                 java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { server ->
                     java.net.Socket(server.inetAddress, server.localPort).use { client ->
                         val accepted = server.accept()
                         val binding = TetherProxy.Binding("usb0", TetherLink.Usb, java.net.InetAddress.getByName("10.84.137.1"), 24)
-                        val type = TetherProxy::class.java.declaredClasses.single { it.simpleName == "Session" }
-                        val session = type.declaredConstructors.single().apply { isAccessible = true }.newInstance(proxy, binding, accepted)
-                        val run = type.getDeclaredMethod("run").apply { isAccessible = true }
-                        val done = pool.submit { run.invoke(session) }
+                        val done = proxy.startLoopbackSession(binding, accepted)
                         client.soTimeout = 3000
                         client.getOutputStream().write("$method /proxy.pac?v=1 HTTP/1.1\r\nHost: phone\r\n\r\n".toByteArray())
                         val response = client.getInputStream().bufferedReader().readText()
@@ -210,7 +245,7 @@ class TetherProxyTest {
                     }
                 }
             }
-        } finally { proxy.close(); pool.shutdownNow(); app.store.shareWithTether = false }
+        } finally { proxy.close(); app.store.shareWithTether = false }
     }
     @Test fun proxySettingsDefaultPersistAndRejectInvalidStoredRanges() {
         val store = ApplicationProvider.getApplicationContext<ConnectApp>().store
