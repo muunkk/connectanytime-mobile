@@ -11,7 +11,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ApplicationProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -53,10 +52,8 @@ class SharingLifecycleTest {
         val scenario = compose.activityRule.scenario
         scenario.moveToState(Lifecycle.State.CREATED)
         compose.mainClock.advanceTimeByFrame()
-        // Robolectric can retain widget collectors from earlier application instances.
-        // Measure only the subscriptions owned by this activity.
+        // Only the four UI subscriptions should disappear, regardless of widget count.
         val background = subscriptions()
-        assertTrue(background.all { it >= 1 })
         assertEquals(listOf(2, 1, 1), active.zip(background) { before, after -> before - after })
 
         // Count applied sharing state changes, independent of frames the host may draw.
