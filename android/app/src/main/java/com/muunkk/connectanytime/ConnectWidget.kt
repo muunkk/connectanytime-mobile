@@ -177,28 +177,39 @@ class ConnectWidget : GlanceAppWidget() {
             awaitClose { store.prefs.unregisterOnSharedPreferenceChangeListener(listener) }
         }
 
-        // Check each time. A widget added after an empty result gets its initial draw via onUpdate.
-        internal fun hasWidgets(context: Context): Boolean =
-            AppWidgetManager.getInstance(context)
-                .getAppWidgetIds(ComponentName(context, ConnectWidgetReceiver::class.java)).isNotEmpty()
-
         /** Starts a drawing session when none is running (a running one follows [changes] itself). */
         internal suspend fun refresh(context: Context): Boolean = runCatching {
-            if (!hasWidgets(context)) return false
+            if (!hasConnectWidgets(context)) return false
             ConnectWidget().updateAll(context)
         }.isSuccess
     }
 }
 
+// Avoid initializing the Glance widget and its color providers on every process start.
+internal fun hasConnectWidgets(context: Context): Boolean =
+    AppWidgetManager.getInstance(context)
+        .getAppWidgetIds(ComponentName(context, ConnectWidgetReceiver::class.java)).isNotEmpty()
+
 class ConnectWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = ConnectWidget()
+
+    override fun onEnabled(context: Context) {
+        (context.applicationContext as ConnectApp).syncWidgets()
+        super.onEnabled(context)
+    }
+
+    override fun onDisabled(context: Context) {
+        (context.applicationContext as ConnectApp).syncWidgets()
+        super.onDisabled(context)
+    }
+
     /** The periodic and launcher updates: read the hotspot afresh, as a running drawing session
      *  doesn't call provideGlance again. */
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         runCatching {
             val app = context.applicationContext as ConnectApp
             app.widgetRefreshes.invalidate()
-            app.hotspot.refresh()
+            app.syncWidgets(refresh = true)
         }
         super.onUpdate(context, appWidgetManager, appWidgetIds)
     }

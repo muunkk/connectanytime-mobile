@@ -25,7 +25,7 @@ class WidgetRefreshTest {
         val glance = GlanceAppWidgetManager(app)
 
         suspend fun checkBindings(vararg expected: Int) {
-            assertEquals(expected.isNotEmpty(), ConnectWidget.hasWidgets(app))
+            assertEquals(expected.isNotEmpty(), hasConnectWidgets(app))
             val ids = glance.getGlanceIds(ConnectWidget::class.java)
             assertEquals(expected.toSet(), ids.map(glance::getAppWidgetId).toSet())
         }

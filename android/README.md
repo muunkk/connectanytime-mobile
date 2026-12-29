@@ -44,16 +44,17 @@ connected and which network the phone is on. It also has:
 Android doesn't let apps turn the hotspot itself on or off, so that button opens
 Android's tethering screen. Use Android's own Hotspot tile in Quick Settings for one tap.
 
-How the widget knows (`HotspotWatch.kt`), whether or not the VPN or sharing is on. It
-doesn't poll; Android tells the app when something changes:
+While you have a widget, the app listens for Android's hotspot reports
+(`HotspotWatch.kt`) even when the VPN and sharing are off. Removing the last widget
+stops that listener and clears its last report.
 - **On** comes from Android's tethering state: a Wi-Fi interface it is tethering on (the
   sticky `TETHER_STATE_CHANGED` broadcast; on Android 16, its public tethering callback).
 - **Off** needs the hotspot itself to report it went off (`WIFI_AP_STATE_CHANGED`, which
   needs the no-prompt `ACCESS_WIFI_STATE` permission). An empty tethering list isn't
   enough: it also looks empty while the hotspot is starting. On Android 12L and later
   Android doesn't keep that broadcast, so the widget can only tell the hotspot is off if
-  the app saw it go off. After a restart it shows the plain sign until then. While the VPN
-  is connected the app keeps running and follows both.
+  the app saw it go off while a widget was installed. After a restart or adding the
+  first widget, it shows the plain sign until it has enough information.
 - It shows the plain sign when a work policy restricts tethering, while the hotspot is
   turning on or off, when what Android reported doesn't add up (say, tethering heard
   after the hotspot said it went off), while a Wi-Fi interface is in an error state, and
@@ -65,7 +66,7 @@ Limits: if Android freezes or stops the idle app (usual with the VPN off), the w
 keeps showing what it last saw. Android then holds the app's broadcasts, so a hotspot
 switched from Quick Settings meanwhile shows up the next time the app runs or the widget
 refreshes (about every 30 minutes, which Android may delay). A policy that restricts
-tethering and is lifted again while the app isn't running can leave an old "on". An
+tethering and is lifted again while the app isn't listening can leave an old "on". An
 Android build that names its hotspot interface like a USB, Bluetooth or Ethernet one
 would be misread, and one whose hotspot broadcast doesn't say which hotspot it is
 (AOSP always does) would only ever show the plain sign. Only interface names, hotspot

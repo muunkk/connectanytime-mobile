@@ -1,6 +1,7 @@
 package com.muunkk.connectanytime
 
 import android.app.Application
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -28,8 +29,9 @@ class ConnectApp : Application() {
     lateinit var log: ActivityLog
     val updater by lazy { Updater(this) }
     internal val widgetRefreshes = WidgetRefreshes()
-    internal lateinit var hotspot: HotspotWatch
-        private set
+    internal val hotspot = HotspotWatch(this, publish = { mutableAndroidHotspot.value = it })
+    private var widgetJob: Job? = null
+
     override fun onCreate() {
         super.onCreate()
         store = Store(this)
@@ -44,13 +46,28 @@ class ConnectApp : Application() {
         }
         store.prefs.registerOnSharedPreferenceChangeListener(tetherPreferenceListener)
         Notices.channels(this)
-        // Android's own hotspot, for the widget's hotspot button (HotspotWatch.kt).
-        hotspot = HotspotWatch(this, publish = { mutableAndroidHotspot.value = it }).also { it.start() }
-        // Keeps the home screen widget in step with the VPN, sharing and the switches.
-        widgets.launch {
-            widgetRefreshes.collect(ConnectWidget.changes(this@ConnectApp)) { ConnectWidget.refresh(this@ConnectApp) }
+        syncWidgets()
+    }
+
+    // Application and provider callbacks run on main. Check the current bindings even for
+    // disabled/enabled broadcasts, which can arrive after a remove and re-add. Doing this
+    // inline lets a bound widget hear non-sticky AP events before the first draw.
+    internal fun syncWidgets(refresh: Boolean = false) {
+        // A failed lookup is not evidence of removal. Keep live updates until we know.
+        if (!runCatching { hasConnectWidgets(this) }.getOrDefault(true)) {
+            widgetJob?.cancel()
+            widgetJob = null
+            hotspot.close()
+        } else if (widgetJob == null) {
+            hotspot.start()
+            widgetJob = widgets.launch {
+                widgetRefreshes.collect(ConnectWidget.changes(this@ConnectApp)) { ConnectWidget.refresh(this@ConnectApp) }
+            }
+        } else if (refresh) {
+            hotspot.refresh()
         }
     }
+
     companion object {
         internal val SHARE_KEYS = setOf("shareWithTether", "shareOverHotspot")
         internal val mutableTetherShare = MutableStateFlow<TetherShare>(TetherShare.Off)

@@ -54,7 +54,7 @@ class WidgetBurstTest {
         val session = mutableListOf<Phase>()
         backgroundScope.launch {
             refreshes.collect(ConnectWidget.changes(app)) {
-                check(ConnectWidget.hasWidgets(app))
+                check(hasConnectWidgets(app))
                 requests.add(ConnectWidget.current(app).phase)
                 true // Count requests assuming successful dispatch, without starting WorkManager.
             }
