@@ -16,7 +16,7 @@ static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static bool hold, multiple;
 static int error;
 static _Atomic int calls, connects, launches;
-static int waits, release_from;
+static int release_from;
 static const char ipv6[] = "2001:db8::1";
 
 static int lookup(const char *node, const char *service, const struct addrinfo *hints,
@@ -59,22 +59,13 @@ static int try_connect(int fd, const struct sockaddr *addr, socklen_t len) {
 #undef connect
 #undef getaddrinfo
 
-// Observe entry into the slot wait so cancellation and recovery tests don't
-// depend on sleeps or on how quickly a new thread gets scheduled.
-static int slot_wait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *until) {
-    pthread_mutex_lock(&lock);
-    waits++;
-    pthread_cond_broadcast(&changed);
-    pthread_mutex_unlock(&lock);
-    return pthread_cond_timedwait(cond, mutex, until);
-}
-#define pthread_cond_timedwait slot_wait
 #define pthread_create(...) (launches++, pthread_create(__VA_ARGS__))
 #ifdef TEST_ANDROID
+static uint64_t expected_network = 5678;
 static int android_getaddrinfofornetwork(uint64_t network, const char *node,
                                         const char *service, const struct addrinfo *hints,
                                         struct addrinfo **res) {
-    assert(network == 5678);
+    assert(network == expected_network);
     return lookup(node, service, hints, res);
 }
 #include "../android/app/src/main/cpp/ocbridge.c"
@@ -85,7 +76,6 @@ static void protect(void *ctx, int fd) {}
 #undef getaddrinfo
 #endif
 #undef pthread_create
-#undef pthread_cond_timedwait
 
 static ocb_session *session(void) {
 #ifdef TEST_ANDROID
@@ -171,42 +161,63 @@ static void release_answers(void) {
 
 static struct addrinfo hints = { .ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE | AI_NUMERICSERV };
 
-static void *fresh_lookup(void *arg) {
-    struct request *r = arg;
-    struct addrinfo *res = NULL;
-    r->result = physical_getaddrinfo(r->s, host, "443", &hints, &res);
-    assert((r->result == 0) == (res != NULL));
-    if (res) freeaddrinfo(res);
-    return NULL;
+static void use_network(uint64_t handle) {
+#ifdef TEST_ANDROID
+    pthread_mutex_lock(&lock);
+    expected_network = handle;
+    pthread_mutex_unlock(&lock);
+    ocb_set_network(handle);
+#endif
 }
 
-static void saturated(bool cancel) {
-    struct request r = { .s = session() };
-    int before = launches;
-    struct addrinfo *res = NULL;
-    assert(!physical_getaddrinfo(r.s, ipv6, "443", &hints, &res));
-    freeaddrinfo(res);
-    assert(launches == before);
-
-    pthread_t t;
+// Four stopped lookups still hold every worker. A fresh one must do what it
+// would without workers: resolve on its own thread, on the current network.
+static void saturated(void) {
+    int before = launches, asked = calls, expected = error;
+    ocb_session *s = session();
+    use_network(9876); // The old lookups stay stuck on the network that went away.
     pthread_mutex_lock(&lock);
-    int seen = waits;
-    assert(!pthread_create(&t, NULL, fresh_lookup, &r));
-    while (waits == seen) pthread_cond_wait(&changed, &lock);
+    release_from = calls + 1;
     pthread_mutex_unlock(&lock);
-    assert(launches == before);
-    if (cancel) {
-        ocb_detach(r.s);
-    } else {
+    struct addrinfo *res = NULL;
+    assert(!physical_getaddrinfo(s, ipv6, "443", &hints, &res));
+    freeaddrinfo(res);
+    assert(physical_getaddrinfo(s, host, "443", &hints, &res) == expected);
+    assert(!expected == !!res);
+    if (res) freeaddrinfo(res);
+    s->pin_name = strdup(host);
+    s->pin_ip = strdup(ip);
+    assert(!pinned_getaddrinfo(s, host, "443", &hints, &res) && res);
+    freeaddrinfo(res);
+    assert(calls == asked + 2);
+    ocb_free(s);
+
+    // A stop can't interrupt that lookup, but its answer must go no further.
+    for (int i = 0; i < 3; i++) {
+        struct request r = { .s = session(), .attempt = i == 1 ? RESUME : LOGIN };
+        use_network(9876);
         pthread_mutex_lock(&lock);
-        release_from = calls; // Only the fourth old lookup and its successor can finish.
+        release_from = 0;
+        asked = calls;
+        pthread_t t;
+        assert(!pthread_create(&t, NULL, run, &r));
+        while (calls == asked) pthread_cond_wait(&changed, &lock);
+        pthread_mutex_unlock(&lock);
+        if (i == 0) ocb_cancel(r.s);
+        else if (i == 1) ocb_detach(r.s);
+        else assert(ocb_cancel_unless_answered(r.s));
+        pthread_mutex_lock(&lock);
+        release_from = calls;
+        // Only this lookup may return: the four before it stay stuck.
         pthread_cond_broadcast(&changed);
         pthread_mutex_unlock(&lock);
+        assert(!pthread_join(t, NULL));
+        assert(r.result == (i == 2 ? OCB_UNREACHABLE : -1));
+        assert(calls == asked + 1 && !connects);
+        ocb_free(r.s);
     }
-    assert(!pthread_join(t, NULL));
-    assert(r.result == (cancel ? OC_GAI_CANCELLED : error));
-    assert(launches == before + !cancel);
-    ocb_free(r.s);
+    assert(launches == before && dns_workers == DNS_WORKER_LIMIT);
+    use_network(5678);
 }
 
 static void ordinary(void) {
@@ -266,24 +277,7 @@ int main(void) {
         drop(RESUME, OC_CMD_DETACH, false);
         drop(CACHED, OC_CMD_CANCEL, false);
         assert(DNS_WORKER_LIMIT == 4);
-        if (!i) {
-            ocb_session *s = session();
-            struct addrinfo *res = NULL;
-            int before = launches;
-            assert(physical_getaddrinfo(s, host, "443", &hints, &res) == EAI_AGAIN && !res);
-            s->pin_name = strdup(host);
-            s->pin_ip = strdup(ip);
-            assert(pinned_getaddrinfo(s, host, "443", &hints, &res) == EAI_AGAIN && !res);
-            free(s->pin_ip);
-            s->pin_ip = strdup(ipv6);
-            assert(!pinned_getaddrinfo(s, host, "443", &hints, &res));
-            assert(res && res->ai_family == AF_INET6 && !res->ai_next);
-            freeaddrinfo(res);
-            assert(launches == before);
-            ocb_free(s);
-        }
-        saturated(true);
-        saturated(false);
+        saturated();
         release_answers();
     }
     ordinary();
