@@ -37,6 +37,7 @@ final class VPNController: ObservableObject {
     private var observer: NSObjectProtocol?
     /// The last configuration change queued by inOrder.
     private var lastQueued: Task<Void, Never>?
+    private var lastSessionCheck: Task<Bool, Never>?
     /// New on-demand rules wait while the VPN is connecting: saving the configuration
     /// then can restart the attempt, which means another Duo push.
     private var rulesSavePending = false
@@ -192,8 +193,17 @@ final class VPNController: ObservableObject {
     /// only turned on once connected, the session is saved before that, and our own
     /// logins run with on-demand off.
     private func disarmIfNothingToRejoin() {
-        guard ![.connected, .reasserting].contains(status), let m = manager, !SavedSessionItem.exists else { return }
+        guard ![.connected, .reasserting].contains(status), let m = manager else { return }
+        // Read off the main actor, one check at a time. Start even while Connect
+        // is waiting for a rejoin so a later Disconnect needn't wait for both.
+        let check = Task.detached(priority: .userInitiated) { [lastSessionCheck] in
+            _ = await lastSessionCheck?.value
+            return SavedSessionItem.exists
+        }
+        lastSessionCheck = check
+        // Reserve our place before another Connect or Disconnect can queue.
         inOrder {
+            guard await !check.value else { return }
             try? await m.loadFromPreferences()
             guard m.isOnDemandEnabled, ![.connected, .reasserting].contains(m.connection.status),
                   !SavedSessionItem.exists else { return }
