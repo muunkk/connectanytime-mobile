@@ -3,6 +3,7 @@ package com.muunkk.connectanytime
 import android.provider.Settings
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
@@ -41,6 +42,45 @@ class ScreensTest {
         compose.setContent { ConnectTheme { HomeScreen(app.store, state, denied, {}, {}, {}, {}) } }
     private fun status(prefix: String) =
         compose.onNodeWithTag("status").assert(hasContentDescription("$prefix. ", substring = true))
+
+    @Test
+    @Config(sdk = [29, 35], qualifiers = "en-rUS")
+    fun sessionEndTracksLocalMidnightAndTheLastHour() {
+        val zone = java.util.TimeZone.getDefault()
+        val locale = java.util.Locale.getDefault()
+        val setting = Settings.System.TIME_12_24
+        val previous = Settings.System.getString(app.contentResolver, setting)
+        // New York springs forward at 07:00 UTC. The end is 03:30 local, even before the jump.
+        val end = java.time.Instant.parse("2026-03-08T07:30:00Z").toEpochMilli()
+        val midnight = java.time.Instant.parse("2026-03-08T05:00:00Z").toEpochMilli()
+        val friday = midnight - 25 * 3_600_000L
+        val now = mutableLongStateOf(friday)
+        fun checkAt(tick: Long, text: String, spoken: String = text) {
+            now.longValue = tick
+            compose.onNodeWithTag("sessionEnd").assertContentDescriptionEquals("Ends, $spoken")
+            compose.onNodeWithText(text, useUnmergedTree = true).assertExists()
+        }
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/New_York"))
+            Settings.System.putString(app.contentResolver, setting, "24")
+            compose.setContent {
+                ConnectTheme { SessionEnd(end - SessionClock.LIMIT_MS, now, androidx.compose.ui.text.TextStyle.Default) }
+            }
+            checkAt(friday, "Sun, 03:30")
+            java.util.Locale.setDefault(java.util.Locale.FRENCH)
+            checkAt(friday + 1_000, "dim., 03:30")
+            checkAt(midnight - 1_000, "Tomorrow, 03:30")
+            checkAt(midnight, "Today, 03:30")
+            checkAt(end - 3_600_000, "Today, 03:30")
+            checkAt(end - 3_599_000, "in 59 min", "in 59 minutes")
+            checkAt(end - 60_000, "in 1 min", "in 1 minute")
+            checkAt(end - 59_000, "soon")
+        } finally {
+            java.util.Locale.setDefault(locale)
+            java.util.TimeZone.setDefault(zone)
+            Settings.System.putString(app.contentResolver, setting, previous)
+        }
+    }
 
     @Test fun sessionRefreshesLoginOnTicksAndImmediatelyWhenStartedAgain() {
         val owner = object : androidx.lifecycle.LifecycleOwner {

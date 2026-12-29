@@ -4,6 +4,7 @@ package com.muunkk.connectanytime
 
 import android.content.Intent
 import android.provider.Settings
+import android.text.format.DateFormat
 import androidx.compose.animation.*
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateIntAsState
@@ -28,6 +29,7 @@ import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -329,8 +331,7 @@ private fun SessionSection(store: Store, state: VpnState) {
                     Text((if (remaining && shown >= 1000) "−" else "") + SessionClock.span(shown),
                         style = MaterialTheme.typography.headlineSmall.merge(tabular))
                 } else {
-                    val tick = now.longValue
-                    SessionEnd(SessionClock.end(login, tick), tick, tabular)
+                    SessionEnd(login, now, tabular)
                 }
             }
             Footnote(R.string.session_help)
@@ -338,23 +339,40 @@ private fun SessionSection(store: Store, state: VpnState) {
     }
 }
 
+// DateFormat reads the resource locale and hour preference itself. Include both in equality
+// so a change to either refreshes the time even when the date and zone stay the same.
+private data class EndClock(
+    val today: java.time.LocalDate,
+    val zone: java.time.ZoneId,
+    val locale: java.util.Locale,
+    val weekdayLocale: java.util.Locale,
+    val use24: Boolean,
+)
+
 @Composable
-private fun SessionEnd(end: SessionClock.End, now: Long, tabular: androidx.compose.ui.text.TextStyle) {
+internal fun SessionEnd(login: Long, now: LongState, tabular: androidx.compose.ui.text.TextStyle) {
+    val end = remember(login, now) { derivedStateOf { SessionClock.end(login, now.longValue) } }.value
     val context = LocalContext.current
     val warn = end !is SessionClock.End.At
     val colors = MaterialTheme.colorScheme
     val (text, spoken) = when (end) {
         is SessionClock.End.At -> {
-            val time = android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(end.atMs))
-            val zone = java.time.ZoneId.systemDefault()
-            val day = java.time.Instant.ofEpochMilli(end.atMs).atZone(zone).toLocalDate()
-            // From `now`, not the system clock, so it's redrawn at midnight.
-            val today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+            // Sample settings and local midnight on every tick, but redraw only when an input changes.
+            val clock = remember(now, context, LocalConfiguration.current) {
+                derivedStateOf {
+                    val zone = java.time.ZoneId.systemDefault()
+                    val today = java.time.Instant.ofEpochMilli(now.longValue).atZone(zone).toLocalDate()
+                    EndClock(today, zone, context.resources.configuration.locales[0],
+                        java.util.Locale.getDefault(), DateFormat.is24HourFormat(context))
+                }
+            }.value
+            val time = DateFormat.getTimeFormat(context).format(java.util.Date(end.atMs))
+            val day = java.time.Instant.ofEpochMilli(end.atMs).atZone(clock.zone).toLocalDate()
             val text = when (day) {
-                today -> stringResource(R.string.session_today, time)
-                today.plusDays(1) -> stringResource(R.string.session_tomorrow, time)
+                clock.today -> stringResource(R.string.session_today, time)
+                clock.today.plusDays(1) -> stringResource(R.string.session_tomorrow, time)
                 else -> stringResource(R.string.session_weekday,
-                    day.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.getDefault()), time)
+                    day.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, clock.weekdayLocale), time)
             }
             text to text
         }
