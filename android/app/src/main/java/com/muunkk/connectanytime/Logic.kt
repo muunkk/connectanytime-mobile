@@ -2,6 +2,7 @@ package com.muunkk.connectanytime
 
 import java.net.InetAddress
 import java.math.BigInteger
+import java.util.Collections
 import java.util.Locale
 
 /** No DNS lookups while parsing routes supplied by the server. */
@@ -48,8 +49,52 @@ data class Prefix(val address: BigInteger, val bits: Int, val width: Int) {
             require(parts.size == 4 && parts.all { it.isNotEmpty() && it.all(Char::isDigit) && it.toIntOrNull() in 0..255 })
             return parts.map { it.toInt().toByte() }.toByteArray()
         }
-        fun complement(includes: List<Prefix>, excludes: List<Prefix>) =
-            excludes.fold(includes.distinct()) { routes, exclude -> routes.flatMap { it.subtract(exclude) } }
+        fun complement(includes: List<Prefix>, excludes: List<Prefix>): List<Prefix> {
+            val distinct = includes.distinct()
+            if (excludes.isEmpty()) return distinct
+
+            val result = mutableListOf<Prefix>()
+            val holes = ArrayList<Prefix>()
+            includesLoop@ for (include in distinct) {
+                holes.clear()
+                for (exclude in excludes) {
+                    if (include.width != exclude.width) continue
+                    // Once covered, no later exclusion can restore this include.
+                    if (exclude.bits <= include.bits) {
+                        if (exclude.bits == 0 || exclude.contains(include)) continue@includesLoop
+                    } else if (include.bits == 0 || include.contains(exclude)) {
+                        holes.add(exclude)
+                    }
+                }
+                appendRoutes(include.copy(address = include.network), holes, 0, holes.size, result)
+            }
+            return result
+        }
+
+        // Every exclusion in [start, end) intersects this route. Partition that slice
+        // in place so each child only visits its own exclusions, even for IPv6 /128s.
+        private fun appendRoutes(
+            route: Prefix, holes: ArrayList<Prefix>, start: Int, end: Int, result: MutableList<Prefix>
+        ) {
+            if (start == end) {
+                result.add(route)
+                return
+            }
+            val next = route.bits + 1
+            val bit = route.width - next
+            var split = start
+            for (i in start until end) {
+                val hole = holes[i]
+                if (hole.bits <= route.bits) return // Covers the entire route.
+                if (!hole.address.testBit(bit)) {
+                    Collections.swap(holes, split, i)
+                    split++
+                }
+            }
+            // Lower half first preserves subtract's order within each original include.
+            appendRoutes(Prefix(route.address, next, route.width), holes, start, split, result)
+            appendRoutes(Prefix(route.address.setBit(bit), next, route.width), holes, split, end, result)
+        }
     }
 }
 

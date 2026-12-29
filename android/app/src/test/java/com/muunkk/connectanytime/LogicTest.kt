@@ -1,5 +1,7 @@
 package com.muunkk.connectanytime
 
+import java.math.BigInteger
+import java.util.Random
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -61,6 +63,101 @@ class LogicTest {
         }
         assertTrue(Prefix.complement(includes, listOf(Prefix.parse("0.0.0.0/0"))).isEmpty())
         assertEquals(includes, Prefix.complement(includes, listOf(Prefix.parse("192.168.0.0/16"))))
+    }
+    private fun checkComplement(includes: List<Prefix>, excludes: List<Prefix>): List<Prefix> {
+        val expected = excludes.fold(includes.distinct()) { routes, exclude ->
+            routes.flatMap { it.subtract(exclude) }
+        }
+        val actual = Prefix.complement(includes, excludes)
+        assertEquals("includes=$includes excludes=$excludes", expected, actual)
+        return actual
+    }
+
+    @Test fun complementExhaustsEveryPrefixAndExclusionSetInFourAddresses() {
+        for (width in listOf(32, 128)) {
+            // All seven CIDRs in a /30 or /126, paired with their literal address sets.
+            val blocks = listOf(0..3, 0..1, 2..3, 0..0, 1..1, 2..2, 3..3)
+            val prefixes = blocks.map { block ->
+                Prefix(BigInteger.valueOf(block.first.toLong()), width - Integer.numberOfTrailingZeros(block.count()), width)
+            }
+            for (mask in 0 until (1 shl blocks.size)) {
+                val excluded = blocks.indices.filter { mask and (1 shl it) != 0 }
+                val holes = excluded.map { prefixes[it] }
+                for (i in blocks.indices) {
+                    val routes = checkComplement(listOf(prefixes[i]), holes)
+                    // Expand via the literal ranges, independently of contains and subtract.
+                    val expected = blocks[i].filter { address -> excluded.none { address in blocks[it] } }
+                    val actual = routes.flatMap { blocks[prefixes.indexOf(it)] }
+                    assertEquals("width=$width include=$i mask=$mask", expected, actual)
+                }
+            }
+        }
+    }
+
+    @Test fun complementHandlesFirstAndLastHostsAndBothSidesOfTheHighBit() {
+        for (width in listOf(32, 128)) {
+            val root = Prefix(BigInteger.ZERO, 0, width)
+            val high = BigInteger.ONE.shiftLeft(width - 1)
+            val halves = listOf(Prefix(BigInteger.ZERO, 1, width), Prefix(high, 1, width))
+            val hosts = listOf(BigInteger.ZERO, high - BigInteger.ONE, high, high + high - BigInteger.ONE)
+                .map { Prefix(it, width, width) }
+            checkComplement(emptyList(), hosts)
+            checkComplement(listOf(root), hosts.reversed())
+            assertTrue(checkComplement(hosts, hosts.reversed()).isEmpty())
+            assertTrue(checkComplement(listOf(root), hosts + halves).isEmpty())
+            assertTrue(checkComplement(halves + hosts, listOf(root)).isEmpty())
+            assertEquals(listOf(halves.first()), checkComplement(listOf(root), listOf(halves.last())))
+            assertEquals(listOf(halves.last()), checkComplement(listOf(root), listOf(halves.first())))
+        }
+    }
+    @Test fun complementPreservesOrderDuplicatesAndHostBitsLikeSequentialSubtraction() {
+        val raw = Prefix(BigInteger.valueOf(17), 24, 32)
+        val includes = listOf(Prefix.parse("::/0"), raw, Prefix.parse("0.0.0.0/25"),
+            raw, raw.copy(address = BigInteger.ZERO), Prefix.parse("0.0.0.0/0"))
+        val excludes = listOf(Prefix.parse("0.0.0.7/32"), Prefix.parse("ffff::1/128"),
+            raw.copy(bits = 26), Prefix.parse("0.0.0.7/32"), Prefix.parse("0.0.0.128/25"))
+        checkComplement(includes, emptyList())
+        checkComplement(includes, listOf(Prefix.parse("::/0")))
+        checkComplement(includes, excludes)
+        checkComplement(includes, excludes.reversed())
+        checkComplement(includes, excludes + Prefix.parse("0.0.0.0/0"))
+    }
+    @Test fun complementMatchesSequentialSubtractionForRandomMixedFamilyNetworks() {
+        val random = Random(42)
+        repeat(400) {
+            val bases = listOf(32, 128).map { width ->
+                Prefix(BigInteger(width, random).shiftRight(16).shiftLeft(16), width - 16, width)
+            }
+            // Raw host bits, with nested networks from both families in one list.
+            fun prefix() = bases[random.nextInt(2)].let {
+                Prefix(it.address.or(BigInteger(16, random)), it.width - random.nextInt(17), it.width)
+            }
+            fun prefixes(count: Int) = List(random.nextInt(count)) { prefix() }.flatMap {
+                when (random.nextInt(4)) {
+                    0 -> listOf(it, it)
+                    1 -> listOf(it, it.copy(address = it.address.flipBit(it.width - it.bits))) // Adjacent sibling.
+                    else -> listOf(it)
+                }
+            }
+            checkComplement((prefixes(5) + bases).shuffled(random), prefixes(20).shuffled(random))
+        }
+    }
+    @Test fun redundantExclusionsPreserveLaterFamiliesAndOverlappingIncludes() {
+        val includes = listOf("10.0.0.0/24", "10.0.0.128/25", "fd00::/124", "10.0.0.0/25").map(Prefix::parse)
+        val hosts = listOf("10.0.0.200/32", "fd00::f/128", "10.0.0.65/32").map(Prefix::parse)
+        val repeated = List(4096) { hosts[it % hosts.size] }
+        val covering = listOf("10.0.0.64/26", "fd00::8/125", "10.0.0.128/25").map(Prefix::parse)
+
+        // The final /25 removes the second include after its scratch list has filled.
+        // The first and last includes independently contribute the same surviving /26.
+        val expected = listOf("10.0.0.0/26", "fd00::/125", "10.0.0.0/26").map(Prefix::parse)
+        assertEquals(expected, Prefix.complement(includes, repeated + covering))
+        assertEquals(expected, Prefix.complement(includes, covering + repeated))
+    }
+
+    @Test fun complementMatchesSequentialSubtractionForScatteredExclusions() {
+        val excludes = List(128) { Prefix.parse("10.${it * 71 % 256}.0.0/24") }
+        checkComplement(listOf(Prefix.parse("0.0.0.0/0")), excludes)
     }
     @Test fun ipv6ComplementAlsoWorks() {
         val result = Prefix.complement(listOf(Prefix.parse("::/0")), listOf(Prefix.parse("2001:db8::/32")))
