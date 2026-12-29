@@ -156,6 +156,18 @@ class StartupNetworkTest {
         disconnect()
     }
 
+    @Test fun validationJustBeforeDeadlineUsesOnlyTheScheduledAttempt() {
+        val callback = start()
+        restore()
+        SystemClock.sleep(4950) // Advance Robolectric uptime to 50 ms before retry.
+        callback.onCapabilitiesChanged(wifi, caps)
+        assertSame(callback, networks.removed.poll(2, TimeUnit.SECONDS))
+        assertNull(Bridge.attempts.poll(100, TimeUnit.MILLISECONDS))
+        SystemClock.sleep(50)
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        disconnect()
+    }
+
     @Test fun slowFailedEarlyResumeKeepsTheScheduledRetry() {
         Bridge.slow = true
         val callback = start()

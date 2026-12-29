@@ -308,8 +308,11 @@ class ConnectVpnService : VpnService() {
         val network = try {
             physicalNetwork(cm)?.takeIf { cm.getNetworkCapabilities(it)?.validatedPhysical() == true }
         } catch (_: RuntimeException) { null }
-        if (network == null || manualRequested || stopSignal.remaining(retryAt) == 0L) {
-            pause(stopSignal.remaining(retryAt))
+        // In the last 100 ms a fast failure could put two resumes almost back
+        // to back. Keep just the scheduled attempt at its original deadline.
+        val remaining = stopSignal.remaining(retryAt)
+        if (network == null || manualRequested || remaining <= 100L) {
+            pause(remaining)
             return null
         }
         refreshNetwork(network)
