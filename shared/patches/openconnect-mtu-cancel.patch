@@ -11,15 +11,18 @@
 +	return vpninfo->got_cancel_cmd || vpninfo->got_pause_cmd ||
 +		(vpninfo->mtu_cancelled && vpninfo->mtu_cancelled(vpninfo->cbdata));
 +}
-@@ -491 +499 @@
--	if (max <= min)
-+	if (max <= min || mtu_cancel_pending(vpninfo))
-@@ -532 +540,3 @@
+@@ -503 +511,4 @@
+-		int wait_ms;
++		int wait_ms;
++
++		if (mtu_cancel_pending(vpninfo))
++			goto fail;
+@@ -532 +543,3 @@
 -		if (ret != cur + 1) {
 +		if (ret != cur + 1) {
 +			if (mtu_cancel_pending(vpninfo))
 +				goto fail;
-@@ -549 +559,3 @@
+@@ -549 +562,3 @@
 -	keep_waiting:
 +	keep_waiting:
 +		if (mtu_cancel_pending(vpninfo))

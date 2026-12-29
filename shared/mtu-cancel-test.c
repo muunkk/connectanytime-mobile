@@ -97,6 +97,9 @@ int main(void)
         check((struct scenario){ .command = cmd, .unrelated = BURST }, 0, 1, 0, 0);
         check((struct scenario){ .command = cmd, .unrelated = BURST, .signal_at_read = 17 },
               0, 1, 17, 0);
+        /* A stop racing the timeout must prevent the next send. */
+        check((struct scenario){ .command = cmd, .timeouts = 1, .signal_at_read = 1 },
+              0, 1, 1, 0);
     }
     check((struct scenario){ .stopped = 1 }, 0, 0, 0, 0);
     check((struct scenario){ .command = OC_CMD_PAUSE, .consume = 1 }, 0, 1, 0, 0);
