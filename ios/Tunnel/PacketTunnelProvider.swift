@@ -25,16 +25,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Bumped whenever a reconnect starts, so the result of an earlier one (such as a
     /// slow settings update) can't mark a newer one as done or end it.
     private var reconnectEpoch = 0
-    /// Tunnel settings: the last ones iOS confirmed, and the newest the server sent.
-    private var installedKey: String?
-    private var wanted: WantedSettings?
-    private var applyingSettings = false
-
-    private struct WantedSettings {
-        let key: String
-        let settings: NEPacketTunnelNetworkSettings
-        let epoch: Int // the reconnect that produced them
-    }
+    private var reconnectSettings = ReconnectSettings()
     private var pendingReconnect: DispatchWorkItem?
     /// The next try at rejoining the session on a new connection (see rejoin).
     private var pendingRejoin: DispatchWorkItem?
@@ -111,12 +102,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.finishSession()
                 return done(self.failure("The server didn't send tunnel settings."))
             }
-            let settings = Self.networkSettings(cfg, server: server)
-            let key = String(cString: cfg.key)
+            let config = TunnelConfig(cfg, server: server)
             ocb_config_free(&cfg)
 
+            let key = config.key
+            guard let settings = self.networkSettings(config), !self.stopping else {
+                self.finishSession()
+                return done(self.failure("Cancelled."))
+            }
             self.setTunnelNetworkSettings(settings) { error in
-                self.queue.async { if error == nil { self.installedKey = key } }
+                self.queue.async { if error == nil { self.reconnectSettings.installedKey = key } }
                 if let error {
                     self.queue.async { self.finishSession() }
                     return done(self.failure("Couldn't apply VPN settings: \(error.localizedDescription)"))
@@ -265,8 +260,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let ctx else { return }
             let provider = Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
             // cfg is only valid during this call.
-            let config = cfg.map { (String(cString: $0.pointee.key),
-                                    PacketTunnelProvider.networkSettings($0.pointee, server: provider.server)) }
+            let config = cfg.map { TunnelConfig($0.pointee, server: provider.server) }
             provider.queue.async {
                 switch Int(event) {
                 case Int(OCB_ATTEMPT): provider.reconnecting(attempt: true)
@@ -510,9 +504,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pendingRejoin?.cancel()
         pendingRejoin = nil
         endReason = nil
-        installedKey = nil
-        wanted = nil
-        applyingSettings = false
+        reconnectSettings = ReconnectSettings()
         tunFD = -1
         freeSession()
     }
@@ -590,8 +582,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         log("Rejoined the session")
         var cfg = ocb_config()
-        let config = ocb_get_config(s, &cfg) == 0
-            ? cfg.key.map { (key: String(cString: $0), settings: Self.networkSettings(cfg, server: server)) } : nil
+        let config = ocb_get_config(s, &cfg) == 0 && cfg.key != nil
+            ? TunnelConfig(cfg, server: server) : nil
         ocb_config_free(&cfg)
         reconnected(config, rejoined: true) // as after OpenConnect's own reconnects: apply any new settings
         run(s)
@@ -672,8 +664,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// The session is still valid, so apply them instead of ending it. Reconnecting
     /// is over once the tunnel has the newest settings.
     /// `rejoined`: it's back on a new OpenConnect session, which rejoin has just saved.
-    private func reconnected(_ config: (key: String, settings: NEPacketTunnelNetworkSettings)?,
-                             rejoined: Bool = false) {
+    private func reconnected(_ config: TunnelConfig?, rejoined: Bool = false) {
         guard let s = session else { return }
         // First of all, and every time: the reconnect gave the server a new key for the
         // session, so the saved one no longer rejoins it, and iOS can end the extension
@@ -681,40 +672,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // the same save again, in case that one failed.)
         if !rejoined { saveSession(s) }
         outage?.lastAttempt = .now // it's up: don't let the watchdog drop it while settings apply
-        if let config {
-            wanted = WantedSettings(key: config.key, settings: config.settings, epoch: reconnectEpoch)
-        } else if !applyingSettings {
-            return finishReconnect(epoch: reconnectEpoch) // couldn't read settings; keep the current ones
-        } else if let w = wanted {
-            wanted = WantedSettings(key: w.key, settings: w.settings, epoch: reconnectEpoch)
-        }
-        if !applyingSettings { applyWantedSettings() }
+        handleSettings(reconnectSettings.received(config, epoch: reconnectEpoch))
     }
 
-    private func applyWantedSettings() {
-        guard session != nil, let want = wanted else { return }
-        guard want.key != installedKey else {
-            wanted = nil
-            return finishReconnect(epoch: want.epoch)
-        }
-        log("Applying new tunnel settings from the server")
-        applyingSettings = true
-        setTunnelNetworkSettings(want.settings) { error in
-            self.queue.async {
-                self.applyingSettings = false
-                if error == nil { self.installedKey = want.key }
-                guard let s = self.session else { return } // between connections: the rejoin applies its own
-                if let newer = self.wanted, newer.epoch != want.epoch || newer.key != want.key {
-                    return self.applyWantedSettings() // the server sent newer settings meanwhile
-                }
-                self.wanted = nil
-                guard want.epoch == self.reconnectEpoch else { return } // a newer reconnect will apply its own
-                if let error {
-                    // Try again on a new connection, keeping the session.
-                    self.endReason = "couldn't apply new VPN settings: \(error.localizedDescription)"
-                    ocb_detach(s)
-                } else {
-                    self.finishReconnect(epoch: want.epoch)
+    private func handleSettings(_ action: ReconnectSettings.Action) {
+        switch action {
+        case .wait: return
+        case .finish(let epoch): finishReconnect(epoch: epoch)
+        case .failed(let error, let epoch):
+            guard epoch == reconnectEpoch, let s = session else { return }
+            // Try again on a new connection, keeping the session.
+            endReason = "couldn't apply new VPN settings: \(error.localizedDescription)"
+            ocb_detach(s)
+        case .apply(let config, let epoch):
+            // stopTunnel runs off queue and can cancel while a large route list is built.
+            guard !stopping else { return }
+            log("Applying new tunnel settings from the server")
+            guard let settings = networkSettings(config), !stopping else { return }
+            setTunnelNetworkSettings(settings) { [key = config.key] error in
+                self.queue.async {
+                    guard !self.stopping else { return } // stopTunnel already cancelled or detached
+                    let next = self.reconnectSettings.completed(key: key, epoch: epoch, error: error,
+                                                               connected: self.session != nil)
+                    self.handleSettings(next)
                 }
             }
         }
@@ -791,22 +771,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if !message.hasPrefix("sleep ") { ActivityLog.add(message) }
     }
 
-    private static func networkSettings(_ cfg: ocb_config, server: String) -> NEPacketTunnelNetworkSettings {
-        func str(_ p: UnsafeMutablePointer<CChar>?) -> String? { p.map { String(cString: $0) } }
-        func lines(_ p: UnsafeMutablePointer<CChar>?) -> [String] {
-            (str(p) ?? "").split(separator: "\n").map(String.init)
+    private func networkSettings(_ cfg: TunnelConfig) -> NEPacketTunnelNetworkSettings? {
+        func lines(_ text: String?) -> [String] {
+            (text ?? "").split(separator: "\n").map(String.init)
         }
 
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: str(cfg.gateway) ?? server)
-        let includes = lines(cfg.split_includes)
+        // Bound wasted work after stop without taking the session lock for every route.
+        // Cancel the whole build so a partial route list can never reach iOS.
+        func routes(_ entries: [String]) -> [NEIPv4Route]? {
+            var result: [NEIPv4Route] = []
+            for (index, entry) in entries.enumerated() {
+                if index.isMultiple(of: 256), self.stopping { return nil }
+                if let route = Self.ipv4Route(entry) { result.append(route) }
+            }
+            // Stop before splitting the next list if cancelled during the last batch.
+            return self.stopping ? nil : result
+        }
+
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: cfg.remoteAddress)
+        let includes = lines(cfg.includes)
         let tunnelAll = includes.isEmpty
 
-        let v4 = NEIPv4Settings(addresses: [str(cfg.addr) ?? "0.0.0.0"], subnetMasks: [str(cfg.netmask) ?? "255.255.255.255"])
-        v4.includedRoutes = tunnelAll ? [.default()] : includes.compactMap(ipv4Route)
-        v4.excludedRoutes = lines(cfg.split_excludes).compactMap(ipv4Route)
+        let v4 = NEIPv4Settings(addresses: [cfg.address ?? "0.0.0.0"], subnetMasks: [cfg.netmask ?? "255.255.255.255"])
+        guard let included = routes(includes), let excluded = routes(lines(cfg.excludes)) else { return nil }
+        v4.includedRoutes = tunnelAll ? [.default()] : included
+        v4.excludedRoutes = excluded
         settings.ipv4Settings = v4
 
-        if let a6 = str(cfg.addr6), let slash = a6.firstIndex(of: "/"), let len = Int(a6[a6.index(after: slash)...]) {
+        if let a6 = cfg.address6, let slash = a6.firstIndex(of: "/"), let len = Int(a6[a6.index(after: slash)...]) {
             let v6 = NEIPv6Settings(addresses: [String(a6[..<slash])], networkPrefixLengths: [NSNumber(value: len)])
             v6.includedRoutes = tunnelAll ? [.default()] : []
             settings.ipv6Settings = v6
@@ -818,11 +810,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             settings.ipv6Settings = v6
         }
 
-        let dns = [cfg.dns.0, cfg.dns.1, cfg.dns.2].compactMap(str)
-        if !dns.isEmpty {
-            let d = NEDNSSettings(servers: dns)
-            if let domain = str(cfg.domain) { d.searchDomains = domain.split(separator: " ").map(String.init) }
-            let splitDNS = lines(cfg.split_dns)
+        if !cfg.dns.isEmpty {
+            let d = NEDNSSettings(servers: cfg.dns)
+            if let domain = cfg.domain { d.searchDomains = domain.split(separator: " ").map(String.init) }
+            let splitDNS = lines(cfg.splitDNS)
             d.matchDomains = tunnelAll ? [""] : (splitDNS.isEmpty ? d.searchDomains : splitDNS)
             settings.dnsSettings = d
         }
