@@ -1,0 +1,19 @@
+--- a/openconnect.h
++++ b/openconnect.h
+@@ -843,2 +843,4 @@
+ struct addrinfo;
++/* Resolver override only: stop the attempt, including cached-peer fallback. */
++#define OC_GAI_CANCELLED (-10000)
+ typedef int (*openconnect_getaddrinfo_vfn) (void *privdata, const char *node, const char *service,
+--- a/ssl.c
++++ b/ssl.c
+@@ -403 +403,8 @@
+-			err = getaddrinfo(hostname, port, &hints, &result);
++			err = getaddrinfo(hostname, port, &hints, &result);
++
++		if (err == OC_GAI_CANCELLED) {
++			if (hints.ai_flags & AI_NUMERICHOST)
++				free(hostname);
++			ssl_sock = -EINTR;
++			goto out;
++		}

@@ -2,7 +2,9 @@
 
 #include <openconnect.h>
 #include <pthread.h>
+#ifdef __ANDROID__
 #include <android/multinetwork.h>
+#endif
 #include <errno.h>
 #include <netdb.h>
 #include <signal.h>
@@ -49,11 +51,13 @@ void ocb_set_network(uint64_t handle) {
 }
 // Protecting transport sockets doesn't protect libc DNS. Resolve explicitly on
 // the physical network too, or a rejoin could wait on DNS inside its own tunnel.
-static int physical_getaddrinfo(void *priv, const char *node, const char *service,
-                               const struct addrinfo *hints, struct addrinfo **res) {
-    (void)priv;
-    uint64_t network = __atomic_load_n(&physical_network, __ATOMIC_SEQ_CST);
-    if (!network) { *res = NULL; return EAI_AGAIN; }
+static bool current_network(uint64_t *network) {
+    *network = __atomic_load_n(&physical_network, __ATOMIC_SEQ_CST);
+    return *network != 0;
+}
+
+static int lookup_on_network(uint64_t network, const char *node, const char *service,
+                             const struct addrinfo *hints, struct addrinfo **res) {
     return android_getaddrinfofornetwork(network, node, service, hints, res);
 }
 
