@@ -1,0 +1,91 @@
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -32,2 +32,3 @@
+ #include <string.h>
++#include <time.h>
+ 
+@@ -157,2 +158,37 @@
+ 
++/* Seconds to answer a probe after the device slept, before the peer counts as dead. */
++#ifndef KA_RESUME_GRACE
++#define KA_RESUME_GRACE 3
++#endif
++
++/* Milliseconds on a clock that keeps counting while the device sleeps, unlike the
++ * one poll timeouts use, and that setting the time doesn't move, unlike time(). */
++static int64_t clock_with_sleep(void)
++{
++#ifdef CLOCK_BOOTTIME
++	const clockid_t clock = CLOCK_BOOTTIME;
++#else
++	const clockid_t clock = CLOCK_MONOTONIC; /* Darwin's includes sleep */
++#endif
++	struct timespec now;
++
++	if (clock_gettime(clock, &now))
++		return 0;
++	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++/* The device slept, so the silence says nothing about the peer. Time for one answer,
++ * but only one: more sleep before anything arrives doesn't extend it. */
++static void ka_resume(struct keepalive_info *ka)
++{
++	if (ka->resumed <= ka->last_rx)
++		ka->resumed = time(NULL);
++}
++
++static int ka_resuming(struct keepalive_info *ka, int *timeout, time_t now)
++{
++	return ka->resumed > ka->last_rx && now >= ka->resumed &&
++		!ka_check_deadline(timeout, now, ka->resumed + KA_RESUME_GRACE);
++}
++
+ /* Return value:
+@@ -171,2 +207,3 @@
+ 	int tun_r = 1, udp_r = 1, tcp_r = 1;
++	int64_t wait_until = 0;
+ #ifdef HAVE_VHOST
+@@ -194,2 +231,14 @@
+ 
++		/* The poll ended long after it should have: the device was asleep. */
++		if (wait_until && clock_with_sleep() > wait_until + 1000) {
++			struct keepalive_info *ka = &vpninfo->ssl_times;
++
++			if (ka->dpd && time(NULL) > ka->last_rx + 2 * ka->dpd)
++				vpn_progress(vpninfo, PRG_INFO,
++					     _("Checking the connection after sleep\n"));
++			ka_resume(&vpninfo->ssl_times);
++			ka_resume(&vpninfo->dtls_times);
++		}
++		wait_until = 0;
++
+ 		/* If tun is not up, loop more often to detect
+@@ -307,2 +356,3 @@
+ 			     _("No work to do; sleeping for %d ms...\n"), timeout);
++		wait_until = clock_with_sleep() + timeout;
+ 
+@@ -446,3 +496,4 @@
+ 	if (ka->dpd &&
+-	    ka_check_deadline(timeout, now, ka->last_rx + (2 * ka->dpd)))
++	    ka_check_deadline(timeout, now, ka->last_rx + (2 * ka->dpd)) &&
++	    !ka_resuming(ka, timeout, now))
+ 		return KA_DPD_DEAD;
+@@ -469,3 +520,3 @@
+ 		/* Peer didn't respond */
+-		if (now > overdue)
++		if (now > overdue && !ka_resuming(ka, timeout, now))
+ 			return KA_DPD_DEAD;
+@@ -477,2 +528,6 @@
+ 
++		/* A lost probe mustn't use up the time to answer after a sleep. */
++		if (ka->last_dpd >= ka->resumed && ka_resuming(ka, timeout, now))
++			due = MIN(due, ka->last_dpd + 1);
++
+ 		/* We haven't seen a packet from this host for $DPD seconds.
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -293,2 +293,3 @@
+ 	time_t last_dpd;
++	time_t resumed; /* when a suspension we haven't heard from the peer since ended */
+ };
