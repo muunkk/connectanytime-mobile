@@ -22,9 +22,12 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.Closeable
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
@@ -106,8 +109,14 @@ internal class UpdateFailure(val reason: Int, message: String) : IOException(mes
 internal data class ApkFacts(val packageName: String, val versionCode: Long, val signers: Set<String>?)
 
 /** One HTTP GET. A seam, so tests drive the updater without a network. */
-internal fun interface Http { fun get(url: String, accept: String, etag: String?): Response }
-internal class Response(val code: Int, val etag: String?, val body: InputStream?, private val onClose: () -> Unit = {}) : Closeable {
+internal fun interface Http {
+    fun get(url: String, accept: String, etag: String?, offset: Long): Response
+    fun get(url: String, accept: String, etag: String?) = get(url, accept, etag, 0)
+}
+internal class Response(
+    val code: Int, val etag: String?, val body: InputStream?, val contentRange: String? = null,
+    private val onClose: () -> Unit = {},
+) : Closeable {
     override fun close() { runCatching { body?.close() }; onClose() }
 }
 
@@ -158,6 +167,10 @@ class Updater internal constructor(
     // and copying the APK come between this and the commit.
     private var installingAt = 0L
     private val dir get() = File(app.noBackupFilesDir, "updates")
+    // Only a read failure in this process can authorize appending. The digest covers
+    // bytes received so far. verify() still hashes the complete file independently.
+    private class Partial(val release: Release, val size: Long, val digest: MessageDigest)
+    private var partial: Partial? = null
     // A new cache file keeps the first monorepo request from using the legacy feed's ETag.
     private val feed get() = File(app.noBackupFilesDir, "release-feed-v2.json")
     private val current get() = BuildConfig.VERSION_CODE
@@ -174,6 +187,8 @@ class Updater internal constructor(
             // Installed (BootReceiver reports it) or overtaken: the download has done its job.
             forget(); store.installSession = NO_SESSION
         } else if (pending != null && runCatching { verify(File(dir, pending.fileName), pending) }.isSuccess) {
+            // The earlier verified APK can coexist with an interrupted newer download.
+            File(dir, STAGING).delete()
             val session = store.installSession
             if (session != NO_SESSION && app.packageManager.packageInstaller.getSessionInfo(session) != null) {
                 mutable.value = UpdateState.Installing(pending)
@@ -231,6 +246,11 @@ class Updater internal constructor(
                     store.lastUpdateCheck = now
                 }
             }
+            // A successful check can also return without downloading (e.g. a withdrawn release).
+            if (partial != null) {
+                partial = null
+                File(dir, STAGING).delete()
+            }
         } catch (e: Exception) {
             // A failed check or download doesn't throw away an update that's already verified,
             // and the next opening of the app tries again.
@@ -279,36 +299,29 @@ class Updater internal constructor(
         mutable.value = UpdateState.Downloading(release, 0f)
         dir.mkdirs()
         val kept = store.pendingUpdate?.let(Release::parse)?.fileName
-        dir.listFiles()?.forEach { if (it.name != kept) it.delete() }
-        if (dir.usableSpace < release.size * 2) throw UpdateFailure(R.string.update_storage, "low space")
         val staging = File(dir, STAGING)
+        var prefix = partial?.takeIf { it.release == release && staging.isFile && staging.length() == it.size }
+        partial = null
+        dir.listFiles()?.forEach { if (it.name != kept && (prefix == null || it != staging)) it.delete() }
         try {
-            http.get(release.apkUrl, "application/octet-stream", null).use { r ->
+            val offset = prefix?.size ?: 0L
+            // Reserve the rest of staging plus a full install copy.
+            if (dir.usableSpace < release.size * 2 - offset) throw UpdateFailure(R.string.update_storage, "low space")
+            var response = http.get(release.apkUrl, "application/octet-stream", null, offset)
+            if (response.code == 416 && prefix != null) {
+                response.close()
+                prefix = null
+                response = http.get(release.apkUrl, "application/octet-stream", null)
+            }
+            response.use { r ->
                 when (r.code) {
-                    200 -> Unit
+                    206 -> if (prefix == null || r.contentRange != "bytes $offset-${release.size - 1}/${release.size}")
+                        throw UpdateFailure(R.string.update_corrupt, "unexpected range")
+                    200 -> prefix = null // Range ignored. Truncate staging and restart the digest.
                     403, 429 -> throw UpdateFailure(R.string.update_busy, "HTTP ${r.code}")
                     else -> throw IOException("HTTP ${r.code}")
                 }
-                val digest = MessageDigest.getInstance("SHA-256")
-                var done = 0L
-                var shown = -1
-                (r.body ?: throw IOException("no body")).let { input ->
-                    staging.outputStream().buffered(64 * 1024).use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            done += n
-                            if (done > release.size) throw UpdateFailure(R.string.update_corrupt, "longer than the release")
-                            digest.update(buffer, 0, n)
-                            output.write(buffer, 0, n)
-                            val percent = (done * 100 / release.size).toInt()
-                            if (percent != shown) { shown = percent; mutable.value = UpdateState.Downloading(release, done.toFloat() / release.size) }
-                        }
-                    }
-                }
-                if (done != release.size || hex(digest.digest()) != release.sha256)
-                    throw UpdateFailure(R.string.update_corrupt, "digest mismatch")
+                writeDownload(release, staging, r.body ?: throw IOException("no body"), prefix)
             }
             try { verify(staging, release) } catch (e: UpdateFailure) {
                 if (e.reason == R.string.update_wrong_app) {
@@ -327,8 +340,40 @@ class Updater internal constructor(
             app.log.add(app.getString(R.string.update_downloaded, release.versionName, release.versionCode))
             mutable.value = UpdateState.Ready(release)
         } finally {
-            staging.delete()
+            if (partial == null) staging.delete()
         }
+    }
+
+    private fun writeDownload(release: Release, staging: File, input: InputStream, prefix: Partial?) {
+        val digest = prefix?.digest ?: MessageDigest.getInstance("SHA-256")
+        var done = prefix?.size ?: 0L
+        var shown = -1
+        var interrupted: IOException? = null
+        FileOutputStream(staging, prefix != null).buffered(64 * 1024).use { output ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val n = try { input.read(buffer) } catch (e: IOException) {
+                    if (e is InterruptedIOException && e !is SocketTimeoutException) throw e
+                    interrupted = e
+                    break
+                }
+                if (n < 0) break
+                done += n
+                if (done > release.size) throw UpdateFailure(R.string.update_corrupt, "longer than the release")
+                digest.update(buffer, 0, n)
+                output.write(buffer, 0, n)
+                val percent = (done * 100 / release.size).toInt()
+                if (percent != shown) { shown = percent; mutable.value = UpdateState.Downloading(release, done.toFloat() / release.size) }
+            }
+        }
+        // Only keep a substantial prefix once the buffered writes and close succeeded.
+        interrupted?.let {
+            if (done in MIN_RESUME_BYTES until release.size && staging.length() == done)
+                partial = Partial(release, done, digest)
+            throw it
+        }
+        if (done != release.size || hex(digest.digest()) != release.sha256)
+            throw UpdateFailure(R.string.update_corrupt, "digest mismatch")
     }
 
     /** Throws unless [file] is exactly [release], for this app, signed like this app. */
@@ -493,6 +538,7 @@ class Updater internal constructor(
     }
 
     private fun forget() {
+        partial = null
         store.pendingUpdate = null
         dir.listFiles()?.forEach { it.delete() }
     }
@@ -505,6 +551,7 @@ class Updater internal constructor(
         /** When Try again appears (UpdateSection) and starts to count. */
         const val RETRY_AFTER = 30_000L
         private const val SILENT_GRACE = 120_000L
+        private const val MIN_RESUME_BYTES = 1024L * 1024
         private const val STAGING = "download.apk"
         internal fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
 
@@ -516,17 +563,22 @@ class Updater internal constructor(
     }
 }
 
-private fun platformGet(url: String, accept: String, etag: String?): Response {
+private fun platformGet(url: String, accept: String, etag: String?, offset: Long): Response {
     val c = URL(url).openConnection() as HttpURLConnection
     c.connectTimeout = 15_000; c.readTimeout = 30_000
     // A generic name: GitHub asks API clients for one, and it says nothing about who's asking.
     c.setRequestProperty("User-Agent", "ConnectAnytime-Android")
     c.setRequestProperty("Accept", accept)
     if (accept.contains("github")) c.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+    if (accept == "application/octet-stream") c.setRequestProperty("Accept-Encoding", "identity")
+    if (offset > 0) c.setRequestProperty("Range", "bytes=$offset-")
     if (etag != null) c.setRequestProperty("If-None-Match", etag)
     return try {
         val code = c.responseCode
-        Response(code, c.getHeaderField("ETag"), if (code == 200) c.inputStream else null) { c.disconnect() }
+        if (code == 206 && c.contentEncoding?.equals("identity", ignoreCase = true) == false)
+            throw IOException("encoded range")
+        val body = if (code == 200 || code == 206) c.inputStream else null
+        Response(code, c.getHeaderField("ETag"), body, c.getHeaderField("Content-Range")) { c.disconnect() }
     } catch (e: Exception) { c.disconnect(); throw e }
 }
 

@@ -395,7 +395,9 @@ and 0.1.1 have no updater: install a current APK over them by hand.
   record one.
 - **Before installing.**
   - The download goes to a staging file in the app's no-backup storage and must
-    match the digest and size exactly.
+    match the digest and size exactly. If the connection drops after at least 1 MiB,
+    the next check in the same process can request just the remaining bytes of the same
+    release. A full response starts over. After a restart, the app discards partial files.
   - Android must then read it as `com.muunkk.connectanytime`, with the expected version
     code, signed with this app's certificate. Anything else is deleted, and that
     release isn't downloaded again.
