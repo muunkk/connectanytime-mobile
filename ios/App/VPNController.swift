@@ -43,6 +43,9 @@ final class VPNController: ObservableObject {
     /// Counts the tunnel starts Connect makes, so the error of an attempt one replaced,
     /// which arrives late, isn't shown under the new login.
     private var starts = 0
+    /// Connect started the VPN without saving the configuration, and it hasn't come up
+    /// since. The next Connect saves it, in case that was why.
+    private var unsavedStartPending = false
     /// Bump when onDemandRules() changes, so existing installs pick up the new rules.
     private static let onDemandRulesVersion = 2
 
@@ -97,27 +100,44 @@ final class VPNController: ObservableObject {
         var refusal: String?
         await inOrder {
             guard let m = self.manager else { return }
+            let loaded = (try? await m.loadFromPreferences()) != nil
+            // Only if the VPN is off: mayStartLogin can wait out an attempt under way, and
+            // the configuration could change meanwhile.
+            let current = loaded && m.connection.status == .disconnected
             guard await self.mayStartLogin(m) else { return }
             do {
-                let m = try await self.savedManager() // saves on-demand off
-                // iOS may have an automatic attempt under way (it can only rejoin); a start
-                // sent while one is running or stopping is ignored.
-                let settled = await VPNQuickControl.settle(m.connection)
-                guard !ConnectIntent.disconnected else { return } // Disconnect tapped meanwhile
-                switch settled {
-                case .connected, .reasserting: return
-                case .disconnected, .invalid: break
-                default:
-                    refusal = self.refuse("The last attempt is still stopping. Try again in a moment.")
-                    return
+                // Saving takes most of the time from the tap to the start, so skip it if
+                // the configuration just loaded is already right, on-demand off included.
+                var save = !current || self.unsavedStartPending || self.configuration.apply(to: m)
+                while true {
+                    if save { try await self.saveConfiguration(m) } // saves on-demand off
+                    // iOS may have an automatic attempt under way (it can only rejoin); a start
+                    // sent while one is running or stopping is ignored.
+                    let settled = await VPNQuickControl.settle(m.connection)
+                    guard !ConnectIntent.disconnected else { return } // Disconnect tapped meanwhile
+                    switch settled {
+                    case .connected, .reasserting: return
+                    case .disconnected, .invalid: break
+                    default:
+                        refusal = self.refuse("The last attempt is still stopping. Try again in a moment.")
+                        return
+                    }
+                    // From here an error is this login's; one from the attempt it replaced may
+                    // have landed meanwhile (see starts).
+                    self.lastError = nil
+                    self.starts += 1
+                    self.unsavedStartPending = !save
+                    do {
+                        // Auto-connect stays off until the VPN is up (see armOnDemandIfConnected).
+                        try (m.connection as? NETunnelProviderSession)?
+                            .startTunnel(options: [AppConfig.manualStartKey: true as NSNumber])
+                        break
+                    } catch where !save && [.disconnected, .invalid].contains(m.connection.status) {
+                        // Refused, so no login was sent: iOS found the configuration
+                        // invalid or disabled, e.g. another VPN was turned on since the load.
+                        save = true
+                    }
                 }
-                // From here an error is this login's; one from the attempt it replaced may
-                // have landed meanwhile (see starts).
-                self.lastError = nil
-                self.starts += 1
-                // Auto-connect stays off until the VPN is up (see armOnDemandIfConnected).
-                try (m.connection as? NETunnelProviderSession)?
-                    .startTunnel(options: [AppConfig.manualStartKey: true as NSNumber])
                 // Until iOS reports the start, so a Connect queued behind this one sees it.
                 await VPNQuickControl.wait(m.connection, whileIn: [.disconnected, .invalid])
                 started = m.connection
@@ -166,10 +186,10 @@ final class VPNController: ObservableObject {
 
     /// Whether Connect should go ahead. Not if the VPN is up, or our own login is
     /// waiting for Duo (say a Shortcut run twice): saving the configuration then could
-    /// restart it. A manual login always saves on-demand off first, so connecting with
-    /// it on is iOS's automatic attempt, which Connect takes over from.
+    /// restart it. A manual login always has on-demand saved off first, so connecting with
+    /// it on is iOS's automatic attempt, which Connect takes over from. Call it with the
+    /// configuration just loaded.
     private func mayStartLogin(_ m: NETunnelProviderManager) async -> Bool {
-        try? await m.loadFromPreferences()
         switch m.connection.status {
         case .connected, .reasserting: return false
         case .connecting:
@@ -253,25 +273,17 @@ final class VPNController: ObservableObject {
 
     // MARK: Configuration
 
+    private var configuration: VPNConfiguration {
+        VPNConfiguration(server: server, netID: netID, onDemandRules: onDemandRules())
+    }
+
     /// Saves the configuration with auto-connect off, for a manual start. Connect
     /// turns it back on once the VPN is up.
-    private func savedManager() async throws -> NETunnelProviderManager {
-        await load()
-        let m = manager!
+    private func saveConfiguration(_ m: NETunnelProviderManager) async throws {
         try? await m.loadFromPreferences() // pick up changes from the toggle; fails if never saved
-        let proto = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
-        proto.providerBundleIdentifier = AppConfig.tunnelBundleID
-        proto.serverAddress = server.trimmingCharacters(in: .whitespaces)
-        proto.username = netID.trimmingCharacters(in: .whitespaces)
-        proto.disconnectOnSleep = false
-        m.protocolConfiguration = proto
-        m.localizedDescription = "NYU Shanghai VPN"
-        m.isEnabled = true
-        m.onDemandRules = onDemandRules()
-        m.isOnDemandEnabled = false
+        _ = configuration.apply(to: m)
         try await m.saveToPreferences()
         try await m.loadFromPreferences() // required before starting a freshly saved config
-        return m
     }
 
     /// Runs `work` after every configuration change queued before it. Each one loads,
@@ -370,6 +382,7 @@ final class VPNController: ObservableObject {
         }
         armOnDemandIfConnected()
         if [.disconnected, .connecting].contains(status) { disarmIfNothingToRejoin() }
+        if status == .connected { unsavedStartPending = false }
         VPNQuickControl.reloadControl()
         if status == .disconnected, old != .disconnected {
             let start = starts
