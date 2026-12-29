@@ -54,7 +54,8 @@ internal fun uploadProxyRequest(input: InputStream, remote: Socket, head: ProxyP
     if (head == null) {
         input.copyTo(remote.getOutputStream(), 16384)
         remote.shutdownOutput()
-    } else ProxyProtocol.body(input, remote.getOutputStream(), head)
+    } else if (input is ProxyInput) input.body(remote.getOutputStream(), head)
+    else ProxyProtocol.body(input, remote.getOutputStream(), head)
 }
 internal object ProxyProtocol {
     private fun byte(input: InputStream): Int = input.read().also { if (it < 0) throw EOFException() }
