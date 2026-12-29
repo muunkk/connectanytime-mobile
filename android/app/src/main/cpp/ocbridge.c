@@ -51,13 +51,13 @@ void ocb_set_network(uint64_t handle) {
 }
 // Protecting transport sockets doesn't protect libc DNS. Resolve explicitly on
 // the physical network too, or a rejoin could wait on DNS inside its own tunnel.
-static uint64_t current_network(void) {
-    return __atomic_load_n(&physical_network, __ATOMIC_SEQ_CST);
+static bool current_network(uint64_t *network) {
+    *network = __atomic_load_n(&physical_network, __ATOMIC_SEQ_CST);
+    return *network != 0;
 }
 
 static int lookup_on_network(uint64_t network, const char *node, const char *service,
                              const struct addrinfo *hints, struct addrinfo **res) {
-    if (!network) { *res = NULL; return EAI_AGAIN; }
     return android_getaddrinfofornetwork(network, node, service, hints, res);
 }
 

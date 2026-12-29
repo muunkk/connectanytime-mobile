@@ -52,7 +52,10 @@ static char *dup_or_null(const char *v);
 static void wipe_free(char *p);
 
 static void log_server_limits(ocb_session *s);
-static uint64_t current_network(void) { return 0; } // iOS selects the network.
+static bool current_network(uint64_t *network) {
+    *network = 0; // iOS selects the network.
+    return true;
+}
 
 static int lookup_on_network(uint64_t network, const char *node, const char *service,
                              const struct addrinfo *hints, struct addrinfo **res) {

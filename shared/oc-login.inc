@@ -194,10 +194,11 @@ static int pinned_getaddrinfo(void *priv, const char *node, const char *service,
     if (!node || !s->pin_name || !s->pin_ip || strcasecmp(node, s->pin_name))
         return physical_getaddrinfo(priv, node, service, hints, res);
 
+    struct timespec slot_deadline = {0};
     struct addrinfo *pinned = NULL, *normal = NULL;
-    if (physical_getaddrinfo(priv, s->pin_ip, service, hints, &pinned) || !pinned)
-        return physical_getaddrinfo(priv, node, service, hints, res);
-    int rc = physical_getaddrinfo(priv, node, service, hints, &normal);
+    if (resolve_address(s, s->pin_ip, service, hints, &pinned, &slot_deadline) || !pinned)
+        return resolve_address(s, node, service, hints, res, &slot_deadline);
+    int rc = resolve_address(s, node, service, hints, &normal, &slot_deadline);
     if (rc == OC_GAI_CANCELLED) {
         freeaddrinfo(pinned);
         *res = NULL;

@@ -15,16 +15,19 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static bool hold, multiple;
 static int error;
-static _Atomic int calls, connects;
+static _Atomic int calls, connects, launches;
+static int waits, release_from;
+static const char ipv6[] = "2001:db8::1";
 
 static int lookup(const char *node, const char *service, const struct addrinfo *hints,
                   struct addrinfo **res) {
     bool numeric = strcmp(node, host) != 0;
     if (!numeric) {
         pthread_mutex_lock(&lock);
-        calls++;
+        int number = ++calls;
         pthread_cond_broadcast(&changed);
-        while (hold) pthread_cond_wait(&changed, &lock);
+        while (hold && (!release_from || number < release_from))
+            pthread_cond_wait(&changed, &lock);
         pthread_mutex_unlock(&lock);
         // These arguments must survive even the destruction of vpninfo.
         assert(!strcmp(node, host));
@@ -34,6 +37,8 @@ static int lookup(const char *node, const char *service, const struct addrinfo *
             return error;
         }
     }
+    if (!strcmp(node, ipv6)) assert(hints->ai_flags & AI_NUMERICHOST);
+    if (!strcmp(node, ip)) assert(!(hints->ai_flags & AI_NUMERICHOST)); // Preserve NAT64.
     struct addrinfo h = *hints;
     h.ai_flags |= AI_NUMERICHOST | AI_NUMERICSERV;
     int rc = getaddrinfo(numeric ? node : ip, service, &h, res);
@@ -54,6 +59,17 @@ static int try_connect(int fd, const struct sockaddr *addr, socklen_t len) {
 #undef connect
 #undef getaddrinfo
 
+// Observe entry into the slot wait so cancellation and recovery tests don't
+// depend on sleeps or on how quickly a new thread gets scheduled.
+static int slot_wait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *until) {
+    pthread_mutex_lock(&lock);
+    waits++;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&lock);
+    return pthread_cond_timedwait(cond, mutex, until);
+}
+#define pthread_cond_timedwait slot_wait
+#define pthread_create(...) (launches++, pthread_create(__VA_ARGS__))
 #ifdef TEST_ANDROID
 static int android_getaddrinfofornetwork(uint64_t network, const char *node,
                                         const char *service, const struct addrinfo *hints,
@@ -68,6 +84,8 @@ static void protect(void *ctx, int fd) {}
 #include "../ios/Tunnel/ocbridge.c"
 #undef getaddrinfo
 #endif
+#undef pthread_create
+#undef pthread_cond_timedwait
 
 static ocb_session *session(void) {
 #ifdef TEST_ANDROID
@@ -143,6 +161,7 @@ static void drop(enum attempt attempt, char command, bool answered) {
 static void release_answers(void) {
     pthread_mutex_lock(&lock);
     hold = false;
+    release_from = 0;
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&lock);
     pthread_mutex_lock(&dns_lock);
@@ -150,13 +169,55 @@ static void release_answers(void) {
     pthread_mutex_unlock(&dns_lock);
 }
 
-static struct addrinfo hints = { .ai_socktype = SOCK_STREAM };
+static struct addrinfo hints = { .ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE | AI_NUMERICSERV };
+
+static void *fresh_lookup(void *arg) {
+    struct request *r = arg;
+    struct addrinfo *res = NULL;
+    r->result = physical_getaddrinfo(r->s, host, "443", &hints, &res);
+    assert((r->result == 0) == (res != NULL));
+    if (res) freeaddrinfo(res);
+    return NULL;
+}
+
+static void saturated(bool cancel) {
+    struct request r = { .s = session() };
+    int before = launches;
+    struct addrinfo *res = NULL;
+    assert(!physical_getaddrinfo(r.s, ipv6, "443", &hints, &res));
+    freeaddrinfo(res);
+    assert(launches == before);
+
+    pthread_t t;
+    pthread_mutex_lock(&lock);
+    int seen = waits;
+    assert(!pthread_create(&t, NULL, fresh_lookup, &r));
+    while (waits == seen) pthread_cond_wait(&changed, &lock);
+    pthread_mutex_unlock(&lock);
+    assert(launches == before);
+    if (cancel) {
+        ocb_detach(r.s);
+    } else {
+        pthread_mutex_lock(&lock);
+        release_from = calls; // Only the fourth old lookup and its successor can finish.
+        pthread_cond_broadcast(&changed);
+        pthread_mutex_unlock(&lock);
+    }
+    assert(!pthread_join(t, NULL));
+    assert(r.result == (cancel ? OC_GAI_CANCELLED : error));
+    assert(launches == before + !cancel);
+    ocb_free(r.s);
+}
+
 static void ordinary(void) {
     ocb_session *s = session();
     struct addrinfo *res = NULL;
 #ifdef TEST_ANDROID
     ocb_set_network(0);
+    int started = launches;
     assert(physical_getaddrinfo(s, host, "443", &hints, &res) == EAI_AGAIN && !res);
+    assert(physical_getaddrinfo(s, ipv6, "443", &hints, &res) == EAI_AGAIN && !res);
+    assert(launches == started);
     ocb_set_network(5678);
 #endif
     error = EAI_SYSTEM;
@@ -205,12 +266,24 @@ int main(void) {
         drop(RESUME, OC_CMD_DETACH, false);
         drop(CACHED, OC_CMD_CANCEL, false);
         assert(DNS_WORKER_LIMIT == 4);
-        ocb_session *s = session();
-        struct addrinfo *res = NULL;
-        int before = calls;
-        assert(physical_getaddrinfo(s, host, "443", &hints, &res) == EAI_AGAIN && !res);
-        assert(calls == before);
-        ocb_free(s);
+        if (!i) {
+            ocb_session *s = session();
+            struct addrinfo *res = NULL;
+            int before = launches;
+            assert(physical_getaddrinfo(s, host, "443", &hints, &res) == EAI_AGAIN && !res);
+            s->pin_name = strdup(host);
+            s->pin_ip = strdup(ip);
+            assert(pinned_getaddrinfo(s, host, "443", &hints, &res) == EAI_AGAIN && !res);
+            free(s->pin_ip);
+            s->pin_ip = strdup(ipv6);
+            assert(!pinned_getaddrinfo(s, host, "443", &hints, &res));
+            assert(res && res->ai_family == AF_INET6 && !res->ai_next);
+            freeaddrinfo(res);
+            assert(launches == before);
+            ocb_free(s);
+        }
+        saturated(true);
+        saturated(false);
         release_answers();
     }
     ordinary();

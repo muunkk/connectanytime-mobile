@@ -1,3 +1,6 @@
+#include <arpa/inet.h>
+#include <time.h>
+
 // Neither platform's resolver watches the command pipe. Give a worker only
 // copies of the lookup arguments, never a session, callback or descriptor.
 // A stop can then release the OpenConnect thread and free the entire session.
@@ -52,11 +55,29 @@ static bool dns_stopped(ocb_session *s) {
 
 // OpenConnect passes a hostname, a numeric port and scalar hints. A stop is
 // terminal even if OpenConnect asks again or has an address in its cache.
-static int physical_getaddrinfo(void *priv, const char *node, const char *service,
-                               const struct addrinfo *hints, struct addrinfo **res) {
-    ocb_session *s = priv;
+static int resolve_address(ocb_session *s, const char *node, const char *service,
+                           const struct addrinfo *hints, struct addrinfo **res,
+                           struct timespec *slot_deadline) {
     *res = NULL;
     if (dns_stopped(s)) return OC_GAI_CANCELLED;
+    uint64_t network;
+    if (!current_network(&network)) return EAI_AGAIN;
+
+    // Only run numeric-only requests inline, still on the physical network.
+    // Don't force AI_NUMERICHOST on IPv4 pins: it disables NAT64 synthesis
+    // on Apple platforms, so even a literal can need a real lookup.
+    struct in6_addr literal;
+    if ((hints->ai_flags & AI_NUMERICSERV) &&
+        ((hints->ai_flags & AI_NUMERICHOST) || inet_pton(AF_INET6, node, &literal) == 1)) {
+        struct addrinfo numeric = *hints;
+        numeric.ai_flags |= AI_NUMERICHOST;
+        int rc = lookup_on_network(network, node, service, &numeric, res);
+        if (!dns_stopped(s)) return rc;
+        if (!rc && *res) freeaddrinfo(*res);
+        *res = NULL;
+        return OC_GAI_CANCELLED;
+    }
+
     struct dns_query *q = calloc(1, sizeof *q);
     if (!q) return EAI_MEMORY;
     q->node = strdup(node);
@@ -69,12 +90,21 @@ static int physical_getaddrinfo(void *priv, const char *node, const char *servic
         free_query(q);
         return EAI_MEMORY;
     }
-    q->network = current_network();
 
-    // A run of abandoned lookups must not grow without bound. Treat a full
-    // set of workers like temporary resolver failure, never block inline.
+    // Give late answers one second to free a slot, shared across the pin
+    // and hostname. Stops wake this wait too. Don't queue another worker or
+    // delay fallback indefinitely behind four abandoned lookups.
     pthread_mutex_lock(&dns_lock);
-    if (dns_workers == DNS_WORKER_LIMIT || dns_stopped(s)) {
+    if (dns_workers == DNS_WORKER_LIMIT) {
+        if (!slot_deadline->tv_sec) {
+            clock_gettime(CLOCK_REALTIME, slot_deadline);
+            slot_deadline->tv_sec++;
+        }
+        while (dns_workers == DNS_WORKER_LIMIT && !dns_stopped(s)) {
+            if (pthread_cond_timedwait(&dns_changed, &dns_lock, slot_deadline)) break;
+        }
+    }
+    if (dns_workers == DNS_WORKER_LIMIT || dns_stopped(s) || !current_network(&q->network)) {
         pthread_mutex_unlock(&dns_lock);
         free_query(q);
         return dns_stopped(s) ? OC_GAI_CANCELLED : EAI_AGAIN;
@@ -87,6 +117,7 @@ static int physical_getaddrinfo(void *priv, const char *node, const char *servic
     pthread_mutex_lock(&dns_lock);
     if (err) {
         dns_workers--;
+        pthread_cond_broadcast(&dns_changed);
         pthread_mutex_unlock(&dns_lock);
         free_query(q);
         return dns_stopped(s) ? OC_GAI_CANCELLED : EAI_AGAIN;
@@ -109,4 +140,10 @@ static int physical_getaddrinfo(void *priv, const char *node, const char *servic
     free_query(q);
     if (rc == EAI_SYSTEM) errno = syserr;
     return rc;
+}
+
+static int physical_getaddrinfo(void *priv, const char *node, const char *service,
+                               const struct addrinfo *hints, struct addrinfo **res) {
+    struct timespec slot_deadline = {0};
+    return resolve_address(priv, node, service, hints, res, &slot_deadline);
 }
