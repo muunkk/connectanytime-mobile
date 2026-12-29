@@ -122,15 +122,24 @@ class LogicTest {
         checkComplement(includes, excludes.reversed())
         checkComplement(includes, excludes + Prefix.parse("0.0.0.0/0"))
     }
-    @Test fun complementMatchesSequentialSubtractionForRandomNestedNetworks() {
+    @Test fun complementMatchesSequentialSubtractionForRandomMixedFamilyNetworks() {
         val random = Random(42)
-        repeat(200) {
-            val width = if (random.nextBoolean()) 32 else 128
-            val base = BigInteger(width, random).shiftRight(16).shiftLeft(16)
-            fun prefix() = Prefix(base.or(BigInteger(16, random)), width - random.nextInt(17), width)
-            val includes = List(random.nextInt(5)) { prefix() } + Prefix(base, width - 16, width)
-            val excludes = List(random.nextInt(20)) { prefix() }
-            checkComplement(includes, excludes)
+        repeat(400) {
+            val bases = listOf(32, 128).map { width ->
+                Prefix(BigInteger(width, random).shiftRight(16).shiftLeft(16), width - 16, width)
+            }
+            // Raw host bits, with nested networks from both families in one list.
+            fun prefix() = bases[random.nextInt(2)].let {
+                Prefix(it.address.or(BigInteger(16, random)), it.width - random.nextInt(17), it.width)
+            }
+            fun prefixes(count: Int) = List(random.nextInt(count)) { prefix() }.flatMap {
+                when (random.nextInt(4)) {
+                    0 -> listOf(it, it)
+                    1 -> listOf(it, it.copy(address = it.address.flipBit(it.width - it.bits))) // Adjacent sibling.
+                    else -> listOf(it)
+                }
+            }
+            checkComplement((prefixes(5) + bases).shuffled(random), prefixes(20).shuffled(random))
         }
     }
     @Test fun redundantExclusionsPreserveLaterFamiliesAndOverlappingIncludes() {
