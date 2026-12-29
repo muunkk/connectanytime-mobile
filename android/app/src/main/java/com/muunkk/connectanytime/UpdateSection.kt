@@ -53,7 +53,11 @@ private fun installNote(vpn: VpnState, restarts: Boolean) = stringResource(when 
  * the screen. Nothing shows while checking or downloading: that happens by itself.
  */
 @Composable
-internal fun UpdateBanner(update: UpdateState, vpn: VpnState, restarts: Boolean, onInstall: () -> Unit) {
+internal fun UpdateBanner(currentUpdate: () -> UpdateState, vpn: VpnState, restarts: Boolean, onInstall: () -> Unit) {
+    // Only Ready and Installing show a banner. Ignore progress while it is hidden.
+    val update by remember(currentUpdate) {
+        derivedStateOf { currentUpdate().takeIf { it is UpdateState.Ready || it is UpdateState.Installing } ?: UpdateState.Idle }
+    }
     val release = (update as? UpdateState.Ready)?.release ?: (update as? UpdateState.Installing)?.release
     // Keep the last release while the banner animates out.
     var shown by remember { mutableStateOf(release) }
@@ -102,7 +106,7 @@ internal fun UpdateBanner(update: UpdateState, vpn: VpnState, restarts: Boolean,
 
 /** The update rows of the About group: [index] 1 is the check or progress, 2 the switch. */
 @Composable
-internal fun UpdateSegment(index: Int, count: Int, store: Store, update: UpdateState, vpn: VpnState, restarts: Boolean,
+internal fun UpdateSegment(index: Int, count: Int, store: Store, currentUpdate: () -> UpdateState, vpn: VpnState, restarts: Boolean,
     onCheck: () -> Unit, onInstall: () -> Unit) {
     val context = LocalContext.current
     val shapes = ListItemDefaults.segmentedShapes(index, count)
@@ -115,7 +119,7 @@ internal fun UpdateSegment(index: Int, count: Int, store: Store, update: UpdateS
             supportingContent = { Text(stringResource(R.string.update_auto_help)) }) { Text(stringResource(R.string.update_auto)) }
         return
     }
-    when (update) {
+    when (val update = currentUpdate()) {
         is UpdateState.Downloading -> FieldSegment(index, count) { Downloading(update) }
         is UpdateState.Ready -> FieldSegment(index, count) { ReadyToInstall(context, update, vpn, restarts, onInstall) }
         is UpdateState.Installing -> FieldSegment(index, count) { Installing(update, onInstall) }

@@ -1,10 +1,14 @@
 package com.muunkk.connectanytime
 
 import android.content.Intent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import org.json.JSONArray
@@ -136,7 +140,7 @@ class UpdatesTest {
 
     private val ready = Release("0.1.2", 3, "https://github.com/x", 16_000_000, digest, "https://github.com/${ReleaseFeed.REPO}/releases/tag/v0.1.2")
     private fun home(update: UpdateState, vpn: VpnState = VpnState(), onCheck: () -> Unit = {}, onInstall: () -> Unit = {}) =
-        compose.setContent { ConnectTheme { HomeScreen(app.store, vpn, false, {}, {}, {}, {}, update, onCheck, onInstall) } }
+        compose.setContent { ConnectTheme { HomeScreen(app.store, vpn, false, {}, {}, {}, {}, { update }, onCheck, onInstall) } }
 
     private fun shows(tag: String, text: String) =
         compose.onNode(hasTestTag(tag) and hasAnyDescendant(hasText(text, substring = true))).assertExists()
@@ -144,7 +148,7 @@ class UpdatesTest {
     @Test fun checkRowShowsWhereItStands() {
         var update by mutableStateOf<UpdateState>(UpdateState.Idle)
         var checks = 0
-        compose.setContent { ConnectTheme { HomeScreen(app.store, VpnState(), false, {}, {}, {}, {}, update, { checks++ }) } }
+        compose.setContent { ConnectTheme { HomeScreen(app.store, VpnState(), false, {}, {}, {}, {}, { update }, { checks++ }) } }
         compose.onNodeWithTag("update-check").performScrollTo().assert(hasText("GitHub releases", substring = true)).performClick()
         assertEquals(1, checks)
         update = UpdateState.Checking
@@ -157,6 +161,43 @@ class UpdatesTest {
         update = UpdateState.Downloading(ready, 0.42f)
         shows("update-downloading", "42%")
         compose.onNodeWithTag("update-banner").assertDoesNotExist()
+    }
+
+    @Test @Config(sdk = [29, 35], qualifiers = "w800dp-h900dp-mdpi")
+    fun progressAndBannerFollowUpdatesAcrossResizes() {
+        var width by mutableStateOf(599.dp)
+        var height by mutableStateOf(800.dp)
+        var update by mutableStateOf<UpdateState>(UpdateState.Downloading(ready, 0.25f))
+        compose.setContent {
+            ConnectTheme {
+                Box(Modifier.size(width, height)) {
+                    HomeScreen(app.store, VpnState(), false, {}, {}, {}, {}, { update })
+                }
+            }
+        }
+        fun columns(count: Int) {
+            compose.onAllNodes(hasScrollAction() and hasAnyDescendant(hasTestTag("status") or hasTestTag("update-auto")))
+                .assertCountEquals(count)
+        }
+        columns(1)
+        shows("update-downloading", "25%")
+        height = 500.dp
+        update = UpdateState.Downloading(ready, 0.75f)
+        columns(1)
+        shows("update-downloading", "75%")
+        compose.onNodeWithTag("update-banner").assertDoesNotExist()
+
+        width = 600.dp
+        columns(2)
+        update = UpdateState.Ready(ready)
+        shows("update-banner", "Update ready: version 0.1.2")
+        compose.onNodeWithTag("update-ready").performScrollTo().assertIsDisplayed()
+        update = UpdateState.Installing(ready)
+        shows("update-banner", "Installing version 0.1.2")
+        compose.onNodeWithTag("update-installing").assertExists()
+        update = UpdateState.Failed(R.string.update_busy)
+        compose.onNodeWithTag("update-banner").assertDoesNotExist()
+        compose.onNodeWithTag("update-check").assertIsEnabled()
     }
 
     @Test fun readyUpdateOffersInstallInBothPlaces() {
