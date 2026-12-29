@@ -72,10 +72,26 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     // thread, so a newer broadcast may land first; once one has, the older return value is dropped.
     private val tetherLock = Any()
     private var heardBroadcast = false
+    private class UsbRetry(val name: String, val task: java.util.concurrent.ScheduledFuture<*>)
+    private var usbRetry: UsbRetry? = null
     private val tetherReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            synchronized(tetherLock) { tethered = activeTethers(intent); heardBroadcast = true }
-            if (!closed.get()) runCatching { timer.execute { reconcile() } }
+            if (closed.get()) return
+            val listed = activeTethers(intent)
+            val previous = synchronized(tetherLock) {
+                val old = tethered
+                tethered = listed
+                heardBroadcast = true
+                old
+            }
+            runCatching {
+                timer.execute {
+                    val addedUsb = listed?.firstOrNull { name: Any? ->
+                        name is String && name !in previous.orEmpty() && usbTetherName(name)
+                    }
+                    reconcile(addedUsb)
+                }
+            }
         }
     }
     init {
@@ -138,7 +154,8 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
      */
     private fun acceptsNow(connected: Boolean = this.connected, reconnecting: Boolean = this.reconnecting) =
         connected || (reconnecting && app.store.proxySetup != ProxySetup.Automatic)
-    @Synchronized private fun reconcile() {
+    private fun reconcile() = reconcile(null)
+    @Synchronized private fun reconcile(addedUsb: String?) {
         if (closed.get()) return
         // One reading per scan: these change on other threads.
         val connected = this.connected
@@ -146,9 +163,13 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         sessions.filter { System.nanoTime() - it.activity > TimeUnit.SECONDS.toNanos(if (it.ready) 300 else 15) }.forEach { it.close() }
         val usbOn = app.store.shareWithTether
         val hotspotOn = app.store.shareOverHotspot
+        var scanFailed = false
         val enabled = usbOn || hotspotOn
         val wanted = if (enabled && (connected || reconnecting))
-            runCatching { bindingSource?.invoke() ?: bindings() }.getOrDefault(emptySet()).filter { app.store.shares(it.link) }.toSet() else emptySet()
+            runCatching { bindingSource?.invoke() ?: bindings() }.getOrElse { scanFailed = true; emptySet() }
+                .filter { app.store.shares(it.link) }.toSet() else emptySet()
+        if (addedUsb != null || usbRetry != null)
+            updateUsbRetry(addedUsb, connected && usbOn && !scanFailed && wanted.isEmpty())
         for (key in listeners.keys.toList()) if (key !in wanted) listeners.remove(key)?.close()
         bindFailures.retainAll(wanted)
         // Retain binding ownership across reconnects. When not taking clients (acceptsNow), close
@@ -200,6 +221,22 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         }
         sharingLinks = listeners.keys.map { it.link }.toSet()
         publishUsage()
+    }
+    // A USB tether broadcast can precede its IPv4 address. Try once after an empty
+    // scan. Duplicate broadcasts keep their immediate scan but cannot rearm this one.
+    private fun updateUsbRetry(added: String?, waiting: Boolean) {
+        val listed = tethered.orEmpty()
+        val pending = usbRetry
+        if (pending != null && waiting && pending.name in listed && added == null) return
+        pending?.task?.cancel(false)
+        usbRetry = null
+        if (!waiting || added == null || added !in listed) return
+        usbRetry = UsbRetry(added, timer.schedule({
+            synchronized(this) {
+                usbRetry = null
+                if (!closed.get() && connected && app.store.shareWithTether && added in tethered.orEmpty()) reconcile()
+            }
+        }, 150, TimeUnit.MILLISECONDS))
     }
     /** Under the controller's monitor, like close(): a snapshot can't land after close() has
      *  published the empty one, and snapshots (which also reset stopped links) don't interleave. */
@@ -361,6 +398,8 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     }
     @Synchronized override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        usbRetry?.task?.cancel(false)
+        usbRetry = null
         app.store.prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
         runCatching { service.unregisterReceiver(tetherReceiver) }
         timer.shutdown()
