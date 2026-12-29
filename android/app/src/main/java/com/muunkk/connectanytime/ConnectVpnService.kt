@@ -300,21 +300,22 @@ class ConnectVpnService : VpnService() {
     }
     private fun awaitStartupNetwork(ms: Long): Long? {
         val cm = getSystemService(ConnectivityManager::class.java)
-        var network: Network? = null
+        fun validatedNetwork(): Network? = try {
+            physicalNetwork(cm)?.takeIf { cm.getNetworkCapabilities(it)?.validatedPhysical() == true }
+        } catch (_: RuntimeException) { null }
         // Stale or secondary network hints must not consume the only early attempt.
-        fun ready(): Boolean {
-            network = try {
-                physicalNetwork(cm)?.takeIf { cm.getNetworkCapabilities(it)?.validatedPhysical() == true }
-            } catch (_: RuntimeException) { null }
-            return network != null
+        val retryAt = stopSignal.awaitNetwork(ms, { validatedNetwork() != null }) { wake ->
+            onStartupNetwork(cm, wake)
         }
-        val retryAt = stopSignal.awaitNetwork(ms, ::ready) { wake -> onStartupNetwork(cm, wake) }
         checkNotStopping()
         if (retryAt == null) return null
+        // Unregistering can block through a handoff or loss of validation.
+        // Recheck once, then fall back to the timer without rearming on flaps.
+        val network = validatedNetwork()
         // In the last 100 ms a fast failure could put two resumes almost back
         // to back. Keep just the scheduled attempt at its original deadline.
         val remaining = stopSignal.remaining(retryAt)
-        if (manualRequested || remaining <= 100L) {
+        if (network == null || manualRequested || remaining <= 100L) {
             pause(remaining)
             return null
         }

@@ -66,6 +66,7 @@ class StartupNetworkTest {
         val registered = LinkedBlockingQueue<NetworkCallback>()
         val removed = LinkedBlockingQueue<NetworkCallback>()
         var denyFirst = false
+        var duringRemoval: () -> Unit = {}
         @Implementation override fun registerNetworkCallback(request: NetworkRequest, callback: NetworkCallback) {
             if (denyFirst) {
                 denyFirst = false
@@ -77,6 +78,7 @@ class StartupNetworkTest {
         }
         @Implementation override fun unregisterNetworkCallback(callback: NetworkCallback) {
             super.unregisterNetworkCallback(callback)
+            duringRemoval()
             removed.add(callback)
         }
     }
@@ -196,6 +198,42 @@ class StartupNetworkTest {
         assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
         assertSame(callback, networks.removed.poll(2, TimeUnit.SECONDS))
         assertTrue(networks.registered.isEmpty())
+        disconnect()
+    }
+
+    @Test fun validationLostDuringRemovalLeavesOnlyTheScheduledAttempt() {
+        val callback = start()
+        restore()
+        val unvalidated = NetworkCapabilities(caps)
+        shadowOf(unvalidated).removeCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        networks.duringRemoval = { networks.setNetworkCapabilities(wifi, unvalidated) }
+        SystemClock.sleep(4700)
+        callback.onCapabilitiesChanged(wifi, caps)
+        assertSame(callback, networks.removed.poll(2, TimeUnit.SECONDS))
+        repeat(20) {
+            callback.onLost(wifi)
+            callback.onCapabilitiesChanged(wifi, caps)
+        }
+        assertNull(Bridge.attempts.poll(100, TimeUnit.MILLISECONDS))
+        assertTrue(networks.registered.isEmpty())
+        networks.setNetworkCapabilities(wifi, caps)
+        SystemClock.sleep(300)
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        disconnect()
+    }
+
+    @Test fun handoffDuringRemovalUsesTheValidatedReplacement() {
+        val callback = start()
+        restore()
+        val mobile = ShadowNetwork.newInstance(87)
+        networks.duringRemoval = {
+            networks.removeNetwork(wifi)
+            networks.addNetwork(mobile, ShadowNetworkInfo.newInstance(NetworkInfo.DetailedState.CONNECTED,
+                ConnectivityManager.TYPE_MOBILE, 0, true, true))
+            networks.setNetworkCapabilities(mobile, caps)
+        }
+        callback.onCapabilitiesChanged(wifi, caps)
+        assertEquals(mobile.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
         disconnect()
     }
 
