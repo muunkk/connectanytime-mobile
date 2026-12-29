@@ -45,11 +45,13 @@ sealed interface TetherShare {
     }
 }
 
+private const val WORKER_KEEP_ALIVE_SECONDS = 30L
+
 /** One controller per service, serialized reconciliation; accepted sockets belong to a binding. */
 internal class TetherProxy(private val service: ConnectVpnService, private val app: ConnectApp, private val port: Int = 1080,
     private val bindingSource: (() -> Set<Binding>)? = null) : AutoCloseable {
     private val timer = Executors.newSingleThreadScheduledExecutor()
-    private val workers = ThreadPoolExecutor(0, 512, 30, TimeUnit.SECONDS, SynchronousQueue())
+    private val workers = ThreadPoolExecutor(0, 512, WORKER_KEEP_ALIVE_SECONDS, TimeUnit.SECONDS, SynchronousQueue())
     private val listeners = mutableMapOf<Binding, Listener>()
     private val sessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Session>()
     private val closed = AtomicBoolean()
@@ -151,6 +153,11 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             runCatching { bindingSource?.invoke() ?: bindings() }.getOrDefault(emptySet()).filter { app.store.shares(it.link) }.toSet() else emptySet()
         for (key in listeners.keys.toList()) if (key !in wanted) listeners.remove(key)?.close()
         bindFailures.retainAll(wanted)
+        // Once both switches are off, let idle workers retire even if the VPN stays up.
+        // Restore the normal timeout before accepting clients again.
+        val keepAlive = if (enabled) WORKER_KEEP_ALIVE_SECONDS else 1L
+        if (workers.getKeepAliveTime(TimeUnit.SECONDS) != keepAlive)
+            workers.setKeepAliveTime(keepAlive, TimeUnit.SECONDS)
         // Retain binding ownership across reconnects. When not taking clients (acceptsNow), close
         // the accepting socket so they're refused at connect time. Existing sessions keep running.
         val accepting = acceptsNow(connected, reconnecting)
