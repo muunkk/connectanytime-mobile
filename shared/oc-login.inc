@@ -164,10 +164,19 @@ bool ocb_cancel_unless_answered(ocb_session *s) {
     return true;
 }
 
+// Cancel and detach both set this before writing the command. Leave the
+// pipe untouched so the main loop can distinguish disconnect from detach.
+static int mtu_cancelled(void *priv) {
+    ocb_session *s = priv;
+    int state = __atomic_load_n(&s->login_state, __ATOMIC_SEQ_CST);
+    return state == LOGIN_CANCELLED || state == LOGIN_TIMED_OUT;
+}
+
 // A successful login and a rejoin both produce a new session key.
 static void connected(ocb_session *s) {
     snapshot_saved(s);
     log_server_limits(s);
+    openconnect_set_mtu_cancel_handler(s->vpn, mtu_cancelled);
     // As openconnect's own client does: otherwise every reconnect retries DTLS.
     if (openconnect_setup_dtls(s->vpn, 60)) {
         logf_(s, PRG_INFO, "DTLS unavailable; using TLS only");
