@@ -25,6 +25,25 @@ struct TunnelConfig: Sendable {
         splitDNS = str(cfg.split_dns)
         mtu = cfg.mtu
     }
+
+    /// Match split(separator: "\n") without walking every Character. LF is
+    /// always a standalone character except in CRLF, which stays in the field.
+    static func lines(_ text: String?) -> [String] {
+        guard var text else { return [] }
+        return text.withUTF8 { bytes in
+            var lines: [String] = []
+            var start = 0
+            var cursor = 0
+            while let end = bytes[cursor...].firstIndex(of: UInt8(ascii: "\n")) {
+                cursor = end + 1
+                if end > start, bytes[end - 1] == UInt8(ascii: "\r") { continue }
+                if start < end { lines.append(String(decoding: bytes[start..<end], as: UTF8.self)) }
+                start = cursor
+            }
+            if start < bytes.count { lines.append(String(decoding: bytes[start...], as: UTF8.self)) }
+            return lines
+        }
+    }
 }
 
 /// Used only on the provider queue. Compare against the confirmed key when an
