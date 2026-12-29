@@ -106,7 +106,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ocb_config_free(&cfg)
 
             let key = config.key
-            self.setTunnelNetworkSettings(Self.networkSettings(config)) { error in
+            guard let settings = self.networkSettings(config), !self.stopping else {
+                self.finishSession()
+                return done(self.failure("Cancelled."))
+            }
+            self.setTunnelNetworkSettings(settings) { error in
                 self.queue.async { if error == nil { self.reconnectSettings.installedKey = key } }
                 if let error {
                     self.queue.async { self.finishSession() }
@@ -684,8 +688,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // stopTunnel runs off queue and can cancel while a large route list is built.
             guard !stopping else { return }
             log("Applying new tunnel settings from the server")
-            let settings = Self.networkSettings(config)
-            guard !stopping else { return }
+            guard let settings = networkSettings(config), !stopping else { return }
             setTunnelNetworkSettings(settings) { [key = config.key] error in
                 self.queue.async {
                     guard !self.stopping else { return } // stopTunnel already cancelled or detached
@@ -768,9 +771,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if !message.hasPrefix("sleep ") { ActivityLog.add(message) }
     }
 
-    private static func networkSettings(_ cfg: TunnelConfig) -> NEPacketTunnelNetworkSettings {
+    private func networkSettings(_ cfg: TunnelConfig) -> NEPacketTunnelNetworkSettings? {
         func lines(_ text: String?) -> [String] {
             (text ?? "").split(separator: "\n").map(String.init)
+        }
+
+        // Bound wasted work after stop without taking the session lock for every route.
+        // Cancel the whole build so a partial route list can never reach iOS.
+        func routes(_ entries: [String]) -> [NEIPv4Route]? {
+            var result: [NEIPv4Route] = []
+            for (index, entry) in entries.enumerated() {
+                if index.isMultiple(of: 256), self.stopping { return nil }
+                if let route = Self.ipv4Route(entry) { result.append(route) }
+            }
+            return result
         }
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: cfg.remoteAddress)
@@ -778,8 +792,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let tunnelAll = includes.isEmpty
 
         let v4 = NEIPv4Settings(addresses: [cfg.address ?? "0.0.0.0"], subnetMasks: [cfg.netmask ?? "255.255.255.255"])
-        v4.includedRoutes = tunnelAll ? [.default()] : includes.compactMap(ipv4Route)
-        v4.excludedRoutes = lines(cfg.excludes).compactMap(ipv4Route)
+        guard let included = routes(includes), let excluded = routes(lines(cfg.excludes)) else { return nil }
+        v4.includedRoutes = tunnelAll ? [.default()] : included
+        v4.excludedRoutes = excluded
         settings.ipv4Settings = v4
 
         if let a6 = cfg.address6, let slash = a6.firstIndex(of: "/"), let len = Int(a6[a6.index(after: slash)...]) {
