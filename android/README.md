@@ -183,8 +183,8 @@ During an established session:
 - Reconnect uses the existing cookie. A watchdog checks every ten seconds and
   re-kicks an attempt stuck for a minute.
 - After the phone sleeps, OpenConnect sends its usual dead-peer probe and reconnects
-  only if nothing arrives within 3 seconds (`openconnect-sleep-grace.patch`). Awake,
-  the server's own interval applies.
+  only if nothing arrives within two round trips plus 0.4 seconds, at most 3
+  (`openconnect-sleep-grace.patch`). Awake, the server's own interval applies.
 - If OpenConnect's connection ends, the service rejoins on a fresh connection.
   Backoff is 0, 5, 10, 20, 40, then 60 seconds, capped there; 120 seconds of quiet
   resets it. A network change brings a pending attempt forward.

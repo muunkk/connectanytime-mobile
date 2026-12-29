@@ -4,6 +4,7 @@
 #include <config.h>
 #include "openconnect-internal.h"
 #include <assert.h>
+#include <arpa/inet.h>
 #include <time.h>
 
 static double awake, slept, set_clock; /* seconds: running, asleep, and the user's changes */
@@ -33,7 +34,20 @@ static const double *naps;
 static double rtt;
 static int alive[2]; /* TLS, DTLS */
 static double answer_at[2], dead_at[2], first_wake;
-static int probes[2], dead[2], idle_loops;
+static int probes[2], dead[2], held[2], probes_asleep[2], idle_loops;
+static int known_rtt;           /* ms, measured before the sleep; 0 = never */
+static int lose;                /* lose this many probes a channel after waking */
+static int dies;                /* the connection is lost during the first sleep */
+static const char *address;     /* the connection's local address */
+static int measured;            /* the TLS round trip at the end */
+
+int getsockname(int fd, struct sockaddr *restrict to, socklen_t *restrict len)
+{
+    struct sockaddr_in in = { .sin_family = AF_INET, .sin_port = 443 };
+    assert(address && inet_pton(AF_INET, address, &in.sin_addr) == 1 && *len >= sizeof in);
+    memcpy(to, &in, *len = sizeof in);
+    return 0;
+}
 
 static void wait_for(double timeout)
 {
@@ -49,8 +63,12 @@ static void wait_for(double timeout)
     if (naps && *naps && nap_at <= wake) {
         awake = nap_at > awake ? nap_at : awake;
         slept += *naps++;
+        if (dies) alive[0] = alive[1] = 0;
         nap_at = awake + apart;
-        if (!first_wake) first_wake = awake;
+        if (!first_wake) {
+            first_wake = awake;
+            memcpy(probes_asleep, probes, sizeof probes);
+        }
         /* Asleep, its timer stands still. App traffic ends the wait on waking. */
         return;
     }
@@ -80,10 +98,13 @@ static int channel(struct openconnect_info *v, struct keepalive_info *ka, int i,
     if (answer_at[i] && awake >= answer_at[i]) {
         answer_at[i] = 0;
         ka->last_rx = time(NULL);
+        ka_answered(ka);
     }
+    if (ka_holding(ka)) held[i]++;
     switch (keepalive_action(ka, timeout)) {
     case KA_DPD:
         probes[i]++;
+        if (first_wake && probes[i] - probes_asleep[i] <= lose) return 1;
         if (alive[i] && !answer_at[i]) answer_at[i] = awake + rtt;
         return 1;
     case KA_DPD_DEAD:
@@ -120,11 +141,16 @@ static void run(int dpd, double how_long)
     memset(dead_at, 0, sizeof dead_at);
     memset(probes, 0, sizeof probes);
     memset(dead, 0, sizeof dead);
+    memset(held, 0, sizeof held);
     idle_loops = 0;
     v->ssl_times.dpd = v->dtls_times.dpd = dpd;
     v->ssl_times.last_rx = v->dtls_times.last_rx = time(NULL);
+    v->ssl_times.rtt = v->dtls_times.rtt = known_rtt;
+    if (address) v->ssl_fd = fds[0];
     stop_at = how_long;
     openconnect_mainloop(v, 60, 10);
+    measured = v->ssl_times.rtt;
+    v->ssl_fd = -1;
     openconnect_vpninfo_free(v);
     close(fds[0]);
     close(fds[1]);
@@ -140,6 +166,8 @@ static void script(int tls_alive, int dtls_alive, double answer, const double *s
     nap_at = 1.5;
     apart = gap;
     change = 0;
+    known_rtt = lose = dies = 0;
+    address = NULL;
 }
 
 int main(void)
@@ -151,24 +179,69 @@ int main(void)
     for (size_t i = 0; i < sizeof lengths / sizeof *lengths; i++) {
         nap[0] = lengths[i];
         for (int slow = 0; slow < 2; slow++) {
-            script(1, 1, slow ? 1.9 : 0.04, nap, 0);
+            script(1, 1, slow ? 0.4 : 0.04, nap, 0);
+            known_rtt = slow ? 400 : 40;
             run(5, 40);
             assert(!dead[0] && !dead[1]);
         }
-        /* One that didn't is given up within the grace period, or when it would have
-         * been anyway. (time() counts whole seconds, hence up to one more.) */
-        script(0, 0, 0, nap, 0);
-        run(5, 40);
-        double anyway = 11 - lengths[i] - first_wake, limit = anyway > 3 ? anyway : 3;
-        for (int c = 0; c < 2; c++) {
-            assert(dead[c] == 1 && dead_at[c] - first_wake <= limit + 1.01);
-            assert(probes[c] <= 12);
+        /* One that didn't is given up in a few round trips, within limits, or when it
+         * would have been anyway. (time() counts whole seconds, hence up to one more.) */
+        static const struct { int rtt; double most; } links[] = {
+            { 40, 0.48 }, { 300, 1 }, { 2000, 3 }, { 0, 3 }
+        };
+        for (size_t l = 0; l < sizeof links / sizeof *links; l++) {
+            script(0, 0, 0, nap, 0);
+            known_rtt = links[l].rtt;
+            run(5, 40);
+            double anyway = 11 - lengths[i] - first_wake + 1, limit = links[l].most;
+            if (anyway > limit) limit = anyway;
+            for (int c = 0; c < 2; c++) {
+                assert(dead[c] == 1 && dead_at[c] - first_wake <= limit + 0.02);
+                assert(probes[c] <= 12);
+                if (lengths[i] > 10) assert(held[c]); /* and packets wait meanwhile */
+            }
         }
     }
-    puts("ok   a live connection outlasts a sleep; a dead one is given up in time");
+    puts("ok   a live connection outlasts a sleep; a dead one is given up in a few round trips");
+
+    /* A lost probe or two doesn't cost the connection. */
+    nap[0] = 60;
+    script(1, 1, 0.04, nap, 0);
+    known_rtt = 40;
+    lose = 2;
+    run(5, 40);
+    assert(!dead[0] && !dead[1]);
+    puts("ok   lost probes are repeated in time");
+
+    /* The round trip comes from the probes sent while awake. */
+    script(1, 1, 0.3, nap, 0);
+    nap_at = 8;
+    dies = 1;
+    run(5, 40);
+    assert(dead[0] == 1 && dead_at[0] - first_wake > 0.9 && dead_at[0] - first_wake < 1.1);
+    script(1, 1, 0.3, NULL, 0);
+    run(5, 8);
+    assert(measured >= 300 && measured <= 305);
+    /* An answer that comes after giving up isn't a round trip. */
+    struct keepalive_info late = { .dpd = 5, .last_rx = time(NULL) - 60 };
+    int timeout = INT_MAX;
+    late.asked = ka_clock() - 5000;
+    assert(keepalive_action(&late, &timeout) == KA_DPD_DEAD);
+    ka_answered(&late);
+    assert(!late.rtt);
+    puts("ok   the time to answer follows the last round trip measured");
+
+    /* No wait if the address the connection is from is gone. */
+    for (int gone = 0; gone < 2; gone++) {
+        script(1, 1, 0.04, nap, 0);
+        address = gone ? "192.0.2.1" : "127.0.0.1";
+        run(5, 40);
+        assert(dead[0] == gone && dead[1] == gone);
+        if (gone) assert(dead_at[0] - first_wake < 0.01 && !held[0] && !held[1]);
+    }
+    puts("ok   no wait for a connection from an address this device no longer has");
 
     /* Each channel on its own. */
-    nap[0] = 60;
     script(1, 0, 0.04, nap, 0);
     run(5, 30);
     assert(!dead[0] && dead[1] == 1);
@@ -181,7 +254,7 @@ int main(void)
     for (int i = 0; i < 100; i++) many[i] = 12;
     script(0, 0, 0, many, 1);
     run(5, 200);
-    assert(dead[0] == 1 && dead_at[0] - first_wake <= 4.01);
+    assert(dead[0] == 1 && dead_at[0] - first_wake <= 3.02);
     script(1, 1, 0.04, many, 1);
     run(5, 200);
     assert(!dead[0] && !dead[1] && probes[0] <= 150 && probes[1] <= 150);

@@ -1,19 +1,50 @@
+--- a/cstp.c
++++ b/cstp.c
+@@ -326,2 +326,3 @@
+ 
++	vpninfo->ssl_times.asked = ka_clock();
+ 	if (buf_error(reqbuf)) {
+@@ -681,2 +682,4 @@
+ 
++	ka_answered(&vpninfo->ssl_times);
++	vpninfo->dtls_times.asked = vpninfo->dtls_times.rtt = 0;
+ 	vpninfo->ssl_times.last_rekey = vpninfo->ssl_times.last_rx =
+@@ -1014,2 +1017,3 @@
+ 				     _("Got CSTP DPD response\n"));
++			ka_answered(&vpninfo->ssl_times);
+ 			continue;
+@@ -1198,3 +1202,3 @@
+ 	/* Service outgoing packet queue, if no DTLS */
+-	while (vpninfo->dtls_state != DTLS_CONNECTED &&
++	while (vpninfo->dtls_state != DTLS_CONNECTED && !ka_holding(&vpninfo->ssl_times) &&
+ 	       (vpninfo->current_ssl_pkt = dequeue_packet(&vpninfo->outgoing_queue))) {
+--- a/dtls.c
++++ b/dtls.c
+@@ -318,2 +318,3 @@
+ 			vpn_progress(vpninfo, PRG_DEBUG, _("Got DTLS DPD response\n"));
++			ka_answered(&vpninfo->dtls_times);
+ 			break;
+@@ -413,3 +414,3 @@
+ 	unmonitor_write_fd(vpninfo, dtls);
+-	while (vpninfo->outgoing_queue.head) {
++	while (vpninfo->outgoing_queue.head && !ka_holding(&vpninfo->dtls_times)) {
+ 		struct pkt *this = dequeue_packet(&vpninfo->outgoing_queue);
 --- a/mainloop.c
 +++ b/mainloop.c
 @@ -32,2 +32,3 @@
  #include <string.h>
 +#include <time.h>
  
-@@ -157,2 +158,37 @@
+@@ -157,2 +158,88 @@
  
-+/* Seconds to answer a probe after the device slept, before the peer counts as dead. */
-+#ifndef KA_RESUME_GRACE
-+#define KA_RESUME_GRACE 3
-+#endif
++/* After the device slept, how long (in ms) the peer has to answer a probe before it
++ * counts as dead: two round trips and time for a radio to wake or a packet to be resent. */
++#define KA_CHECK_EXTRA 400
++#define KA_CHECK_MAX 3000
 +
 +/* Milliseconds on a clock that keeps counting while the device sleeps, unlike the
 + * one poll timeouts use, and that setting the time doesn't move, unlike time(). */
-+static int64_t clock_with_sleep(void)
++int64_t ka_clock(void)
 +{
 +#ifdef CLOCK_BOOTTIME
 +	const clockid_t clock = CLOCK_BOOTTIME;
@@ -27,65 +58,151 @@
 +	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 +}
 +
-+/* The device slept, so the silence says nothing about the peer. Time for one answer,
-+ * but only one: more sleep before anything arrives doesn't extend it. */
-+static void ka_resume(struct keepalive_info *ka)
++/* Whether this device no longer has the address the connection is from: then it can't
++ * have survived. */
++static int address_gone(int fd)
 +{
-+	if (ka->resumed <= ka->last_rx)
-+		ka->resumed = time(NULL);
++	struct sockaddr_storage addr;
++	socklen_t len = sizeof(addr);
++	int test, gone;
++
++	if (fd < 0 || getsockname(fd, (struct sockaddr *)&addr, &len))
++		return 0;
++	if (addr.ss_family == AF_INET)
++		((struct sockaddr_in *)&addr)->sin_port = 0;
++	else if (addr.ss_family == AF_INET6)
++		((struct sockaddr_in6 *)&addr)->sin6_port = 0;
++	else
++		return 0;
++	test = socket(addr.ss_family, SOCK_DGRAM, 0);
++	if (test < 0)
++		return 0;
++	gone = bind(test, (struct sockaddr *)&addr, len) && errno == EADDRNOTAVAIL;
++	closesocket(test);
++	return gone;
 +}
 +
-+static int ka_resuming(struct keepalive_info *ka, int *timeout, time_t now)
++/* The device slept, so the silence says nothing about the peer. Time for an answer, but
++ * only once: more sleep before anything arrives doesn't extend it. */
++static void ka_resume(struct keepalive_info *ka, int rtt)
 +{
-+	return ka->resumed > ka->last_rx && now >= ka->resumed &&
-+		!ka_check_deadline(timeout, now, ka->resumed + KA_RESUME_GRACE);
++	int wait = rtt ? MIN(2 * rtt + KA_CHECK_EXTRA, KA_CHECK_MAX) : KA_CHECK_MAX;
++
++	ka->asked = 0;
++	if (ka->check_until && ka->check_rx == ka->last_rx)
++		return;
++	ka->check_rx = ka->last_rx;
++	ka->check_until = ka_clock() + wait;
++	ka->check_every = wait / 4;
++	ka->probed = 0;
++}
++
++/* Whether the peer still has time to answer. */
++static int ka_checking(struct keepalive_info *ka, int *timeout)
++{
++	int64_t left = ka->check_until - ka_clock();
++
++	if (!ka->check_until || ka->check_rx != ka->last_rx || left <= 0)
++		return 0;
++	*timeout = MIN(*timeout, left);
++	return 1;
++}
++
++/* Whether to keep packets back: without the sleep, the peer would count as dead. */
++int ka_holding(struct keepalive_info *ka)
++{
++	int timeout = INT_MAX;
++
++	return ka->dpd && time(NULL) > ka->last_rx + 2 * ka->dpd && ka_checking(ka, &timeout);
++}
++
++void ka_answered(struct keepalive_info *ka)
++{
++	if (ka->asked)
++		ka->rtt = MIN(ka_clock() - ka->asked, KA_CHECK_MAX) + 1;
++	ka->asked = 0;
 +}
 +
  /* Return value:
-@@ -171,2 +207,3 @@
+@@ -171,2 +258,3 @@
  	int tun_r = 1, udp_r = 1, tcp_r = 1;
 +	int64_t wait_until = 0;
  #ifdef HAVE_VHOST
-@@ -194,2 +231,14 @@
- 
-+		/* The poll ended long after it should have: the device was asleep. */
-+		if (wait_until && clock_with_sleep() > wait_until + 1000) {
-+			struct keepalive_info *ka = &vpninfo->ssl_times;
+@@ -193,2 +281,18 @@
+ #endif
 +
-+			if (ka->dpd && time(NULL) > ka->last_rx + 2 * ka->dpd)
++		/* The poll ended long after it should have: the device was asleep. */
++		if (wait_until && ka_clock() > wait_until + 1000) {
++			int rtt = MAX(vpninfo->ssl_times.rtt, vpninfo->dtls_times.rtt);
++
++			if (address_gone(vpninfo->ssl_fd)) {
++				vpninfo->ssl_times.check_until = vpninfo->dtls_times.check_until = 0;
++			} else {
++				ka_resume(&vpninfo->ssl_times, rtt);
++				ka_resume(&vpninfo->dtls_times, rtt);
++			}
++			if (ka_holding(&vpninfo->ssl_times))
 +				vpn_progress(vpninfo, PRG_INFO,
 +					     _("Checking the connection after sleep\n"));
-+			ka_resume(&vpninfo->ssl_times);
-+			ka_resume(&vpninfo->dtls_times);
 +		}
 +		wait_until = 0;
-+
- 		/* If tun is not up, loop more often to detect
-@@ -307,2 +356,3 @@
- 			     _("No work to do; sleeping for %d ms...\n"), timeout);
-+		wait_until = clock_with_sleep() + timeout;
  
-@@ -446,3 +496,4 @@
+@@ -307,2 +411,3 @@
+ 			     _("No work to do; sleeping for %d ms...\n"), timeout);
++		wait_until = ka_clock() + timeout;
+ 
+@@ -446,3 +551,4 @@
  	if (ka->dpd &&
 -	    ka_check_deadline(timeout, now, ka->last_rx + (2 * ka->dpd)))
 +	    ka_check_deadline(timeout, now, ka->last_rx + (2 * ka->dpd)) &&
-+	    !ka_resuming(ka, timeout, now))
++	    !ka_checking(ka, timeout))
  		return KA_DPD_DEAD;
-@@ -469,3 +520,3 @@
+@@ -467,6 +573,12 @@
+ 		time_t overdue = ka->last_rx + (2 * ka->dpd);
++		int checking = ka_checking(ka, timeout);
+ 
  		/* Peer didn't respond */
 -		if (now > overdue)
-+		if (now > overdue && !ka_resuming(ka, timeout, now))
++		if (now > overdue && !checking) {
++			ka->asked = 0; /* a late answer would seem a long round trip */
  			return KA_DPD_DEAD;
-@@ -477,2 +528,6 @@
++		}
++		/* Slept during this silence: don't let the next probe put that off. */
++		if (ka->check_until && ka->check_rx == ka->last_rx)
++			ka_check_deadline(timeout, now, overdue + 1);
+ 
+@@ -477,2 +589,11 @@
  
 +		/* A lost probe mustn't use up the time to answer after a sleep. */
-+		if (ka->last_dpd >= ka->resumed && ka_resuming(ka, timeout, now))
-+			due = MIN(due, ka->last_dpd + 1);
++		if (checking && now >= ka->last_rx + ka->dpd) {
++			int64_t left = ka->probed + ka->check_every - ka_clock();
++
++			due = now + (left > 0);
++			if (left > 0)
++				*timeout = MIN(*timeout, left);
++		}
 +
  		/* We haven't seen a packet from this host for $DPD seconds.
+@@ -480,2 +601,4 @@
+ 		if (ka_check_deadline(timeout, now, due)) {
++			ka->probed = ka_clock();
++			ka->asked = ka->last_dpd > ka->last_rx ? 0 : ka->probed;
+ 			ka->last_dpd = now;
 --- a/openconnect-internal.h
 +++ b/openconnect-internal.h
-@@ -293,2 +293,3 @@
+@@ -293,2 +293,9 @@
  	time_t last_dpd;
-+	time_t resumed; /* when a suspension we haven't heard from the peer since ended */
++	/* After the device slept (see ka_resume()); in ka_clock() milliseconds: */
++	int64_t check_until;	/* the peer has until then to answer... */
++	time_t check_rx;	/* ...unless last_rx has moved on from this */
++	int check_every;	/* repeat the probe this often meanwhile */
++	int64_t probed;		/* when we last sent a probe */
++	int64_t asked;		/* the same, if its answer will tell the round trip */
++	int rtt;		/* the last round trip measured, or 0 */
  };
+@@ -1525,2 +1532,5 @@
+ int keepalive_action(struct keepalive_info *ka, int *timeout);
++int64_t ka_clock(void);
++void ka_answered(struct keepalive_info *ka);
++int ka_holding(struct keepalive_info *ka);
+ int ka_stalled_action(struct keepalive_info *ka, int *timeout);
