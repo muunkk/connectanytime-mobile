@@ -1,0 +1,124 @@
+--- a/cstp.c
++++ b/cstp.c
+@@ -739,9 +739,12 @@ int cstp_connect(struct openconnect_info *vpninfo)
+ 	 * in practice is that one is enabled and the other isn't. */
+ 	compr_type = vpninfo->cstp_compr | vpninfo->dtls_compr;
+ 
++	/* Compressed packets come from the tun, so may exceed the current MTU */
++	int max_mtu = MAX(vpninfo->ip_info.mtu, vpninfo->max_tun_mtu);
++
+ 	/* This will definitely be smaller than zlib's */
+ 	if (compr_type & (COMPR_LZS|COMPR_LZ4))
+-		deflate_bufsize = vpninfo->ip_info.mtu;
++		deflate_bufsize = max_mtu;
+ 
+ 	/* If deflate compression is enabled (which is CSTP-only), it needs its
+ 	 * context to be allocated. */
+@@ -759,7 +762,7 @@ int cstp_connect(struct openconnect_info *vpninfo)
+ 
+ 		/* Add four bytes for the adler32 */
+ 		deflate_bufsize = deflateBound(&vpninfo->deflate_strm,
+-					       vpninfo->ip_info.mtu) + 4;
++					       max_mtu) + 4;
+ 	}
+ 
+ 	/* If *any* compression is enabled, we'll need a deflate_pkt to compress into */
+--- a/dtls.c
++++ b/dtls.c
+@@ -411,11 +411,21 @@ int dtls_mainloop(struct openconnect_info *vpninfo, in
+ 
+ 	/* Service outgoing packet queue */
+ 	unmonitor_write_fd(vpninfo, dtls);
+-	while (vpninfo->outgoing_queue.head) {
++	int stopped = 0;
++	/* Go round the queue once. What goes back on it keeps its order, and TLS
++	 * sends it later in this pass. */
++	for (int left = vpninfo->outgoing_queue.count; left > 0; left--) {
+ 		struct pkt *this = dequeue_packet(&vpninfo->outgoing_queue);
+ 		struct pkt *send_pkt = this;
+ 		int ret;
+ 
++		/* Too big for the MTU that DTLS detected. Smaller packets don't wait
++		 * for it, because TLS can be much slower. */
++		if (stopped || this->len > vpninfo->ip_info.mtu) {
++			queue_packet(&vpninfo->outgoing_queue, this);
++			continue;
++		}
++
+ 		/* If TOS optname is set, we want to copy the TOS/TCLASS header
+ 		   to the outer UDP packet */
+ 		if (vpninfo->dtls_tos_optname)
+@@ -438,14 +448,15 @@ int dtls_mainloop(struct openconnect_info *vpninfo, in
+ 		if (ret <= 0) {
+ 			/* Zero is -EAGAIN; just requeue. dtls_nonblock_write()
+ 			 * will have added the socket to the poll wfd list. */
+-			requeue_packet(&vpninfo->outgoing_queue, this);
++			queue_packet(&vpninfo->outgoing_queue, this);
+ 			if (ret < 0) {
+ 				/* If it's a real error, kill the DTLS connection so
+ 				   the requeued packet will be sent over SSL */
+ 				dtls_reconnect(vpninfo, timeout);
+ 				work_done = 1;
+ 			}
+-			return work_done;
++			stopped = 1;
++			continue;
+ 		}
+ 		time(&vpninfo->dtls_times.last_tx);
+ 		vpn_progress(vpninfo, PRG_TRACE,
+--- a/library.c
++++ b/library.c
+@@ -200,6 +200,8 @@ struct openconnect_info *openconnect_vpninfo_new(const
+ 	init_pkt_queue(&vpninfo->incoming_queue);
+ 	init_pkt_queue(&vpninfo->outgoing_queue);
+ 	init_pkt_queue(&vpninfo->tcp_control_queue);
++	/* The interface may date from an earlier session with a larger MTU. */
++	vpninfo->max_tun_mtu = 1500;
+ 	vpninfo->max_qlen = 32;	  /* >=16 will enable vhost-net on Linux */
+ 	vpninfo->peer_addr = NULL;
+ 	vpninfo->dtls_addr = NULL;
+@@ -746,6 +748,10 @@ int install_vpn_opts(struct openconnect_info *vpninfo,
+ 	/* Install the new options */
+ 	vpninfo->cstp_options = opt;
+ 	vpninfo->ip_info = *ip_info;
++
++	/* The caller sizes its interface from this MTU, perhaps only later on, and
++	 * leaves it that way when DTLS detects a smaller one. */
++	vpninfo->max_tun_mtu = MAX(vpninfo->max_tun_mtu, ip_info->mtu);
+ 
+ 	return 0;
+ }
+@@ -937,6 +943,11 @@ void openconnect_vpninfo_free(struct openconnect_info 
+ 		close(vpninfo->epoll_fd);
+ #endif
+ 
++	/* The packet TLS was still sending. Only packets from alloc_pkt() have an
++	 * alloc_len: the control packets are static, and deflate_pkt goes below. */
++	if (vpninfo->current_ssl_pkt && vpninfo->current_ssl_pkt->alloc_len)
++		free_pkt(vpninfo, vpninfo->current_ssl_pkt);
++	free_pkt(vpninfo, vpninfo->pending_deflated_pkt);
+ 	free_pkt(vpninfo, vpninfo->deflate_pkt);
+ 	free_pkt(vpninfo, vpninfo->tun_pkt);
+ 	free_pkt(vpninfo, vpninfo->dtls_pkt);
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -55,7 +55,8 @@ int tun_mainloop(struct openconnect_info *vpninfo, int
+ 	if (readable && read_fd_monitored(vpninfo, tun)) {
+ 		struct pkt *out_pkt = vpninfo->tun_pkt;
+ 		while (1) {
+-			int len = vpninfo->ip_info.mtu;
++			/* A shorter read would cut the packet. */
++			int len = MAX(vpninfo->ip_info.mtu, vpninfo->max_tun_mtu);
+ 
+ 			if (!out_pkt) {
+ 				out_pkt = alloc_pkt(vpninfo, len + vpninfo->pkt_trailer);
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -638,6 +638,7 @@ struct openconnect_info {
+ 	struct pkt *cstp_pkt;
+ 	struct pkt *dtls_pkt;
+ 	struct pkt *tun_pkt;
++	int max_tun_mtu; /* Largest packet the tun interface may hand over */
+ 	int pkt_trailer; /* How many bytes after payload for encryption (ESP HMAC) */
+ 
+ 	z_stream inflate_strm;
