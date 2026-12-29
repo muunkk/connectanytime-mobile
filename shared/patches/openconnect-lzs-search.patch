@@ -1,0 +1,52 @@
+--- a/lzs.c
++++ b/lzs.c
+@@ -231,2 +231,4 @@
+-		for (; hofs != INVALID_OFS && hofs + MAX_HISTORY > inpos;
+-		     hofs = hash_chain[hofs & (MAX_HISTORY - 1)]) {
++		int shift = 0, probes = 0;
++		while (hofs != INVALID_OFS && hofs >= shift &&
++		       hofs - shift + MAX_HISTORY > inpos) {
++			int candidate = hofs - shift;
+@@ -234,4 +236,5 @@
+-			/* We only get here if longest_match_len is >= 2. We need to find
+-			   a match of longest_match_len + 1 for it to be interesting. */
+-			if (!memcmp(src + hofs + 2, src + inpos + 2, longest_match_len - 1)) {
+-				longest_match_ofs = hofs;
++			/* A longer match must agree through the next byte. */
++			if (HASH(src + candidate + longest_match_len - 1) ==
++			    HASH(src + inpos + longest_match_len - 1) &&
++			    !memcmp(src + candidate, src + inpos, longest_match_len - 1)) {
++				longest_match_ofs = candidate;
+@@ -247 +250 @@
+-				} while (src[longest_match_len + inpos] == src[longest_match_len + hofs]);
++				} while (src[longest_match_len + inpos] == src[longest_match_len + candidate]);
+@@ -250,9 +253,20 @@
+-			/* Typical compressor tuning would have a break out of the loop
+-			   here depending on the number of potential match locations we've
+-			   tried, or a value of longest_match_len that's considered "good
+-			   enough" so we stop looking for something better. We could also
+-			   do a hybrid where we count the total bytes compared, so 5
+-			   attempts to find a match better than 10 bytes is worth the same
+-			   as 10 attempts to find a match better than 5 bytes. Or
+-			   something. Anyway, we currently don't give up until we run out
+-			   of reachable history — maximal compression. */
++			/* After eight probes, try a rarer pair. Any better match
++			 * must contain the pair ending at the next byte, even if
++			 * the best length grows later. Switch only if all older
++			 * candidates have that pair indexed, including overlaps.
++			 * Rechecking newer entries cannot change a tie. */
++			if (++probes == 8 && hofs + longest_match_len - 1 < inpos) {
++				uint16_t pair = HASH(src + inpos + longest_match_len - 1);
++				uint16_t head = hash_table[pair], p = head;
++
++				/* Only switch to chains of at most eight entries. */
++				for (int i = 0; i < 8 && p != INVALID_OFS &&
++				     p + MAX_HISTORY > inpos; i++)
++					p = hash_chain[p & (MAX_HISTORY - 1)];
++				if (p == INVALID_OFS || p + MAX_HISTORY <= inpos) {
++					shift = longest_match_len - 1;
++					hofs = head;
++					continue;
++				}
++			}
++			hofs = hash_chain[hofs & (MAX_HISTORY - 1)];
