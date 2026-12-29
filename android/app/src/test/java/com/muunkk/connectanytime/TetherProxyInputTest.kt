@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.FilterInputStream
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -165,8 +166,41 @@ class TetherProxyInputTest {
         assertEquals(payload.size, counted)
         assertEquals(1024, buffers.first().size)
         assertEquals(16384, buffers.last().size)
-        buffers.take(8).forEach { assertSame(buffers.first(), it) }
-        buffers.drop(8).forEach { assertSame(buffers.last(), it) }
+        // Eight waits on the small buffer, each followed by a temporary burst array.
+        val prefix = buffers.take(16).chunked(2)
+        prefix.forEach { assertSame(buffers.first(), it.first()) }
+        prefix.forEach { (_, burst) -> assertEquals(1, buffers.count { it === burst }) }
+        buffers.drop(16).forEach { assertSame(buffers.last(), it) }
+    }
+
+    @Test fun queuedMessagesLeaveTheTunnelInOneWrite() {
+        // 1,024 bytes has nothing queued behind it and must not wait for another read.
+        val sizes = listOf(700, 1024, 1150, 1750, 2030, 3300, 6500, 16384)
+        for (upload in listOf(true, false)) {
+            val pending = ArrayDeque(sizes)
+            var left = 0
+            val writes = mutableListOf<Int>()
+            val source = object : InputStream() {
+                override fun read(): Int = error("Unexpected single-byte read")
+                override fun available() = left
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (left == 0) {
+                        // The peer sends each message only after the previous one arrives.
+                        assertEquals(sizes.take(sizes.size - pending.size), writes)
+                        left = pending.removeFirstOrNull() ?: return -1
+                    }
+                    return minOf(left, len).also { left -= it }
+                }
+            }
+            val out = object : ByteArrayOutputStream() {
+                override fun write(b: ByteArray, off: Int, len: Int) { writes.add(len) }
+            }
+            var counted = 0
+            val input = if (upload) ProxyInput(source) { counted += it } else ProxyInput.tunnel(source) { counted += it }
+            input.relayTunnel(out)
+            assertEquals(sizes, writes)
+            assertEquals(sizes.sum(), counted)
+        }
     }
 
     @Test fun loopbackTunnelForwardsBeforeFinAndKeepsUploadingAfterServerFin() {
@@ -272,9 +306,9 @@ class TetherProxyInputTest {
     @Test fun chunkAndTunnelBackpressureStopRefillsUntilWriteIsCancelled() {
         checkBlockedWrite(tunnel = false)
         checkBlockedWrite(tunnel = true)
-        // Fail partway through the last small write and the first bulk write.
-        checkBlockedWrite(tunnel = true, beforeWrite = 7 * 1024)
-        checkBlockedWrite(tunnel = true, beforeWrite = 8 * 1024)
+        // Fail partway through the last temporary burst and the first bulk write.
+        checkBlockedWrite(tunnel = true, beforeWrite = 7 * 16384)
+        checkBlockedWrite(tunnel = true, beforeWrite = 8 * 16384)
     }
 
     private fun checkBlockedWrite(tunnel: Boolean, beforeWrite: Int = 0) {
@@ -292,10 +326,10 @@ class TetherProxyInputTest {
         }
         try {
             val head = ProxyProtocol.Head("HTTP/1.1 200 OK", listOf("Transfer-Encoding" to "chunked"))
-            val payload = ByteArray(32768) { (it xor (it shr 10)).toByte() }
+            val payload = ByteArray(10 * 16384) { (it xor (it shr 10)).toByte() }
             val source = if (tunnel) payload.inputStream()
                 else ("4000\r\n" + "a".repeat(16384) + "\r\n0\r\n\r\n").byteInputStream()
-            val expectedRead = beforeWrite + if (beforeWrite == 8 * 1024) 16384 else 1024
+            val expectedRead = beforeWrite + if (tunnel) 16384 else 1024
             var counted = 0
             val download = worker.submit {
                 if (tunnel) ProxyInput.tunnel(source) { counted += it }.relayTunnel(out)
