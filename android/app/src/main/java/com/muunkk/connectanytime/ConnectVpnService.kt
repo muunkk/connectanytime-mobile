@@ -80,7 +80,7 @@ class ConnectVpnService : VpnService() {
         if (intent?.action == DISCONNECT) {
             // Durable intent first: a crash or concurrent successful login must not
             // resurrect a session after Disconnect.
-            synchronized(sessionLock) { store.disconnected = true; store.clearSession() }
+            synchronized(sessionLock) { store.disconnectSession() }
             requestStop(true)
             // Also when this run already finished: a Disconnect delivered after finish()'s
             // stop (which used an older start ID) would otherwise leave a started service.

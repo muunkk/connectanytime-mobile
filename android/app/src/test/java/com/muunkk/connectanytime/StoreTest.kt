@@ -10,6 +10,32 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = ConnectApp::class, sdk = [35])
 class StoreTest {
+    @Test fun disconnectPublishesIntentAndSessionRemovalTogetherBeforeStop() {
+        val app = ApplicationProvider.getApplicationContext<ConnectApp>()
+        val store = app.store
+        val prefs = store.prefs
+        prefs.edit().clear().putString("session", "saved").putLong("loginAt", 1L)
+            .putBoolean("running", true).putString("password", "keep").commit()
+        val changed = mutableSetOf<String>()
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            // Even the first callback must see the entire disconnect, including the login time.
+            assertTrue(store.disconnected)
+            assertFalse(store.hasSession)
+            assertFalse(prefs.contains("loginAt"))
+            assertTrue(store.running) // cleared separately after the native stop command
+            changed.add(checkNotNull(key))
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        try {
+            store.disconnectSession()
+        } finally {
+            prefs.unregisterOnSharedPreferenceChangeListener(listener)
+        }
+        assertEquals(setOf("disconnected", "session", "loginAt"), changed)
+        assertFalse(Controls.restartsAutomatically(Store(app)))
+        assertEquals("keep", prefs.getString("password", null))
+    }
+
     @Test fun theLoginTimeGoesWithTheSession() {
         val app = ApplicationProvider.getApplicationContext<ConnectApp>()
         app.store.prefs.edit().clear().commit()
