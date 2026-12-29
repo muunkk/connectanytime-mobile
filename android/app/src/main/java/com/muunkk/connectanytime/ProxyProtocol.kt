@@ -215,7 +215,8 @@ internal object ProxyProtocol {
 // AOSP Tethering/res/values/config.xml defaults: usb\\d, rndis\\d.
 // Include numbered NCM gadget interfaces, but no generic Ethernet/Wi-Fi patterns.
 // https://android.googlesource.com/platform/packages/modules/Connectivity/+/refs/heads/main/Tethering/res/values/config.xml
-internal fun usbTetherName(name: String) = name.matches(Regex("(?:rndis|ncm|usb)[0-9]+"))
+private val USB_TETHER = Regex("(?:rndis|ncm|usb)[0-9]+")
+internal fun usbTetherName(name: String) = USB_TETHER.matches(name)
 
 /** The two kinds of downstream link the proxy serves. */
 internal enum class TetherLink { Usb, Hotspot }
