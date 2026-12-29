@@ -1,0 +1,188 @@
+@file:Suppress("DEPRECATION") // ShadowNetworkInfo
+
+package com.muunkk.connectanytime
+
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.ConnectivityManager.NetworkCallback
+import android.net.NetworkCapabilities
+import android.net.NetworkInfo
+import android.net.NetworkRequest
+import android.os.SystemClock
+import androidx.test.core.app.ApplicationProvider
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowConnectivityManager
+import org.robolectric.shadows.ShadowNetwork
+import org.robolectric.shadows.ShadowNetworkCapabilities
+import org.robolectric.shadows.ShadowNetworkInfo
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29, 35], shadows = [StartupNetworkTest.Bridge::class, StartupNetworkTest.Session::class,
+    StartupNetworkTest.Networks::class])
+class StartupNetworkTest {
+    @Implements(Store::class, isInAndroidSdk = false)
+    class Session {
+        @Implementation fun session() = SavedSession("example.invalid", "demo", "test", "stub", "example.invalid", "")
+    }
+
+    @Implements(NativeBridge::class, isInAndroidSdk = false)
+    class Bridge {
+        companion object {
+            @JvmStatic @Implementation fun __staticInitializer__() {}
+            val attempts = LinkedBlockingQueue<Long>()
+            var slow = false
+        }
+        private var network = 0L
+        @Implementation fun setNetwork(handle: Long) { network = handle }
+        @Implementation fun create(s: ByteArray, u: ByteArray, p: ByteArray, cb: NativeBridge.Callbacks) = 1L
+        @Implementation fun resume(handle: Long, saved: Array<String>): Int {
+            if (slow) SystemClock.sleep(5100) // Advance Robolectric uptime past the first retry.
+            attempts.add(network)
+            return -1 // Ordinary transport failure, including a validated but unreachable server.
+        }
+        @Implementation fun error(handle: Long) = "offline"
+        @Implementation fun free(handle: Long) {}
+        @Implementation fun command(handle: Long, command: Int) {}
+    }
+
+    @Implements(ConnectivityManager::class)
+    class Networks : ShadowConnectivityManager() {
+        val registered = LinkedBlockingQueue<NetworkCallback>()
+        val removed = LinkedBlockingQueue<NetworkCallback>()
+        var denyFirst = false
+        @Implementation override fun registerNetworkCallback(request: NetworkRequest, callback: NetworkCallback) {
+            if (denyFirst) {
+                denyFirst = false
+                SystemClock.sleep(5000)
+                throw SecurityException()
+            }
+            super.registerNetworkCallback(request, callback)
+            registered.add(callback)
+        }
+        @Implementation override fun unregisterNetworkCallback(callback: NetworkCallback) {
+            super.unregisterNetworkCallback(callback)
+            removed.add(callback)
+        }
+    }
+
+    private val app = ApplicationProvider.getApplicationContext<ConnectApp>()
+    private val controller = Robolectric.buildService(ConnectVpnService::class.java).create()
+    private val service = controller.get()
+    private val networks = shadowOf(service.getSystemService(ConnectivityManager::class.java)) as Networks
+    private val queue = ConnectVpnService::class.java.getDeclaredField("queue")
+        .apply { isAccessible = true }.get(service) as ExecutorService
+    private val wifi = ShadowNetwork.newInstance(42)
+    private val caps = ShadowNetworkCapabilities.newInstance().apply {
+        shadowOf(this).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        shadowOf(this).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        shadowOf(this).addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    @Before fun offline() {
+        networks.clearAllNetworks()
+        Bridge.attempts.clear()
+        Bridge.slow = false
+        app.store.prefs.edit().clear().putString("user", "demo").putString("server", "example.invalid")
+            .putString("session", "stub").commit()
+    }
+
+    @After fun stop() {
+        controller.destroy()
+        assertTrue(queue.awaitTermination(5, TimeUnit.SECONDS))
+        assertTrue(networks.networkCallbacks.isEmpty())
+    }
+
+    private fun start(): NetworkCallback {
+        service.onStartCommand(Intent(ConnectVpnService.AUTOMATIC), 0, 1)
+        return networks.registered.poll(3, TimeUnit.SECONDS) ?: error("no startup callback")
+    }
+
+    private fun disconnect() {
+        service.onStartCommand(Intent(ConnectVpnService.DISCONNECT), 0, 2)
+        queue.submit {}.get(3, TimeUnit.SECONDS)
+        assertFalse(app.store.hasSession)
+        assertTrue(Bridge.attempts.isEmpty())
+    }
+
+    private fun restore() {
+        networks.addNetwork(wifi, ShadowNetworkInfo.newInstance(NetworkInfo.DetailedState.CONNECTED,
+            ConnectivityManager.TYPE_WIFI, 0, true, true))
+        networks.setNetworkCapabilities(wifi, caps)
+    }
+
+    @Test fun onlyValidatedPhysicalReturnWakesOnce() {
+        val callback = start()
+        restore()
+        callback.onAvailable(wifi)
+        for (missing in listOf(NetworkCapabilities.NET_CAPABILITY_INTERNET,
+            NetworkCapabilities.NET_CAPABILITY_NOT_VPN, NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+            val partial = NetworkCapabilities(caps)
+            shadowOf(partial).removeCapability(missing)
+            callback.onCapabilitiesChanged(wifi, partial)
+            assertFalse(partial.validatedPhysical())
+        }
+        val vpn = NetworkCapabilities(caps)
+        shadowOf(vpn).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+        callback.onCapabilitiesChanged(wifi, vpn)
+        assertFalse(vpn.validatedPhysical())
+        assertNull(networks.removed.poll(50, TimeUnit.MILLISECONDS))
+        repeat(20) { callback.onCapabilitiesChanged(wifi, caps) }
+        assertSame(callback, networks.removed.poll(2, TimeUnit.SECONDS))
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        disconnect()
+    }
+
+    @Test fun slowFailedEarlyResumeKeepsTheScheduledRetry() {
+        Bridge.slow = true
+        val callback = start()
+        restore()
+        callback.onCapabilitiesChanged(wifi, caps)
+        repeat(2) { assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS)) }
+        disconnect()
+    }
+
+    @Test fun registrationFailureStillAllowsRecoveryDuringSecondWait() {
+        networks.denyFirst = true
+        val callback = start()
+        restore()
+        callback.onCapabilitiesChanged(wifi, caps)
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        disconnect()
+    }
+
+    @Test fun staleReturnWhenAlreadyLostFallsBackToTimer() {
+        val callback = start()
+        callback.onCapabilitiesChanged(wifi, caps)
+        assertSame(callback, networks.removed.poll(2, TimeUnit.SECONDS))
+        assertNull(Bridge.attempts.poll(50, TimeUnit.MILLISECONDS))
+        disconnect()
+    }
+
+    @Test fun disconnectDuringWaitDropsLateReturns() {
+        val callback = start()
+        disconnect()
+        assertSame(callback, networks.removed.poll(2, TimeUnit.SECONDS))
+        callback.onCapabilitiesChanged(wifi, caps)
+        assertTrue(Bridge.attempts.isEmpty())
+    }
+
+    @Test fun manualStartAttemptsImmediatelyWithoutListening() {
+        service.onStartCommand(Intent(ConnectVpnService.CONNECT), 0, 1)
+        assertEquals(0L, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        queue.submit {}.get(3, TimeUnit.SECONDS)
+        assertTrue(networks.registered.isEmpty())
+    }
+}

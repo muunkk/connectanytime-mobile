@@ -163,13 +163,20 @@ class ConnectVpnService : VpnService() {
             if (saved != null) {
                 for (attempt in 1..4) {
                     refreshNetwork()
+                    val wait = attempt * 5_000L
+                    // With no handle even pinned DNS returns EAI_AGAIN. Save this
+                    // otherwise wasted attempt for a return during the wait. A failed
+                    // early resume still leaves the next scheduled attempt intact.
+                    val retryAt = if (attempt <= 2 && underlying == null && !manual && !manualRequested) {
+                        awaitStartupNetwork(wait) ?: continue
+                    } else null
                     val result = resume(checkNotNull(saved))
                     if (result == 0) break
                     checkNotStopping()
                     if (result == NativeBridge.SESSION_ENDED) { store.clearSession(); saved = null; refused = true; break }
                     if (manual || manualRequested) break
                     if (attempt == 4) error(getString(R.string.unreachable))
-                    pause(attempt * 5_000L)
+                    pause(retryAt?.let(stopSignal::remaining) ?: wait)
                 }
             }
             if (session == 0L) {
@@ -290,6 +297,23 @@ class ConnectVpnService : VpnService() {
     private fun pause(ms: Long) {
         stopSignal.await(ms)
         checkNotStopping()
+    }
+    private fun awaitStartupNetwork(ms: Long): Long? {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val retryAt = stopSignal.awaitNetwork(ms) { wake -> onStartupNetwork(cm, wake) }
+        checkNotStopping()
+        if (retryAt == null) return null
+        // A passive callback can be stale or refer to a secondary network. Only
+        // retry on the physical network startup would actually select.
+        val network = try {
+            physicalNetwork(cm)?.takeIf { cm.getNetworkCapabilities(it)?.validatedPhysical() == true }
+        } catch (_: RuntimeException) { null }
+        if (network == null || manualRequested || stopSignal.remaining(retryAt) == 0L) {
+            pause(stopSignal.remaining(retryAt))
+            return null
+        }
+        refreshNetwork(network)
+        return retryAt
     }
     private fun resume(saved: SavedSession): Int {
         var (result, error) = resumeWith(saved.native())
@@ -480,8 +504,8 @@ class ConnectVpnService : VpnService() {
     /** The network watch only starts once connected, so each startup attempt picks up
      *  the current physical network itself: one that came back (or went) during the
      *  retry waits would otherwise leave DNS on a stale handle. */
-    private fun refreshNetwork() {
-        underlying = physicalNetwork(getSystemService(ConnectivityManager::class.java))
+    private fun refreshNetwork(network: Network? = physicalNetwork(getSystemService(ConnectivityManager::class.java))) {
+        underlying = network
         native.setNetwork(underlying?.networkHandle ?: 0)
     }
     @Suppress("DEPRECATION")
