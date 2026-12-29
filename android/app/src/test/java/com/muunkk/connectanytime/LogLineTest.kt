@@ -10,7 +10,7 @@ class LogLineTest {
     private fun checkLine(raw: String) {
         val expected = stamp.find(raw)?.destructured?.let { (day, time, text) -> LogLine(day, time, text) }
             ?: LogLine(null, null, raw)
-        assertEquals(raw, expected, parseLogLine(raw))
+        assertEquals(raw, expected, ActivityRows(listOf(raw)).groups.single().second.single())
     }
 
     @Test fun stampShapeMatchesOriginalParser() {

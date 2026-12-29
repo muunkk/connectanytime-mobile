@@ -43,36 +43,60 @@ private fun String.hasSimpleStamp(): Boolean =
         twoDigitsAt(6) && this[8] == ':' && twoDigitsAt(9) && this[11] == ':' && twoDigitsAt(12) && this[14] == ' ' &&
         lineBreaks.none { indexOf(it, 15) >= 0 }
 
-fun parseLogLine(line: String): LogLine =
-    if (line.hasSimpleStamp()) LogLine(line.substring(0, 5), line.substring(6, 14), line.substring(15))
-    else stamp.find(line)?.destructured?.let { (day, time, text) -> LogLine(day, time, text) } ?: LogLine(null, null, line)
+/** Only the day is needed to group rows. Split the time and message when LazyColumn asks for them. */
+private class ActivityRow(val raw: String, adjacentDay: String?) {
+    private var parsed: LogLine? = null
+    val day = if (raw.hasSimpleStamp()) {
+        adjacentDay?.takeIf { raw.startsWith(it) } ?: raw.substring(0, 5)
+    } else {
+        // Unusual stamps need the original parser even to determine the day.
+        val line = stamp.find(raw)?.destructured?.let { (day, time, text) -> LogLine(day, time, text) }
+            ?: LogLine(null, null, raw)
+        parsed = line
+        line.day
+    }
 
-internal class ActivityRows(private val lines: List<String>, previous: ActivityRows? = null) {
-    // ActivityLog appends and evicts from the front. A repeated first row can give a
-    // false offset, so verify each match independently before reusing its parse.
-    private val parsed: List<LogLine>
+    @Synchronized
+    fun line(): LogLine = parsed ?: LogLine(day, raw.substring(6, 14), raw.substring(15)).also { parsed = it }
+}
+
+internal class ActivityRows(lines: List<String>, previous: ActivityRows? = null) {
+    // Match occurrences like ActivityKeys. Share the row even if neither snapshot
+    // has displayed it yet, without retaining any previous snapshot.
+    private val rows: Array<ActivityRow>
 
     init {
-        val offset = if (previous == null || lines.isEmpty()) -1 else previous.lines.indexOf(lines.first())
-        parsed = lines.mapIndexed { index, raw ->
-            val old = offset + index
-            if (previous != null && offset >= 0 && previous.lines.getOrNull(old) == raw) previous.parsed[old]
-            else parseLogLine(raw)
+        val first = lines.firstOrNull()
+        val offset = if (previous == null || first == null) -1 else previous.rows.indexOfFirst { it.raw === first }
+        var adjacentDay: String? = null
+        rows = Array(lines.size) { i ->
+            val raw = lines[i]
+            val old = if (previous != null && offset >= 0) previous.rows.getOrNull(offset + i) else null
+            val row = if (old != null && old.raw === raw) old else ActivityRow(raw, adjacentDay)
+            adjacentDay = row.day
+            row
         }
     }
 
-    val groups = groupLogLines(parsed)
-}
-
-/** Newest first, grouped by day; lines without a stamp stay with the day above them. */
-private fun groupLogLines(lines: List<LogLine>): List<Pair<String?, List<LogLine>>> {
-    val groups = mutableListOf<Pair<String?, MutableList<LogLine>>>()
-    for (line in lines.asReversed()) {
-        val day = line.day ?: groups.lastOrNull()?.first
-        if (groups.isEmpty() || groups.last().first != day) groups += day to mutableListOf()
-        groups.last().second += line
+    // Newest first. Unstamped rows stay with the day above them.
+    val groups: List<Pair<String?, List<LogLine>>> = buildList {
+        var end = rows.size
+        while (end > 0) {
+            val newest = end - 1
+            val day = rows[newest].day
+            do {
+                end--
+            } while (end > 0 && (rows[end - 1].day ?: day) == day)
+            add(day to Entries(newest, newest - end + 1))
+        }
     }
-    return groups
+
+    private inner class Entries(private val newest: Int, override val size: Int) : AbstractList<LogLine>() {
+        override fun get(index: Int): LogLine {
+            if (index !in indices) throw IndexOutOfBoundsException()
+            return rows[newest - index].line()
+        }
+    }
 }
 
 @Composable
