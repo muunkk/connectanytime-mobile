@@ -27,9 +27,16 @@ internal data class Ipv4Range(val address: Int, val prefix: Int) {
     }
 }
 
+private val directRangeEntry = "[^,\\s]+".toPattern()
+
 internal fun parseDirectRanges(text: String): List<Ipv4Range>? {
-    val entries = text.split(Regex("[,\\s]+")).filter { it.isNotEmpty() }
-    if (entries.size > 16) return null
+    // Check the limits before copying or parsing the rest of a large paste.
+    val matcher = directRangeEntry.matcher(text)
+    val entries = mutableListOf<String>()
+    while (matcher.find()) {
+        if (entries.size == 16 || matcher.end() - matcher.start() > "255.255.255.255/32".length) return null
+        entries.add(matcher.group())
+    }
     return entries.map { Ipv4Range.parse(it)?.takeIf { range -> range.prefix >= 8 } ?: return null }
 }
 

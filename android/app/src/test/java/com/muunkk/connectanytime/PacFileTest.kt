@@ -67,6 +67,16 @@ class PacFileTest {
         assertEquals(16, parseDirectRanges(List(16) { "10.0.0.0/8" }.joinToString(","))!!.size)
         assertNull(parseDirectRanges(List(17) { "10.0.0.0/8" }.joinToString(",")))
     }
+    @Test fun countsOnlyNonemptyRangesInLargePastes() {
+        val separators = ", \t\r\n".repeat(1024)
+        val entries = List(16) { "255.255.255.255/32" }
+        val input = entries.joinToString(separators, prefix = separators, postfix = separators)
+        assertEquals(emptyList<Ipv4Range>(), parseDirectRanges(separators))
+        assertEquals(entries, parseDirectRanges(input)!!.map { it.toString() })
+        assertNull(parseDirectRanges(input + "10.0.0.0/8"))
+        assertNull(parseDirectRanges("10.0.0.0/8,".repeat(32768)))
+        assertNull(parseDirectRanges("255.255.255.255/32" + "/".repeat(32768)))
+    }
     @Test fun servesOnlyThePacOriginEndpointWithoutAVpn() {
         for (method in listOf("GET", "HEAD")) {
             val http = ProxyProtocol.http(ByteArrayInputStream("$method /proxy.pac?cache=1 HTTP/1.1\r\nHost: phone\r\n\r\n".toByteArray()))
