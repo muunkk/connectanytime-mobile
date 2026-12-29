@@ -147,7 +147,9 @@ static void responses(struct openconnect_info *vpn, SSL *server)
 	buf_free(body);
 }
 
-static void interrupted(int http, int cancel)
+enum stop_at { CLOSE_NOTIFY, WANT_READ, WANT_WRITE };
+
+static void interrupted(int http, enum stop_at stop)
 {
 	struct openconnect_info *vpn = openconnect_vpninfo_new(NULL, NULL, NULL, NULL, quiet, NULL);
 	SSL *server = connect_pair(vpn);
@@ -155,11 +157,22 @@ static void interrupted(int http, int cancel)
 	struct oc_text_buf *h = buf_alloc();
 	int idle[2];
 	assert(!pipe(idle));
-	vpn->ssl_fd = idle[0];
-	send_text(server, "partial");
+	int cancel = stop != CLOSE_NOTIFY;
+	if (stop == WANT_WRITE) {
+		/* A pending TLS 1.3 key update must write before the read.
+		 * Fill the outgoing BIO to force WANT_WRITE. */
+		BIO *out = SSL_get_wbio(vpn->https_ssl);
+		char padding[1024] = {0};
+		while (BIO_write(out, padding, sizeof(padding)) > 0) {}
+		assert(BIO_should_retry(out));
+		assert(SSL_key_update(vpn->https_ssl, SSL_KEY_UPDATE_REQUESTED) == 1);
+		vpn->ssl_fd = idle[1];
+	} else {
+		/* Draining the partial record leaves WANT_READ or EOF. */
+		send_text(server, "partial");
+		vpn->ssl_fd = idle[0];
+	}
 	if (cancel) {
-		/* Once the record is drained the BIO returns WANT_READ. Only
-		 * the command pipe is readable when select runs. */
 		int fd = openconnect_setup_cmd_pipe(vpn);
 		char cmd = OC_CMD_CANCEL;
 		assert(fd >= 0 && write(fd, &cmd, 1) == 1);
@@ -168,15 +181,19 @@ static void interrupted(int http, int cancel)
 	}
 	if (http) {
 		assert(read_http_header(vpn, &next, h, 1) == (cancel ? -EINTR : -EINVAL));
-		assert(!strcmp(h->data, "partial"));
+		if (stop != WANT_WRITE)
+			assert(!strcmp(h->data, "partial"));
 	} else {
 		assert(vpn->ssl_gets(vpn, line, sizeof(line)) == (cancel ? -EINTR : 7));
-		assert(!memcmp(line, "partial", 7));
+		if (stop != WANT_WRITE)
+			assert(!memcmp(line, "partial", 7));
 		if (!cancel)
 			assert(vpn->ssl_gets(vpn, line, sizeof(line)) == -EIO);
 	}
-	if (cancel)
+	if (cancel) {
 		assert(vpn->got_cancel_cmd);
+		assert(stop == WANT_WRITE ? SSL_want_write(vpn->https_ssl) : SSL_want_read(vpn->https_ssl));
+	}
 	vpn->ssl_fd = -1;
 	close(idle[0]);
 	close(idle[1]);
@@ -198,7 +215,7 @@ int main(void)
 	SSL_free(server);
 	openconnect_vpninfo_free(vpn);
 	for (int http = 0; http <= 1; http++)
-		for (int cancel = 0; cancel <= 1; cancel++)
-			interrupted(http, cancel);
+		for (enum stop_at stop = CLOSE_NOTIFY; stop <= WANT_WRITE; stop++)
+			interrupted(http, stop);
 	puts("TLS header reads passed");
 }
