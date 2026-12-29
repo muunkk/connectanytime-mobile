@@ -1,9 +1,13 @@
 package com.muunkk.connectanytime
 
+import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.WorkManager
 import java.net.InetAddress
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -14,6 +18,14 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = ConnectApp::class, sdk = [29, 35], shadows = [TetherProxyTest.ShadowNativeBridge::class])
 class TetherProxyStateTest {
+    @After fun awaitWorkManagerStartup() {
+        // Finish background SQLite startup before Robolectric switches SDKs.
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        if (app is Configuration.Provider) {
+            WorkManager.getInstance(app).getWorkInfosByTag("startup-test").get(10, TimeUnit.SECONDS)
+        }
+    }
+
     private fun TetherProxy.field(name: String) =
         TetherProxy::class.java.getDeclaredField(name).apply { isAccessible = true }.get(this)
 
