@@ -186,11 +186,31 @@ class StartupNetworkTest {
         disconnect()
     }
 
-    @Test fun staleReturnWhenAlreadyLostFallsBackToTimer() {
+    @Test fun staleReturnsLeaveTheSameWaitOpenForRealRecovery() {
         val callback = start()
+        repeat(20) { callback.onCapabilitiesChanged(wifi, caps) }
+        assertNull(Bridge.attempts.poll(50, TimeUnit.MILLISECONDS))
+        assertTrue(networks.removed.isEmpty())
+        restore()
+        repeat(20) { callback.onCapabilitiesChanged(wifi, caps) }
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        assertSame(callback, networks.removed.poll(2, TimeUnit.SECONDS))
+        assertTrue(networks.registered.isEmpty())
+        disconnect()
+    }
+
+    @Test fun staleReturnsCannotExtendTheDeadlineOrAdvanceManualLogin() {
+        val callback = start()
+        callback.onCapabilitiesChanged(wifi, caps)
+        assertNull(Bridge.attempts.poll(50, TimeUnit.MILLISECONDS))
+        SystemClock.sleep(4800)
+        service.onStartCommand(Intent(ConnectVpnService.CONNECT), 0, 2)
+        restore()
         callback.onCapabilitiesChanged(wifi, caps)
         assertSame(callback, networks.removed.poll(2, TimeUnit.SECONDS))
         assertNull(Bridge.attempts.poll(50, TimeUnit.MILLISECONDS))
+        SystemClock.sleep(200)
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
         disconnect()
     }
 

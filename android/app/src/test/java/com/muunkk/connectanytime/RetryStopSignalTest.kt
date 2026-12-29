@@ -73,6 +73,27 @@ class RetryStopSignalTest {
         assertEquals(0L, clock.remaining(deadline))
     }
 
+    @Test(timeout = 2000) fun recoveryDuringAStaleCheckKeepsTheSameDeadline() {
+        var now = 0L
+        val clock = RetryStopSignal { now }
+        lateinit var notify: () -> Unit
+        var checks = 0
+        val end = clock.awaitNetwork(5000, ready = {
+            checks++
+            if (checks == 1) {
+                now += 4000
+                repeat(20) { notify() }
+                false
+            } else true
+        }) { wake ->
+            notify = wake
+            wake()
+            null
+        }
+        assertEquals(2, checks)
+        assertEquals(5000L, end)
+    }
+
     @Test(timeout = 2000) fun stopBeforeOrDuringRegistrationDoesNotWait() {
         signal.stop()
         assertNull(signal.awaitNetwork(30_000) { error("already stopped") })
