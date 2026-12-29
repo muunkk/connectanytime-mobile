@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.security.KeyStore
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -209,26 +210,101 @@ object CredentialFailure {
         e is IllegalArgumentException || e is org.json.JSONException
 }
 
-private fun replaceLog(file: File, snapshot: List<String>) {
+internal fun replaceLog(file: File, snapshot: List<String>) {
     // Replace atomically, so a killed process cannot leave a half-written log.
     val temp = File(file.parentFile, "activity.tmp")
-    temp.bufferedWriter().use { writer -> snapshot.joinTo(writer, "\n") }
+    temp.bufferedWriter().use { writer -> snapshot.forEach { writer.write(it); writer.write(EOL) } }
     check(temp.renameTo(file))
+}
+
+internal fun appendLog(file: File, bytes: ByteArray) = FileOutputStream(file, true).use { it.write(bytes) }
+
+private const val KEEP = 1500
+/** The file may hold older lines too, until it reaches either limit and is rewritten with only the kept ones. */
+internal const val LOG_FILE_LINES = 2 * KEEP
+internal const val LOG_FILE_BYTES = 1L shl 20
+/** Ends every line, including the last, so an append cut short can be told from a whole one. Versions that
+ *  rewrote the file on every save wrote "\n" between lines and nothing after the last. All of them read both. */
+private const val EOL = "\r\n"
+
+/** activity.txt: new lines are appended, and the whole file is replaced when that isn't safe or it's full. */
+private class LogFile(
+    private val file: File,
+    private val append: (File, ByteArray) -> Unit,
+    private val replace: (File, List<String>) -> Unit,
+) {
+    // What the file holds, or 0 bytes when only a full rewrite is safe.
+    private var count = 0
+    private var bytes = 0L
+
+    fun read(): List<String> {
+        if (!file.exists()) return emptyList()
+        val data = file.readBytes()
+        val text = String(data, Charsets.ISO_8859_1) // A character per byte, so indexes match.
+        val last = text.lastIndexOf('\n')
+        val appended = last > 0 && text[last - 1] == '\r'
+        // Anything after the last ending is then an append that was cut short.
+        val end = if (appended) last + 1 else data.size
+        // Decode only the kept lines, so a longer file doesn't take longer to open.
+        var start = 0
+        var ends = 0
+        var at = text.lastIndexOf('\n', end - 1)
+        while (at >= 0) {
+            if (++ends == KEEP + 1) start = at + 1
+            at = text.lastIndexOf('\n', at - 1)
+        }
+        if (appended && end == data.size) {
+            count = ends
+            bytes = end.toLong()
+        }
+        return data.inputStream(start, end - start).bufferedReader().readLines().takeLast(KEEP)
+    }
+
+    /** Saves [lines], the last [added] of which aren't in the file yet. [cleared]: nothing older may stay in it. */
+    fun save(lines: List<String>, added: Int, cleared: Boolean) {
+        val size = bytes
+        bytes = 0 // Until a write below succeeds.
+        if (!cleared && added <= lines.size && count + added <= LOG_FILE_LINES && size > 0 && file.length() == size) {
+            val data = lines.takeLast(added).joinToString("") { it + EOL }.toByteArray()
+            if (size + data.size <= LOG_FILE_BYTES) try {
+                append(file, data)
+                check(file.length() == size + data.size)
+                count += added
+                bytes = size + data.size
+                return
+            } catch (_: Exception) {
+                // It may have written part of a line. Replace the file.
+            }
+        }
+        try {
+            replace(file, lines)
+            count = lines.size
+            bytes = file.length()
+        } catch (_: Exception) {
+            // The next add retries the full history, including adds during this write.
+            if (cleared) {
+                File(file.parentFile, "activity.tmp").delete()
+                file.delete()
+            }
+        }
+    }
 }
 
 /** Single process, shared by the activity and service. One file write per burst. */
 class ActivityLog internal constructor(
     context: Context,
-    private val replace: (File, List<String>) -> Unit,
+    append: (File, ByteArray) -> Unit = ::appendLog,
+    replace: (File, List<String>) -> Unit = ::replaceLog,
 ) {
-    constructor(context: Context) : this(context, ::replaceLog)
-
-    private val file = File(context.filesDir, "activity.txt")
+    private val disk = LogFile(File(context.filesDir, "activity.txt"), append, replace)
     private val writes = Executors.newSingleThreadScheduledExecutor()
-    private val lines = ArrayDeque<String>(if (file.exists()) file.readLines().takeLast(1500) else emptyList())
+    private val lines = ArrayDeque<String>(disk.read())
     private val mutable = MutableStateFlow(lines.toList())
     val state = mutable.asStateFlow()
     private var pending = false
+    // Since the last snapshot for the disk.
+    private var added = 0
+    private var cleared = false
 
     // 'this' orders mutations and notifications. A collector can call flush inline,
     // so release the lines lock before publishing and never take 'this' in flush.
@@ -236,7 +312,8 @@ class ActivityLog internal constructor(
         synchronized(lines) {
             LogLines.filter(message)?.lineSequence()?.forEach {
                 lines.addLast(SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date()) + " " + it)
-                while (lines.size > 1500) lines.removeFirst()
+                added++
+                while (lines.size > KEEP) lines.removeFirst()
             } ?: return
             if (!pending) {
                 pending = true
@@ -250,16 +327,18 @@ class ActivityLog internal constructor(
     private val diskLock = Any()
     fun flush() {
         synchronized(diskLock) {
+            val fresh: Int
+            val wipe: Boolean
             val snapshot = synchronized(lines) {
                 if (!pending) return
                 pending = false
+                fresh = added
+                added = 0
+                wipe = cleared
+                cleared = false
                 lines.toList()
             }
-            try {
-                replace(file, snapshot)
-            } catch (_: Exception) {
-                // The next add retries the full history, including adds during this write.
-            }
+            disk.save(snapshot, fresh, wipe)
         }
     }
 
@@ -267,6 +346,7 @@ class ActivityLog internal constructor(
         synchronized(this) {
             synchronized(lines) {
                 lines.clear()
+                cleared = true
                 pending = true
             }
             mutable.value = emptyList()
