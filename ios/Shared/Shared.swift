@@ -2,11 +2,11 @@ import Foundation
 import Security
 
 enum AppConfig {
-    static var buildDescription: String {
+    static let buildDescription: String = {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
         return "ConnectAnytime iOS \(version) (build \(build))"
-    }
+    }()
 
     static let defaultServer = "vpn.shanghai.nyu.edu"
     static let tunnelBundleID = "com.muunkk.connectanytime.tunnel"
