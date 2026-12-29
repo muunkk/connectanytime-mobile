@@ -27,6 +27,14 @@ class RouteParsingTest {
         }
     }
 
+    @Test fun retainsDistinctRoutesWithEqualStringHashesAcrossSetGrowth() {
+        val a = "2001:db8::Aa/128"
+        val b = "2001:db8::BB/128"
+        assertEquals(a.hashCode(), b.hashCode())
+        val unique = listOf(a, b) + List(1024) { "10.${it / 256}.${it % 256}.0/24" }
+        assertEquals(unique.map(Prefix::parse), parseRoutes(unique + unique.reversed()))
+    }
+
     @Test @Config(sdk = [29, 32])
     fun legacyComplementReceivesAllEntries() {
         val raw = listOf(v6, cidr, v6, dotted, cidr)

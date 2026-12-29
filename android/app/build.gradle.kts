@@ -68,6 +68,7 @@ dependencies {
     // Compose 1.11.4: the newest stable Compose that still supports AGP 8.13 and compileSdk 36.
     // BOM 2026.08.00 and later (Compose 1.12) require AGP 9.1 and compileSdk 37.
     implementation(platform("androidx.compose:compose-bom:2026.06.01"))
+    implementation("androidx.collection:collection:1.5.0")
     implementation("androidx.activity:activity-compose:1.11.0")
     // Material 3 Expressive (MaterialExpressiveTheme, LoadingIndicator, MaterialShapes,
     // ButtonShapes, SegmentedListItem, flexible app bars) is not in material3 1.4.0, which

@@ -11,6 +11,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.content.ComponentName
+import androidx.collection.MutableScatterSet
 import java.net.InetAddress
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -20,7 +21,7 @@ import java.util.concurrent.TimeUnit
 // Keep the first exact spelling per list. Exclusions must still override inclusions.
 internal fun parseRoutes(raw: List<String>): List<Prefix> {
     if (Build.VERSION.SDK_INT < 33 || raw.size < 2) return raw.map(Prefix::parse)
-    val seen = HashSet<String>()
+    val seen = MutableScatterSet<String>()
     return raw.mapNotNull { if (seen.add(it)) Prefix.parse(it) else null }
 }
 
