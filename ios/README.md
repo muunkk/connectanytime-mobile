@@ -142,6 +142,15 @@ the patch above, and `Vendor/tests/bridge-session-test.c` runs the extension's o
 current one, including a rejoin from what had been saved while a reconnect was still
 waiting for the server. Both then have to fail against OpenConnect without the patch.
 
+```sh
+scripts/test-startup-retry.sh
+```
+
+This one also runs on the Mac and needs only Xcode. It runs the extension's own
+`PacketTunnelProvider.swift` with stand-ins for iOS, the network and OpenConnect, and
+checks when an automatic start tries again while the network is down: right away when it
+comes back, and otherwise 5, 10 and 15 seconds apart.
+
 A VPN can't run in the Simulator, but the whole app builds for it once the libraries
 exist for it too (Apple silicon Macs only):
 
