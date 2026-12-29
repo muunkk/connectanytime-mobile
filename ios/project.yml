@@ -123,6 +123,7 @@ targets:
       - Tunnel/SplitRoute.swift
       - Tunnel/RefusedStarts.swift
       - Tunnel/SavedSession.swift
+      - App/VPNConfiguration.swift
       - Shared/Shared.swift
     settings:
       base:
