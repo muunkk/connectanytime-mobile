@@ -397,17 +397,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         defer { timer.cancel() }
         let result = ocb_resume(s, saved.url, cookie, saved.dnsName, saved.ip, &err, err.count)
         // Given up on meanwhile (see resumeEarly): `session` may already be the next one.
+        // Let go of it in the same step, and free only `s`: never whatever is there by then.
         let current = sessionLock.withLock {
-            if session == s { _resumeToken = nil }
-            return session == s
+            guard session == s else { return false }
+            _resumeToken = nil
+            if result != 0 { session = nil }
+            return true
         }
-        guard current else {
-            ocb_free(s)
-            return (nil, -1, false)
-        }
-        if result == 0 { return (s, 0, false) }
-        freeSession()
-        return (nil, result, true)
+        if current, result == 0 { return (s, 0, false) }
+        ocb_free(s)
+        return (nil, current ? result : -1, current)
     }
 
     /// A rejoin made before its scheduled time. Both under sessionLock.

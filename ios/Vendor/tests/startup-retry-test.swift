@@ -164,6 +164,7 @@ let cases: [(String, () -> Void)] = [
         s.stop(); nothingLeft()
     }),
     ("early-attempt-succeeds-at-the-deadline", { succeeds(at: 5) }),
+    ("early-attempt-fails-at-the-deadline", { fails(at: 5) }),
     ("stuck-lookups-dont-pile-up", {
         Bridge.onResume = { _ in [1, 6, 16].contains(Int(Bridge.time)) ? .hangsInDNS(40) : .unreachable }
         let s = Start()
@@ -286,6 +287,22 @@ func succeeds(at t: Double) {
     s.stop(); nothingLeft()
 }
 
+/// An early attempt that fails just as the scheduled one starts: it frees its own client,
+/// not the scheduled one's, which is still connecting.
+func fails(at t: Double) {
+    Bridge.onResume = { i in
+        if i == 1 { Thread.sleep(forTimeInterval: max(0, t - Bridge.time)); return .unreachable }
+        return i == 0 ? .unreachable : .succeeds(after: 0.2)
+    }
+    let s = Start()
+    at(1, back)
+    check(s.wait(8) && s.error == nil && s.finished! < 5.9, "connected on time (\(times))")
+    Thread.sleep(forTimeInterval: 0.2)
+    let left = Bridge.lock.withLock { Bridge.alive }.compactMap(Bridge.client)
+    check(left.count == 1 && left.allSatisfy { $0.stopped == nil }, "the scheduled attempt's client is still there")
+    s.stop(); nothingLeft()
+}
+
 func returns(_ t: Double) {
     let s = Start()
     at(t, back)
@@ -304,7 +321,8 @@ case "bench": // bench <seconds>: ms from the network's return to the next attem
     at(Double(args[2])!, back)
     _ = s.wait(40)
     print(String(format: "%.3f", (attempts.last { $0.at >= usable }!.at - usable) * 1000))
-case "edge": succeeds(at: 5 + Double(args[2])! / 1000); print("attempts \(attempts.count)"); exit(failures == 0 ? 0 : 1)
+case "edge", "edge-fails": // ms around the deadline
+    (args[1] == "edge" ? succeeds : fails)(5 + Double(args[2])! / 1000); print("attempts \(attempts.count)"); exit(failures == 0 ? 0 : 1)
 case "random": // random <seed>: a start under random path events, as one line to compare
     var seed = UInt64(args[2])! &* 0x9E3779B97F4A7C15 | 1
     func r(_ n: Int) -> Int { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return Int(seed % UInt64(n)) }
@@ -330,6 +348,6 @@ case let name?:
     guard let c = cases.first(where: { $0.0 == name }) else { print("no such case: \(name)"); exit(2) }
     c.1()
     exit(failures == 0 ? 0 : 1)
-default: print("usage: startup-retry-test list | <case> | bench <seconds> | edge <ms> | random <seed>"); exit(2)
+default: print("usage: startup-retry-test list | <case> | bench <seconds> | edge[-fails] <ms> | random <seed>"); exit(2)
 }
 exit(0)
