@@ -142,6 +142,29 @@ class LogicTest {
             checkComplement((prefixes(5) + bases).shuffled(random), prefixes(20).shuffled(random))
         }
     }
+    @Test fun largeComplementsMatchSequentialSubtractionInOrder() {
+        val random = Random(81)
+        fun route(i: Int, bits: Int): Prefix {
+            val width = if (i % 2 == 0) 32 else 128
+            // Both families share keys. Leave host bits set even on the shortest routes.
+            val address = BigInteger.valueOf((i / 2).toLong()).shiftLeft(width - 15)
+            return Prefix(address.or(BigInteger(width - 15, random)), bits, width)
+        }
+        for (size in listOf(127, 128, 257)) {
+            val includes = List(size) { route(it, 15 + random.nextInt(4)) }
+            val excludes = List(size) { route(it + size / 2, 16 + random.nextInt(4)) }
+            checkComplement(includes + includes.first(), excludes + excludes.last())
+            checkComplement(includes, excludes + route(size / 2, 13))
+        }
+    }
+
+    @Test fun largeSingleBucketStillChecksEachExclusion() {
+        val includes = List(128) { Prefix.parse("10.0.0.$it/32") }
+        val first = Prefix.parse("10.0.0.128/25")
+        val excludes = List(127) { first } + Prefix.parse("10.0.0.127/32")
+        checkComplement(includes + Prefix.parse("10.0.0.0/24"), excludes)
+    }
+
     @Test fun redundantExclusionsPreserveLaterFamiliesAndOverlappingIncludes() {
         val includes = listOf("10.0.0.0/24", "10.0.0.128/25", "fd00::/124", "10.0.0.0/25").map(Prefix::parse)
         val hosts = listOf("10.0.0.200/32", "fd00::f/128", "10.0.0.65/32").map(Prefix::parse)
