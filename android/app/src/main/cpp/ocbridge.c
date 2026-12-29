@@ -68,11 +68,15 @@ static void log_server_limits(ocb_session *s) {
     static const char *limits[] = { "X-CSTP-Lease-Duration", "X-CSTP-Session-Timeout",
         "X-CSTP-Session-Timeout-Remaining", "X-CSTP-Idle-Timeout",
         "X-CSTP-Disconnected-Timeout", "X-CSTP-Session-Timeout-Alert-Interval", NULL };
+    static const char split[] = "X-CSTP-Split-";
     if (openconnect_get_ip_info(s->vpn, &ip, &opts, NULL)) return;
-    for (; opts; opts = opts->next)
-        for (int i = 0; opts->option && opts->value && limits[i]; i++)
+    for (; opts; opts = opts->next) {
+        // OpenConnect keeps one option per split route. None can be a session limit.
+        if (!opts->option || !opts->value || !strncmp(opts->option, split, sizeof split - 1)) continue;
+        for (int i = 0; limits[i]; i++)
             if (!strcasecmp(opts->option, limits[i]))
                 logf_(s, PRG_INFO, "Server limit %s: %s", opts->option + 7, opts->value);
+    }
 }
 
 static int validate_cert_cb(void *priv, const char *reason) {
@@ -205,7 +209,12 @@ static char *join_routes(struct oc_split_include *list) {
     for (struct oc_split_include *r = list; r; r = r->next) len += strlen(r->route) + 1;
     if (!len) return NULL;
     char *out = calloc(1, len + 1), *p = out;
-    for (struct oc_split_include *r = list; r; r = r->next) p += sprintf(p, "%s\n", r->route);
+    if (!out) return NULL;
+    for (struct oc_split_include *r = list; r; r = r->next) {
+        p = stpcpy(p, r->route);
+        *p++ = '\n';
+    }
+    *p = '\0';
     return out;
 }
 
@@ -224,6 +233,12 @@ int ocb_get_config(ocb_session *s, ocb_config *out) {
     out->split_includes = join_routes(ip->split_includes);
     out->split_excludes = join_routes(ip->split_excludes);
     out->split_dns = join_routes(ip->split_dns);
+    // A failed copy mustn't turn a split tunnel into a full tunnel.
+    if ((ip->split_includes && !out->split_includes) || (ip->split_excludes && !out->split_excludes) ||
+        (ip->split_dns && !out->split_dns)) {
+        ocb_config_free(out);
+        return -1;
+    }
     out->mtu = ip->mtu;
     out->key = config_key(out);
     return 0;
@@ -233,11 +248,19 @@ int ocb_get_config(ocb_session *s, ocb_config *out) {
 static char *config_key(const ocb_config *c) {
     const char *parts[] = { c->addr, c->netmask, c->addr6, c->dns[0], c->dns[1], c->dns[2],
                             c->domain, c->gateway, c->split_includes, c->split_excludes, c->split_dns };
-    size_t n = sizeof parts / sizeof *parts, len = 16;
-    for (size_t i = 0; i < n; i++) len += (parts[i] ? strlen(parts[i]) : 0) + 1;
+    enum { n = sizeof parts / sizeof *parts };
+    size_t sizes[n], len = 16;
+    for (size_t i = 0; i < n; i++) {
+        sizes[i] = parts[i] ? strlen(parts[i]) : 0;
+        len += sizes[i] + 1;
+    }
     char *key = calloc(1, len), *p = key;
     if (!key) return NULL;
-    for (size_t i = 0; i < n; i++) p += sprintf(p, "%s|", parts[i] ? parts[i] : "");
+    for (size_t i = 0; i < n; i++) {
+        if (sizes[i]) memcpy(p, parts[i], sizes[i]);
+        p += sizes[i];
+        *p++ = '|';
+    }
     sprintf(p, "%d", c->mtu);
     return key;
 }
