@@ -26,25 +26,77 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 
 /** One activity line, split into the "MM-dd HH:mm:ss" stamp ActivityLog writes and its text. */
 data class LogLine(val day: String?, val time: String?, val text: String)
 
 private val stamp = Regex("""^(\d\d-\d\d) (\d\d:\d\d:\d\d) (.*)$""")
 
-fun parseLogLine(line: String): LogLine =
-    stamp.find(line)?.destructured?.let { (day, time, text) -> LogLine(day, time, text) } ?: LogLine(null, null, line)
+private val lineBreaks = charArrayOf('\n', '\r', '\u000B', '\u000C', '\u0085', '\u2028', '\u2029')
 
-/** Newest first, grouped by day; lines without a stamp stay with the day above them. */
-fun groupLogLines(lines: List<String>): List<Pair<String?, List<LogLine>>> {
-    val groups = mutableListOf<Pair<String?, MutableList<LogLine>>>()
-    for (raw in lines.asReversed()) {
-        val line = parseLogLine(raw)
-        val day = line.day ?: groups.lastOrNull()?.first
-        if (groups.isEmpty() || groups.last().first != day) groups += day to mutableListOf()
-        groups.last().second += line
+private fun String.twoDigitsAt(i: Int) = this[i] in '0'..'9' && this[i + 1] in '0'..'9'
+
+// Leave Unicode digits and line endings (including a final newline) to the platform regex.
+private fun String.hasSimpleStamp(): Boolean =
+    length >= 15 && twoDigitsAt(0) && this[2] == '-' && twoDigitsAt(3) && this[5] == ' ' &&
+        twoDigitsAt(6) && this[8] == ':' && twoDigitsAt(9) && this[11] == ':' && twoDigitsAt(12) && this[14] == ' ' &&
+        lineBreaks.none { indexOf(it, 15) >= 0 }
+
+/** Only the day is needed to group rows. Split the time and message when LazyColumn asks for them. */
+private class ActivityRow(val raw: String, adjacentDay: String?) {
+    private var parsed: LogLine? = null
+    val day = if (raw.hasSimpleStamp()) {
+        adjacentDay?.takeIf { raw.startsWith(it) } ?: raw.substring(0, 5)
+    } else {
+        // Unusual stamps need the original parser even to determine the day.
+        val line = stamp.find(raw)?.destructured?.let { (day, time, text) -> LogLine(day, time, text) }
+            ?: LogLine(null, null, raw)
+        parsed = line
+        line.day
     }
-    return groups
+
+    @Synchronized
+    fun line(): LogLine = parsed ?: LogLine(day, raw.substring(6, 14), raw.substring(15)).also { parsed = it }
+}
+
+internal class ActivityRows(lines: List<String>, previous: ActivityRows? = null) {
+    // Match occurrences like ActivityKeys. Share the row even if neither snapshot
+    // has displayed it yet, without retaining any previous snapshot.
+    private val rows: Array<ActivityRow>
+
+    init {
+        val first = lines.firstOrNull()
+        val offset = if (previous == null || first == null) -1 else previous.rows.indexOfFirst { it.raw === first }
+        var adjacentDay: String? = null
+        rows = Array(lines.size) { i ->
+            val raw = lines[i]
+            val old = if (previous != null && offset >= 0) previous.rows.getOrNull(offset + i) else null
+            val row = if (old != null && old.raw === raw) old else ActivityRow(raw, adjacentDay)
+            adjacentDay = row.day
+            row
+        }
+    }
+
+    // Newest first. Unstamped rows stay with the day above them.
+    val groups: List<Pair<String?, List<LogLine>>> = buildList {
+        var end = rows.size
+        while (end > 0) {
+            val newest = end - 1
+            val day = rows[newest].day
+            do {
+                end--
+            } while (end > 0 && (rows[end - 1].day ?: day) == day)
+            add(day to Entries(newest, newest - end + 1))
+        }
+    }
+
+    private inner class Entries(private val newest: Int, override val size: Int) : AbstractList<LogLine>() {
+        override fun get(index: Int): LogLine {
+            if (index !in indices) throw IndexOutOfBoundsException()
+            return rows[newest - index].line()
+        }
+    }
 }
 
 @Composable
@@ -71,7 +123,11 @@ private fun dayLabel(day: String?): String {
 fun ActivityScreen(log: ActivityLog, onBack: () -> Unit, onShare: (List<String>) -> Unit) {
     val lines by log.state.collectAsStateWithLifecycle()
     var confirmClear by rememberSaveable { mutableStateOf(false) }
-    val groups = remember(lines) { groupLogLines(lines) }
+    // Only publish a snapshot after composition succeeds. Older groups stay immutable.
+    val previous = remember(log) { AtomicReference<ActivityRows>() }
+    val rows = remember(log, lines) { ActivityRows(lines, previous.get()) }
+    SideEffect { previous.set(rows) }
+    val groups = rows.groups
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(modifier = Modifier.nestedScroll(scroll.nestedScrollConnection), topBar = {
         MediumFlexibleTopAppBar(

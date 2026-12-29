@@ -122,6 +122,9 @@ class ScreensTest {
         compose.onNodeWithText("Latest event").assertExists()
         compose.onNodeWithText("Today").assertExists()
         compose.onNodeWithText("2 lines").assertExists()
+        app.log.add("Live event")
+        compose.onNodeWithText("Live event").assertExists()
+        compose.onNodeWithText("3 lines").assertExists()
         compose.onNodeWithContentDescription("Clear activity").performClick()
         compose.onNodeWithText("Clear activity?").assertExists()
         compose.onNodeWithText("Cancel").performClick()
@@ -135,7 +138,7 @@ class ScreensTest {
     @Test fun activityIsNewestFirst() {
         // A line without a stamp (older log files) stays under the newer day shown above it.
         val lines = listOf("11-11 23:59:00 Old", "no stamp", "11-12 08:00:00 New")
-        val groups = groupLogLines(lines)
+        val groups = ActivityRows(lines).groups
         assertEquals(listOf("11-12", "11-11"), groups.map { it.first })
         assertEquals(listOf("New", "no stamp"), groups[0].second.map { it.text })
         assertEquals("08:00:00", groups[0].second[0].time)
