@@ -52,3 +52,6 @@ must_fail bridge_test unpatched -DWITHOUT_STRAP_PATCH
 
 echo
 echo "OK: both pass with the patch and fail without it"
+
+run_test patched ../../shared/dns-cancel-test.c -Werror -Wno-deprecated-declarations \
+  -framework Security -framework CoreFoundation

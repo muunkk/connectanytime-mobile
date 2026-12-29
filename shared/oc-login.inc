@@ -2,6 +2,8 @@
 // its own ocb_session and certificate verifier before creating the client.
 enum { LOGIN_IDLE, LOGIN_SENDING_SECRETS, LOGIN_TIMED_OUT, LOGIN_CANCELLED };
 
+#include "oc-dns.inc"
+
 static pthread_once_t ssl_once = PTHREAD_ONCE_INIT;
 static void init_ssl(void) {
     // A reset socket must return EPIPE, not kill the VPN process.
@@ -134,6 +136,11 @@ static int login_and_connect(ocb_session *s, char *err, size_t errlen) {
 static void send_command(ocb_session *s, char command) {
     if (!s || s->cmd_fd < 0) return;
     while (write(s->cmd_fd, &command, 1) < 0 && errno == EINTR) {}
+    if (command == OC_CMD_CANCEL || command == OC_CMD_DETACH) {
+        pthread_mutex_lock(&dns_lock);
+        pthread_cond_broadcast(&dns_changed);
+        pthread_mutex_unlock(&dns_lock);
+    }
 }
 
 void ocb_reconnect(ocb_session *s) {
@@ -190,7 +197,13 @@ static int pinned_getaddrinfo(void *priv, const char *node, const char *service,
     struct addrinfo *pinned = NULL, *normal = NULL;
     if (physical_getaddrinfo(priv, s->pin_ip, service, hints, &pinned) || !pinned)
         return physical_getaddrinfo(priv, node, service, hints, res);
-    if (physical_getaddrinfo(priv, node, service, hints, &normal) || !normal) {
+    int rc = physical_getaddrinfo(priv, node, service, hints, &normal);
+    if (rc == OC_GAI_CANCELLED) {
+        freeaddrinfo(pinned);
+        *res = NULL;
+        return rc;
+    }
+    if (rc || !normal) {
         *res = pinned;
         return 0;
     }

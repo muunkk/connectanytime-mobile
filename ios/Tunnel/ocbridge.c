@@ -52,9 +52,11 @@ static char *dup_or_null(const char *v);
 static void wipe_free(char *p);
 
 static void log_server_limits(ocb_session *s);
-static int physical_getaddrinfo(void *priv, const char *node, const char *service,
-                                const struct addrinfo *hints, struct addrinfo **res) {
-    (void)priv;
+static uint64_t current_network(void) { return 0; } // iOS selects the network.
+
+static int lookup_on_network(uint64_t network, const char *node, const char *service,
+                             const struct addrinfo *hints, struct addrinfo **res) {
+    (void)network;
     return getaddrinfo(node, service, hints, res);
 }
 
@@ -147,6 +149,7 @@ ocb_session *ocb_new(const char *server, const char *user, const char *password,
     s->ctx = ctx;
     s->vpn = openconnect_vpninfo_new(NULL, validate_cert_cb, NULL, auth_form_cb, progress_cb, s);
     if (!s->vpn) { ocb_free(s); return NULL; }
+    openconnect_override_getaddrinfo(s->vpn, physical_getaddrinfo);
     openconnect_set_loglevel(s->vpn, PRG_INFO);
     openconnect_set_reported_os(s->vpn, "apple-ios");
     openconnect_set_reconnected_handler(s->vpn, reconnected_cb);
