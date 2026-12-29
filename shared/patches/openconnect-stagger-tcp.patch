@@ -1,0 +1,228 @@
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -493,1 +493,2 @@
+-	char *unique_hostname; /* This is the IP address of the actual host
++	int initial_login;
++	char *unique_hostname; /* This is the IP address of the actual host
+--- a/library.c
++++ b/library.c
+@@ -526,1 +526,5 @@
+-	return vpninfo->proto->obtain_cookie(vpninfo);
++	/* Only the first HTTPS dial of a fresh login may overlap TCP connects. */
++	vpninfo->initial_login = 1;
++	int result = vpninfo->proto->obtain_cookie(vpninfo);
++	vpninfo->initial_login = 0;
++	return result;
+--- a/ssl.c
++++ b/ssl.c
+@@ -54,2 +54,3 @@
+-
+-/* OSX < 1.6 doesn't have AI_NUMERICSERV */
++#include <poll.h>
++
++/* OSX < 1.6 doesn't have AI_NUMERICSERV */
+@@ -84,2 +85,2 @@
+-static int cancellable_connect(struct openconnect_info *vpninfo, int sockfd,
+-			       const struct sockaddr *addr, socklen_t addrlen)
++static int start_connect(struct openconnect_info *vpninfo, int sockfd,
++			 const struct sockaddr *addr, socklen_t addrlen)
+@@ -87,6 +88,0 @@
+-	struct sockaddr_storage peer;
+-	socklen_t peerlen = sizeof(peer);
+-	fd_set wr_set, rd_set, ex_set;
+-	int maxfd = sockfd;
+-	int err;
+-
+@@ -107,2 +102,16 @@
+-
+-	do {
++
++	return 0;
++}
++
++static int connect_result(int sockfd);
++
++static int cancellable_connect(struct openconnect_info *vpninfo, int sockfd,
++			       const struct sockaddr *addr, socklen_t addrlen)
++{
++	fd_set wr_set, rd_set, ex_set;
++	int maxfd = sockfd;
++	int err = start_connect(vpninfo, sockfd, addr, addrlen);
++	if (err)
++		return err;
++
++	do {
+@@ -130,2 +139,11 @@
+-
+-	/* Check whether connect() succeeded or failed by using
++
++	return connect_result(sockfd);
++}
++
++static int connect_result(int sockfd)
++{
++	struct sockaddr_storage peer;
++	socklen_t peerlen = sizeof(peer);
++	int err;
++
++	/* Check whether connect() succeeded or failed by using
+@@ -265,1 +283,118 @@
+-int connect_https_socket(struct openconnect_info *vpninfo)
++/* The bridges install a pin only on rejoin, which skips obtain_cookie.
++ * Keep the resolver's order for all other lists and all later requests. */
++static int direct_pair(struct openconnect_info *vpninfo, struct addrinfo *a)
++{
++	struct addrinfo *b = a ? a->ai_next : NULL;
++
++	return b && !b->ai_next && !vpninfo->proxy && !vpninfo->proxy_type &&
++		!vpninfo->peer_addr && !vpninfo->unique_hostname &&
++		!vpninfo->cookie && !vpninfo->cookies &&
++		a->ai_socktype == SOCK_STREAM && b->ai_socktype == SOCK_STREAM &&
++		(!a->ai_protocol || a->ai_protocol == IPPROTO_TCP) &&
++		(!b->ai_protocol || b->ai_protocol == IPPROTO_TCP) &&
++		string_is_hostname(vpninfo->hostname) &&
++		((a->ai_family == AF_INET && b->ai_family == AF_INET6) ||
++		 (a->ai_family == AF_INET6 && b->ai_family == AF_INET));
++}
++
++static int open_address(struct openconnect_info *vpninfo, struct addrinfo *ai)
++{
++	int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
++	if (fd >= 0) {
++		set_fd_cloexec(fd);
++		set_tcp_nodelay(vpninfo, fd);
++	}
++	return fd;
++}
++
++static void failed_address(struct openconnect_info *vpninfo, struct pollfd *p,
++			   struct addrinfo *ai, int err)
++{
++	char host[80];
++	if (!getnameinfo(ai->ai_addr, ai->ai_addrlen, host, sizeof(host), NULL, 0, NI_NUMERICHOST))
++		vpn_progress(vpninfo, PRG_INFO, _("Failed to connect to %s%s%s:%d: %s\n"),
++			     ai->ai_family == AF_INET6 ? "[" : "", host,
++			     ai->ai_family == AF_INET6 ? "]" : "", vpninfo->port, strerror(-err));
++	closesocket(p->fd);
++	p->fd = -1;
++}
++
++static int64_t monotonic_ms(void)
++{
++	struct timespec now = { 0 };
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++/* Stagger only TCP. Keep the first socket alive until either succeeds.
++ * Return one socket and its address to the usual peer and TLS setup. */
++static int connect_pair(struct openconnect_info *vpninfo, struct addrinfo **winner)
++{
++	struct addrinfo *addr[] = { *winner, (*winner)->ai_next };
++	struct pollfd p[] = { { -1, POLLOUT, 0 }, { -1, POLLOUT, 0 },
++			       { vpninfo->cmd_fd, POLLIN, 0 } };
++	int next = 0, result = -EINVAL;
++	int64_t due = 0;
++
++	/* A zero timeout also checks for a queued stop before each launch.
++	 * Recompute from the same deadline after signals or stats requests. */
++	while (!vpninfo->got_cancel_cmd && !vpninfo->got_pause_cmd) {
++		int wait = -1;
++		if (next < 2) {
++			int64_t left = due - monotonic_ms();
++			wait = p[0].fd < 0 || left <= 0 ? 0 : (int)left;
++		} else if (p[0].fd < 0 && p[1].fd < 0) {
++			break;
++		}
++
++		int n = poll(p, 3, wait);
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			vpn_perror(vpninfo, _("Failed poll() for socket connect"));
++			break;
++		}
++		if (p[2].revents & POLLIN) {
++			poll_cmd_fd(vpninfo, 0);
++			continue;
++		}
++		if (p[2].revents)
++			break;
++		if (!n && next < 2) {
++			int i = next++;
++			p[i].fd = open_address(vpninfo, addr[i]);
++			if (p[i].fd >= 0) {
++				int err = start_connect(vpninfo, p[i].fd, addr[i]->ai_addr,
++							addr[i]->ai_addrlen);
++				if (err)
++					failed_address(vpninfo, &p[i], addr[i], err);
++			}
++			if (!i)
++				due = monotonic_ms() + 250;
++			continue;
++		}
++		for (int i = 0; i < 2; i++) {
++			if (p[i].fd < 0 || !p[i].revents)
++				continue;
++			int err = connect_result(p[i].fd);
++			if (!err) {
++				result = p[i].fd;
++				p[i].fd = -1;
++				*winner = addr[i];
++				goto done;
++			}
++			failed_address(vpninfo, &p[i], addr[i], err);
++		}
++	}
++	if (vpninfo->got_cancel_cmd || vpninfo->got_pause_cmd) {
++		vpn_progress(vpninfo, PRG_ERR, _("Socket connect cancelled\n"));
++		result = -EINTR;
++	}
++ done:
++	for (int i = 0; i < 2; i++)
++		if (p[i].fd >= 0)
++			closesocket(p[i].fd);
++	return result;
++}
++
++int connect_https_socket(struct openconnect_info *vpninfo)
+@@ -269,2 +404,5 @@
+-
+-	/* A phone changes networks, and an address from one (e.g. a NAT64-translated
++	int initial = vpninfo->initial_login;
++
++	vpninfo->initial_login = 0;
++
++	/* A phone changes networks, and an address from one (e.g. a NAT64-translated
+@@ -448,1 +586,12 @@
+-		for (rp = result; rp ; rp = rp->ai_next) {
++		rp = result;
++		if (initial && direct_pair(vpninfo, result)) {
++			ssl_sock = connect_pair(vpninfo, &rp);
++			if (ssl_sock == -EINTR) {
++				freeaddrinfo(result);
++				goto out;
++			}
++			if (ssl_sock < 0)
++				rp = NULL; /* Both addresses exhausted. */
++		}
++
++		for (; rp ; rp = rp->ai_next) {
+@@ -453,1 +602,1 @@
+-					 sizeof(host), NULL, 0, NI_NUMERICHOST))
++					 sizeof(host), NULL, 0, NI_NUMERICHOST) && ssl_sock < 0)
+@@ -462,7 +611,7 @@
+-			ssl_sock = socket(rp->ai_family, rp->ai_socktype,
+-					  rp->ai_protocol);
+-			if (ssl_sock < 0)
+-				continue;
+-			set_fd_cloexec(ssl_sock);
+-			set_tcp_nodelay(vpninfo, ssl_sock);
+-			err = cancellable_connect(vpninfo, ssl_sock, rp->ai_addr, rp->ai_addrlen);
++			err = 0;
++			if (ssl_sock < 0) {
++				ssl_sock = open_address(vpninfo, rp);
++				if (ssl_sock < 0)
++					continue;
++				err = cancellable_connect(vpninfo, ssl_sock, rp->ai_addr, rp->ai_addrlen);
++			}
