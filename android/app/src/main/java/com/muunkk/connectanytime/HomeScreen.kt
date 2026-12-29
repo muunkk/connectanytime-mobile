@@ -205,6 +205,9 @@ private fun polygonFor(phase: Phase): RoundedPolygon = when (phase) {
     Phase.Failed -> MaterialShapes.SoftBurst
 }
 
+// Reuse the idle geometry across home screen visits. Each outline still gets its own path.
+private val idleBadgeMorph by lazy { polygonFor(Phase.Idle).let { Morph(it, it) } }
+
 /** A RoundedPolygon morph drawn at [progress], scaled and centred like MaterialShapes.toShape. */
 private class MorphShape(private val morph: Morph, private val progress: Float) : Shape {
         override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
@@ -236,7 +239,9 @@ private fun StatusBadge(phase: Phase, look: Look) {
         from = to; to = target
         if (reduced) progress.snapTo(1f) else { progress.snapTo(0f); progress.animateTo(1f, spring) }
     }
-    val morph = remember(from, to) { Morph(from, to) }
+    val morph = remember(from, to) {
+        if (phase == Phase.Idle && from === target && to === target) idleBadgeMorph else Morph(from, to)
+    }
     val badge by animateColorAsState(look.badge, MaterialTheme.motionScheme.defaultEffectsSpec(), label = "badge")
     Box(Modifier.size(size).testTag("badge").background(badge, MorphShape(morph, progress.value)), contentAlignment = Alignment.Center) {
         Icon(painterResource(when (phase) {
