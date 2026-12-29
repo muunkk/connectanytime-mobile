@@ -22,6 +22,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 
 /**
@@ -36,7 +37,7 @@ import kotlinx.coroutines.delay
 @Composable
 internal fun ShareSection(store: Store) {
     val context = LocalContext.current
-    val share by ConnectApp.tetherShare.collectAsState()
+    val share by ConnectApp.tetherShare.collectAsStateWithLifecycle()
     // The status card and the widget change these too.
     val usbOn = rememberShares(store, TetherLink.Usb)
     val hotspotOn = rememberShares(store, TetherLink.Hotspot)
