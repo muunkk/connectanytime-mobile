@@ -234,6 +234,43 @@ class ProxyProtocolTest {
         }
         assertThrows(ProxyFailure::class.java) { connectViaVpn(noDns, ProxyTarget("example.org", 80)) {} }
     }
+    @Test fun openSessionRetriesEvenWhenTheFailedSocketIsClosed() {
+        val answers = listOf("192.0.2.1", "192.0.2.2", "192.0.2.3").map(InetAddress::getByName)
+        val attempts = mutableListOf<InetAddress>()
+        val registered = mutableListOf<Socket>()
+        val vpn = object : ProxyNetwork {
+            override fun resolve(host: String) = answers
+            override fun connect(address: InetAddress, port: Int, register: (Socket) -> Unit): Socket {
+                attempts.add(address)
+                val socket = Socket().also(register)
+                if (address == answers.last()) return socket
+                socket.close()
+                if (address == answers.first()) throw java.net.SocketException("Socket closed")
+                throw ProxyFailure(2)
+            }
+        }
+        connectViaVpn(vpn, ProxyTarget("test.invalid", 443), isClosed = { false }) { registered.add(it) }.use {
+            assertEquals(answers, attempts)
+            assertEquals(answers.size, registered.size)
+            assertTrue(registered.take(2).all { it.isClosed })
+            assertSame(registered.last(), it)
+            assertFalse(it.isClosed)
+        }
+    }
+    @Test fun cancellationAfterResolutionSkipsEvenTheFirstDestinationCheck() {
+        var closed = false
+        val vpn = object : ProxyNetwork {
+            override fun resolve(host: String): List<InetAddress> {
+                closed = true
+                return listOf(InetAddress.getLoopbackAddress())
+            }
+            override fun connect(address: InetAddress, port: Int, register: (Socket) -> Unit): Socket = error("closed")
+        }
+        // A live session would reject loopback with code 2.
+        assertEquals(1, assertThrows(ProxyFailure::class.java) {
+            connectViaVpn(vpn, ProxyTarget("test.invalid", 443), isClosed = { closed }) {}
+        }.socksCode)
+    }
     @Test fun loopbackNetworkSeamPreservesHalfClose() {
         ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
             val executor = Executors.newSingleThreadExecutor()
