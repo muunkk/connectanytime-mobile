@@ -19,12 +19,19 @@ internal interface ProxyNetwork {
     fun connect(address: InetAddress, port: Int, register: (Socket) -> Unit): Socket
 }
 /** No default network, default resolver, or unbound connect exists on this path. */
-internal fun connectViaVpn(network: ProxyNetwork?, target: ProxyTarget, register: (Socket) -> Unit): Socket {
+internal fun connectViaVpn(
+    network: ProxyNetwork?,
+    target: ProxyTarget,
+    isClosed: () -> Boolean = { false },
+    register: (Socket) -> Unit
+): Socket {
     val vpn = network ?: throw ProxyFailure()
     val addresses = try { vpn.resolve(target.host) } catch (e: UnknownHostException) { throw ProxyFailure(4) }
     if (addresses.isEmpty()) throw ProxyFailure(4)
     var failure: IOException = ProxyFailure()
     for (address in addresses) {
+        // Closing an in-flight socket also throws IOException. Only a live session can retry.
+        if (isClosed()) break
         if (!allowedDestination(address, phoneOwnsAddress(address))) throw ProxyFailure(2)
         try { return vpn.connect(address, target.port, register) } catch (e: IOException) { failure = e }
     }

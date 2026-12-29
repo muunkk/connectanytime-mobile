@@ -226,6 +226,76 @@ class TetherProxyTest {
         assertEquals("192.168.68.0/22", store.directRanges.single().toString())
         store.prefs.edit().remove("proxySetup").remove("directRanges").commit()
     }
+    @Test fun disconnectStopsAddressFallbackAndClosesLateSockets() {
+        val app = ApplicationProvider.getApplicationContext<ConnectApp>()
+        app.store.shareWithTether = true
+        val address = java.net.InetAddress.getByName("127.0.0.1")
+        val binding = TetherProxy.Binding("usb0", TetherLink.Usb, address, 24)
+        val service = Robolectric.buildService(ConnectVpnService::class.java).get()
+        val proxy = TetherProxy(service, app, 0) { setOf(binding) }
+        val reconcile = TetherProxy::class.java.getDeclaredMethod("reconcile").apply { isAccessible = true }
+        val pool = Executors.newSingleThreadExecutor()
+        val connecting = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val remote = java.net.Socket()
+        var attempts = 0
+        lateinit var registerLate: (java.net.Socket) -> Unit
+        val vpn = object : ProxyNetwork {
+            override fun resolve(host: String) = (1..4).map { java.net.InetAddress.getByName("192.0.2.$it") }
+            override fun connect(address: java.net.InetAddress, port: Int, register: (java.net.Socket) -> Unit): java.net.Socket {
+                attempts++
+                registerLate = register
+                register(remote)
+                connecting.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+                throw java.net.SocketException("Socket closed")
+            }
+        }
+        try {
+            proxy.state(true, false)
+            reconcile.invoke(proxy)
+            java.net.ServerSocket(0, 1, address).use { server ->
+                java.net.Socket(address, server.localPort).use { client ->
+                    val type = TetherProxy::class.java.declaredClasses.single { it.simpleName == "Session" }
+                    val session = type.declaredConstructors.single().apply { isAccessible = true }
+                        .newInstance(proxy, binding, server.accept())
+                    @Suppress("UNCHECKED_CAST")
+                    val sessions = TetherProxy::class.java.getDeclaredField("sessions").apply { isAccessible = true }
+                        .get(proxy) as MutableSet<Any>
+                    sessions.add(session)
+                    val connect = type.getDeclaredMethod("connect", ProxyNetwork::class.java, ProxyTarget::class.java)
+                        .apply { isAccessible = true }
+                    val done = pool.submit {
+                        val failure = assertThrows(java.lang.reflect.InvocationTargetException::class.java) {
+                            connect.invoke(session, vpn, ProxyTarget("test.invalid", 443))
+                        }
+                        assertEquals(1, (failure.cause as ProxyFailure).socksCode)
+                    }
+                    assertTrue(connecting.await(3, TimeUnit.SECONDS))
+                    assertFalse(remote.isClosed)
+                    proxy.state(false, false)
+                    reconcile.invoke(proxy)
+                    assertTrue(remote.isClosed)
+                    resume.countDown()
+                    done.get(3, TimeUnit.SECONDS)
+                    assertEquals(1, attempts)
+                    client.soTimeout = 1000
+                    assertEquals(-1, client.getInputStream().read())
+                    // A close racing the per-address check must still reject a late socket.
+                    java.net.Socket().use { late ->
+                        assertThrows(ProxyFailure::class.java) { registerLate(late) }
+                        assertTrue(late.isClosed)
+                    }
+                }
+            }
+        } finally {
+            resume.countDown()
+            remote.close()
+            proxy.close()
+            pool.shutdownNow()
+            app.store.shareWithTether = false
+        }
+    }
     @Test fun closeWaitsForAnInFlightRescan() {
         val app = ApplicationProvider.getApplicationContext<ConnectApp>()
         app.store.shareWithTether = false

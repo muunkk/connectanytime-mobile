@@ -278,7 +278,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     }
     private inner class Session(val binding: Binding, val client: Socket) : AutoCloseable {
         private val sockets = mutableSetOf(client)
-        private var ended = false
+        @Volatile private var ended = false
         @Volatile var ready = false
         @Volatile var activity = System.nanoTime()
         private val link = binding.link
@@ -289,6 +289,8 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             if (ended || counted) return
             counted = true; meter.opened(link, device, System.nanoTime()); usageChanged()
         }
+        fun connect(network: ProxyNetwork?, target: ProxyTarget) =
+            connectViaVpn(network, target, isClosed = { ended }, register = ::register)
         @Synchronized fun register(socket: Socket) { if (ended) { socket.close(); throw ProxyFailure() }; sockets.add(socket) }
         /** Counts what's read: from the client is upload, from the remote end download. */
         private fun input(socket: Socket, up: Boolean): InputStream = object : FilterInputStream(socket.getInputStream()) {
@@ -312,7 +314,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                         port, Ipv4Range.from(binding.address, binding.prefix)!!, app.store.directRanges))
                     return
                 }
-                val remote = connectViaVpn(vpn(binding.link), target, ::register)
+                val remote = connect(vpn(binding.link), target)
                 ready = true
                 count()
                 tunnel = socks || http!!.connect
