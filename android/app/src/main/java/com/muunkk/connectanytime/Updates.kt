@@ -247,10 +247,7 @@ class Updater internal constructor(
                 }
             }
             // A successful check can also return without downloading (e.g. a withdrawn release).
-            if (partial != null) {
-                partial = null
-                File(dir, STAGING).delete()
-            }
+            discardPartial()
         } catch (e: Exception) {
             // A failed check or download doesn't throw away an update that's already verified,
             // and the next opening of the app tries again.
@@ -428,6 +425,8 @@ class Updater internal constructor(
             try {
                 val file = File(dir, release.fileName)
                 verify(file, release)
+                // Give the installer room for its copy of the verified APK, which may be larger.
+                discardPartial()
                 // Only one attempt at a time; answers from an older one are ignored (onStatus).
                 installer.mySessions.forEach { runCatching { installer.abandonSession(it.sessionId) } }
                 endSession()
@@ -535,6 +534,12 @@ class Updater internal constructor(
         confirmations.value = null
         lastConfirm = null
         Notices.clearConfirmInstall(app)
+    }
+
+    private fun discardPartial() {
+        if (partial == null) return
+        partial = null
+        File(dir, STAGING).delete()
     }
 
     private fun forget() {

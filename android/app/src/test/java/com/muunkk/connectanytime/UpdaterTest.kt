@@ -620,6 +620,27 @@ class UpdaterTest {
         assertEquals(UpdateState.Ready(old), fresh.state.value)
     }
 
+    @Test fun installingReadyClearsThePartialEvenIfTheInstallIsCancelledOrFails() {
+        val (u, old) = readyUpdater()
+        publish(current + 1 to large)
+        replies += transfer(until = cut)
+        u.check()
+        assertTrue(staging.isFile)
+        u.install()
+        assertEquals(UpdateState.Installing(old), u.state.value)
+        assertFalse(staging.exists())
+        u.onStatus(app.store.installSession, PackageInstaller.STATUS_FAILURE_ABORTED, null, null)
+        assertEquals(UpdateState.Ready(old, R.string.update_cancelled), u.state.value)
+
+        u.install()
+        u.onStatus(app.store.installSession, PackageInstaller.STATUS_FAILURE_STORAGE, null, null)
+        assertEquals(UpdateState.Ready(old, R.string.update_refused), u.state.value)
+        assertEquals(old.sha256, sha(File(dir, old.fileName).readBytes()))
+        u.check()
+        assertEquals(0L, offsets.last())
+        assertEquals(sha(large), (u.state.value as UpdateState.Ready).release.sha256)
+    }
+
     @Test fun cancellationAndEarlyDropsDiscardStaging() {
         publish(current + 1 to large)
         val u = updater()
