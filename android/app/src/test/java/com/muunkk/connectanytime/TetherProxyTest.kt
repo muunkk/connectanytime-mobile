@@ -176,23 +176,6 @@ class TetherProxyTest {
             scan(false, true); accepts()
         } finally { proxy.close(); app.store.shareWithTether = false; app.store.proxySetup = ProxySetup.Manual }
     }
-    // Loopback is deliberately excluded by the listener's peer policy. Register the
-    // accepted socket like the listener does, then run the real session on its worker pool.
-    private fun TetherProxy.startLoopbackSession(
-        binding: TetherProxy.Binding, accepted: java.net.Socket
-    ): java.util.concurrent.Future<*> {
-        val type = TetherProxy::class.java.declaredClasses.single { it.simpleName == "Session" }
-        val session = type.declaredConstructors.single().apply { isAccessible = true }.newInstance(this, binding, accepted)
-        val run = type.getDeclaredMethod("run").apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST")
-        val sessions = TetherProxy::class.java.getDeclaredField("sessions").apply { isAccessible = true }
-            .get(this) as MutableSet<Any>
-        val workers = TetherProxy::class.java.getDeclaredField("workers").apply { isAccessible = true }
-            .get(this) as java.util.concurrent.ExecutorService
-        sessions.add(session)
-        return workers.submit { run.invoke(session) }
-    }
-
     @Test fun closeStopsWorkerWaitingForRestOfSocksHandshake() {
         val app = ApplicationProvider.getApplicationContext<ConnectApp>()
         val service = Robolectric.buildService(ConnectVpnService::class.java).get()
@@ -298,4 +281,21 @@ class TetherProxyTest {
             pool.shutdownNow()
         }
     }
+}
+
+// Loopback is deliberately excluded by the listener's peer policy. Register the
+// accepted socket like the listener does, then run the real session on its worker pool.
+internal fun TetherProxy.startLoopbackSession(
+    binding: TetherProxy.Binding, accepted: java.net.Socket
+): java.util.concurrent.Future<*> {
+    val type = TetherProxy::class.java.declaredClasses.single { it.simpleName == "Session" }
+    val session = type.declaredConstructors.single().apply { isAccessible = true }.newInstance(this, binding, accepted)
+    val run = type.getDeclaredMethod("run").apply { isAccessible = true }
+    @Suppress("UNCHECKED_CAST")
+    val sessions = TetherProxy::class.java.getDeclaredField("sessions").apply { isAccessible = true }
+        .get(this) as MutableSet<Any>
+    val workers = TetherProxy::class.java.getDeclaredField("workers").apply { isAccessible = true }
+        .get(this) as java.util.concurrent.ExecutorService
+    sessions.add(session)
+    return workers.submit { run.invoke(session) }
 }

@@ -263,20 +263,28 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             app.log.add(service.getString(if (binding.link == TetherLink.Usb) R.string.tether_stopped else R.string.tether_stopped_hotspot))
         }
     }
-    private fun vpn(link: TetherLink): ProxyNetwork? {
+    private fun vpn(session: Session): ProxyNetwork? {
         // This link's own switch: a client accepted as its link was turned off doesn't get through.
-        if (closed.get() || !app.store.shares(link) || (!connected && !reconnecting)) return null
+        if (closed.get() || !app.store.shares(session.binding.link) || (!connected && !reconnecting)) return null
         val cm = service.getSystemService(ConnectivityManager::class.java)
         // Match our actual tun, not another VPN visible during a handover/revocation.
         val iface = service.tetherVpnInterface() ?: return null
         val network = cm.allNetworks.firstOrNull {
             cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true && cm.getLinkProperties(it)?.interfaceName == iface
         } ?: return null
-        return AndroidProxyNetwork(network)
+        return AndroidProxyNetwork(network, session::setDnsWait)
     }
     private inner class Session(val binding: Binding, val client: Socket) : AutoCloseable {
         private val sockets = mutableSetOf(client)
         private var ended = false
+        // One setup worker resolves one host at a time. Register under the same lock as close
+        // so a dropped binding cannot miss a lookup that is just starting.
+        private var dnsWait: CountDownLatch? = null
+        @Synchronized fun setDnsWait(wait: CountDownLatch?): Boolean {
+            if (ended) return false
+            dnsWait = wait
+            return true
+        }
         @Volatile var ready = false
         @Volatile var activity = System.nanoTime()
         private val link = binding.link
@@ -310,7 +318,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                         port, Ipv4Range.from(binding.address, binding.prefix)!!, app.store.directRanges))
                     return
                 }
-                val remote = connectViaVpn(vpn(binding.link), target, ::register)
+                val remote = connectViaVpn(vpn(this), target, ::register)
                 ready = true
                 count()
                 tunnel = socks || http!!.connect
@@ -355,7 +363,10 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         }
         @Synchronized override fun close() {
             val first = !ended
-            ended = true; sockets.forEach { runCatching { it.close() } }; sessions.remove(this)
+            ended = true
+            dnsWait?.countDown()
+            dnsWait = null
+            sockets.forEach { runCatching { it.close() } }; sessions.remove(this)
             if (first && counted) { meter.closed(link, device, System.nanoTime()); usageChanged() }
         }
     }
@@ -374,11 +385,16 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
 }
 
 /** Explicit network DNS with cancellation: stopping the proxy interrupts the bounded wait. */
-internal class AndroidProxyNetwork(private val network: Network) : ProxyNetwork {
+internal class AndroidProxyNetwork(
+    private val network: Network,
+    private val setDnsWait: (CountDownLatch?) -> Boolean
+) : ProxyNetwork {
     override fun resolve(host: String): List<InetAddress> {
         if (android.net.InetAddresses.isNumericAddress(host)) return listOf(android.net.InetAddresses.parseNumericAddress(host))
         val done = CountDownLatch(1); val cancel = CancellationSignal()
         var result: List<InetAddress> = emptyList()
+        if (!setDnsWait(done)) throw ProxyFailure()
+        val open: Boolean
         try {
             DnsResolver.getInstance().query(network, host, DnsResolver.FLAG_EMPTY, { it.run() }, cancel,
                 object : DnsResolver.Callback<List<InetAddress>> {
@@ -386,8 +402,13 @@ internal class AndroidProxyNetwork(private val network: Network) : ProxyNetwork 
                     override fun onError(error: DnsResolver.DnsException) { done.countDown() }
                 })
             if (!done.await(15, TimeUnit.SECONDS)) throw java.net.UnknownHostException(host)
-            return result
-        } finally { cancel.cancel() }
+        } finally {
+            open = setDnsWait(null)
+            // Keep platform cancellation on the worker, outside the session and controller locks.
+            cancel.cancel()
+        }
+        if (!open) throw ProxyFailure()
+        return result
     }
     override fun connect(address: InetAddress, port: Int, register: (Socket) -> Unit): Socket {
         if (!allowedDestination(address, phoneOwnsAddress(address))) throw ProxyFailure(2)
