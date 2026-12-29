@@ -784,7 +784,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if index.isMultiple(of: 256), self.stopping { return nil }
                 if let route = Self.ipv4Route(entry) { result.append(route) }
             }
-            return result
+            // Stop before splitting the next list if cancelled during the last batch.
+            return self.stopping ? nil : result
         }
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: cfg.remoteAddress)
