@@ -188,6 +188,7 @@ class ConnectVpnService : VpnService() {
                 if (StartRule.noticeEnded(refused, mayLogin)) Notices.ended(this)
                 check(mayLogin) { StartRule.REFUSAL }
                 val password = store.password() ?: error(getString(R.string.save_account))
+                var rejoined = false
                 for (attempt in 1..3) {
                     checkNotStopping()
                     refreshNetwork()
@@ -214,9 +215,20 @@ class ConnectVpnService : VpnService() {
                     if (synchronized(sessionLock) { timedOut }) error(getString(R.string.login_timeout))
                     if (result != NativeBridge.UNREACHABLE || attempt == 3) error(message)
                     log(getString(R.string.try_again, message))
-                    pause(attempt * 3_000L)
+                    val wait = attempt * 3_000L
+                    val offline = saved?.takeIf { underlying == null }
+                    if (offline == null) { pause(wait); continue }
+                    // With no network, nothing reached the server. Rejoin as soon as a
+                    // validated one returns. A password and Duo keep the schedule: a link
+                    // that comes and goes mustn't use one up.
+                    val retryAt = awaitStartupNetwork(wait, offline) ?: continue
+                    val early = resume(offline, retryAt)
+                    if (early == 0) { rejoined = true; break }
+                    checkNotStopping()
+                    if (early == NativeBridge.SESSION_ENDED) { store.clearSession(); saved = null }
+                    pause(stopSignal.remaining(retryAt))
                 }
-                saved = null
+                if (!rejoined) saved = null
             }
             // Save before checking an OS stop: a completed login can still be
             // rejoined next time. A user's Disconnect wins under sessionLock.
@@ -300,7 +312,11 @@ class ConnectVpnService : VpnService() {
         stopSignal.await(ms)
         checkNotStopping()
     }
-    private fun awaitStartupNetwork(ms: Long): Long? {
+    /** Waits [ms] for a validated network. Its return value is the original deadline, for an
+     *  early resume; null once the deadline passed. [connect]: the session Connect was tapped
+     *  with. Its server's name must resolve first: a native lookup can't be interrupted, so a
+     *  stalled one would hold up the scheduled login. */
+    private fun awaitStartupNetwork(ms: Long, connect: SavedSession? = null): Long? {
         val cm = getSystemService(ConnectivityManager::class.java)
         fun validatedNetwork(): Network? = try {
             physicalNetwork(cm)?.takeIf { cm.getNetworkCapabilities(it)?.validatedPhysical() == true }
@@ -311,18 +327,36 @@ class ConnectVpnService : VpnService() {
         }
         checkNotStopping()
         if (retryAt == null) return null
+        val resolved = connect?.let { validatedNetwork()?.takeIf { n -> resolves(n, it, retryAt) } }
+        checkNotStopping()
         // Unregistering can block through a handoff or loss of validation.
         // Recheck once, then fall back to the timer without rearming on flaps.
         val network = validatedNetwork()
         // In the last 100 ms a fast failure could put two resumes almost back
         // to back. Keep just the scheduled attempt at its original deadline.
         val remaining = stopSignal.remaining(retryAt)
-        if (network == null || manualRequested || remaining <= 100L) {
+        val blocked = if (connect == null) manualRequested else network != resolved
+        if (network == null || blocked || remaining <= 100L) {
             pause(remaining)
             return null
         }
         refreshNetwork(network)
         return retryAt
+    }
+    /** Whether [saved]'s server name resolves on [network] before [deadline]. A lookup that
+     *  stalls is left to its own thread. The answer is cached for the native lookup. */
+    private fun resolves(network: Network, saved: SavedSession, deadline: Long): Boolean {
+        val host = android.net.Uri.parse(saved.url).host ?: return false
+        val found = java.util.concurrent.atomic.AtomicBoolean()
+        return stopSignal.awaitNetwork(stopSignal.remaining(deadline), found::get) { wake ->
+            Thread({
+                if (runCatching { network.getAllByName(host).isNotEmpty() }.getOrDefault(false)) {
+                    found.set(true)
+                    wake()
+                }
+            }, "connectanytime.lookup").apply { isDaemon = true }.start()
+            null
+        } != null
     }
     private fun resume(saved: SavedSession, deadline: Long? = null): Int {
         var (result, error) = resumeWith(saved.native(), deadline)

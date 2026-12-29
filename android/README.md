@@ -127,6 +127,8 @@ key and tunnel switching patches in `Vendor/patches`.
 
 Before sending the password, a 20-second deadline aborts an unreachable attempt.
 Only this kind of failure can retry, at most three attempts with 3/6-second waits.
+If Connect was tapped with no network and a saved session, those waits also rejoin it as soon
+as a validated network returns. A password is only ever sent on the 3/6-second schedule.
 A compare-and-swap in C makes sending secrets and aborting mutually exclusive.
 Once secrets have been submitted, login is never retried. A three-minute hard
 deadline ends an unresponsive login. Tap Connect yourself to start another.
