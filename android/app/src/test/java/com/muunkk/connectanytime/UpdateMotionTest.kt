@@ -38,7 +38,7 @@ class UpdateMotionTest {
         update = initial
         compose.setContent {
             ConnectTheme {
-                Box(Modifier.width(width)) { HomeScreen(app.store, VpnState(), false, {}, {}, {}, {}, update) }
+                Box(Modifier.width(width)) { HomeScreen(app.store, VpnState(), false, {}, {}, {}, {}, { update }) }
             }
         }
         settle()

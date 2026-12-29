@@ -58,7 +58,7 @@ fun VpnState.phase(): Phase = when {
 @Composable
 fun HomeScreen(store: Store, state: VpnState, notificationDenied: Boolean, onConnect: () -> Unit,
     onDisconnect: () -> Unit, onActivity: () -> Unit, onStayChanged: () -> Unit,
-    update: UpdateState = UpdateState.Idle, onCheckUpdate: () -> Unit = {}, onInstallUpdate: () -> Unit = {}) {
+    update: () -> UpdateState = { UpdateState.Idle }, onCheckUpdate: () -> Unit = {}, onInstallUpdate: () -> Unit = {}) {
     val focus = LocalFocusManager.current
     var user by rememberSaveable { mutableStateOf(store.user) }
     var server by rememberSaveable { mutableStateOf(store.server) }
@@ -374,7 +374,7 @@ private fun SessionEnd(end: SessionClock.End, now: Long, tabular: androidx.compo
 @Composable
 private fun Settings(store: Store, state: VpnState, user: String, onUser: (String) -> Unit, server: String, onServer: (String) -> Unit,
     hasPassword: Boolean, onHasPassword: (Boolean) -> Unit, onActivity: () -> Unit, stay: Boolean, onStay: (Boolean) -> Unit,
-    update: UpdateState, restarts: Boolean, onCheckUpdate: () -> Unit, onInstallUpdate: () -> Unit) {
+    update: () -> UpdateState, restarts: Boolean, onCheckUpdate: () -> Unit, onInstallUpdate: () -> Unit) {
     val context = LocalContext.current
     val focus = LocalFocusManager.current
     // Passwords deliberately never enter saved instance state.

@@ -107,7 +107,6 @@ class MainActivity : ComponentActivity() {
             ConnectTheme {
                 val app = application as ConnectApp
                 val state by ConnectApp.state.collectAsStateWithLifecycle()
-                val update by app.updater.state.collectAsStateWithLifecycle()
                 // Android's install confirmation, shown from here: a broadcast receiver may not
                 // open a screen, and this only runs while the app is in front.
                 val confirm by app.updater.confirmation.collectAsStateWithLifecycle()
@@ -132,11 +131,12 @@ class MainActivity : ComponentActivity() {
                                 .putExtra(Intent.EXTRA_TEXT, (listOf(BuildConfig.BUILD_DESCRIPTION) + lines).joinToString("\n")), getString(R.string.share_activity)))
                         })
                     } else holder.SaveableStateProvider("home") {
+                        val update by app.updater.state.collectAsStateWithLifecycle()
                         HomeScreen(app.store, state, notificationDenied, onConnect = ::connect,
                             onDisconnect = { Controls.disconnect(this@MainActivity) }, onActivity = { activity = true },
                             onStayChanged = {
                                 if (state.busy) startService(Intent(this@MainActivity, ConnectVpnService::class.java).setAction(ConnectVpnService.ARM))
-                            }, update = update, onCheckUpdate = app.updater::check, onInstallUpdate = app.updater::install)
+                            }, update = { update }, onCheckUpdate = app.updater::check, onInstallUpdate = app.updater::install)
                     }
                 }
                 // Only while it's off: it may have been turned on elsewhere meanwhile.

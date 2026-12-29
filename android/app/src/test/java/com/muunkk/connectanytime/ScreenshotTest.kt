@@ -318,7 +318,7 @@ class ScreenshotTest(private val dark: Boolean) {
     private val release = Release("0.1.2", 3, "https://github.com/x", 16_400_000, "a".repeat(64), "https://github.com/x")
     private fun homeWith(state: VpnState, update: UpdateState) {
         compose.setContent { ConnectTheme(dark = dark, dynamicColor = false) {
-            HomeScreen(app.store, state, false, {}, {}, {}, {}, update)
+            HomeScreen(app.store, state, false, {}, {}, {}, {}, { update })
         } }
         compose.waitForIdle()
     }
