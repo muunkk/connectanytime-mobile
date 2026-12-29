@@ -1,0 +1,15 @@
+--- a/lzs.c
++++ b/lzs.c
+@@ -212 +212,11 @@
+-	memset(hash_table, 0xff, sizeof(hash_table));
++	/* Every lookup indexes an adjacent input pair, including the final
++	 * two bytes. For packets up to an Ethernet MTU, initialise just those
++	 * entries instead of clearing 128 KiB. Overlapping output could
++	 * change the input pairs after this pass, so keep the full clear. */
++	if ((unsigned)srclen <= 1500 && dstlen >= 0 &&
++	    ((uintptr_t)src + srclen <= (uintptr_t)dst ||
++	     (uintptr_t)dst + dstlen <= (uintptr_t)src)) {
++		for (int i = 0; i + 1 < srclen; i++)
++			hash_table[HASH(src + i)] = INVALID_OFS;
++	} else
++		memset(hash_table, 0xff, sizeof(hash_table));

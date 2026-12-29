@@ -43,5 +43,7 @@ run_test() {
 }
 
 build patched "${PATCHES[@]}"
+tar -xOf "$TARBALL" openconnect-9.21/lzs.c > "$HOST/patched/original-lzs.c"
+run_test patched ../../shared/lzs-short-test.c -O2 -Werror -I"$HOST/patched"
 run_test patched ../../shared/http-retry-test.c -Werror
 run_test patched tests/strap-cookie-test.c
