@@ -32,10 +32,17 @@ enum SharedKeychain {
 /// Control Center Disconnect (or the reverse); in the Keychain because there's no
 /// shared app group.
 enum ConnectIntent {
+    static let disconnectRequested = Notification.Name("ConnectIntent.disconnectRequested")
+
     static var disconnected: Bool { KeychainItem.read("disconnected") != nil }
     static func set(disconnected: Bool) {
         guard disconnected != self.disconnected else { return }
-        if disconnected { KeychainItem.save("1", as: "disconnected") } else { KeychainItem.delete("disconnected") }
+        if disconnected {
+            guard KeychainItem.save("1", as: "disconnected") else { return }
+            NotificationCenter.default.post(name: disconnectRequested, object: nil)
+        } else {
+            KeychainItem.delete("disconnected")
+        }
     }
 }
 

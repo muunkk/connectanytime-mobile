@@ -167,6 +167,14 @@ enum VPNQuickControl {
         let observer = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange, object: c, queue: nil
         ) { _ in signal.yield(()) }
+        // The app queues stopVPNTunnel behind Connect, so the status can't tell
+        // that wait to step aside. Wake it as soon as Disconnect records the intent.
+        var disconnectObserver: NSObjectProtocol?
+        if untilDisconnected {
+            disconnectObserver = NotificationCenter.default.addObserver(
+                forName: ConnectIntent.disconnectRequested, object: nil, queue: nil
+            ) { _ in signal.yield(()) }
+        }
         // Keep polling for missed notifications and Disconnect from another process.
         let poll = Task {
             while !Task.isCancelled {
@@ -176,6 +184,7 @@ enum VPNQuickControl {
         }
         defer {
             NotificationCenter.default.removeObserver(observer)
+            if let disconnectObserver { NotificationCenter.default.removeObserver(disconnectObserver) }
             poll.cancel()
             signal.finish()
         }
