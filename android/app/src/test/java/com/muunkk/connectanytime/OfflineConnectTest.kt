@@ -215,7 +215,9 @@ class OfflineConnectTest {
         connectOffline()
         awaitConnected(1_500)
         assertEquals(listOf("resume"), kinds())
-        assertTrue(networks.registered.isEmpty())
+        // The connected VPN's own watch registers now. On API 29 it's recorded here too.
+        assertTrue(until(1_000) { networks.networkCallbacks.isNotEmpty() })
+        assertEquals(emptyList<String>(), networks.registered.map { it.javaClass.name }.filter { "StartupNetwork" in it })
     }
 
     @Test fun returnDuringTheSecondWaitRejoins() {
