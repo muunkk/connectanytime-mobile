@@ -1,0 +1,56 @@
+--- a/dtls.c
++++ b/dtls.c
+@@ -466 +466,9 @@
+-#define PKT_INTERVAL_MS 50
++#define PKT_INTERVAL_MS 50
++
++/* Immediate errors and ready records bypass the socket wait that normally
++ * checks commands. Don't dispatch stats (a TUN switch on Android) here. */
++static int mtu_cancel_pending(struct openconnect_info *vpninfo)
++{
++	return vpninfo->got_cancel_cmd || vpninfo->got_pause_cmd ||
++		(vpninfo->mtu_cancelled && vpninfo->mtu_cancelled(vpninfo->cbdata));
++}
+@@ -503 +511,4 @@
+-		int wait_ms;
++		int wait_ms;
++
++		if (mtu_cancel_pending(vpninfo))
++			goto fail;
+@@ -532 +543,3 @@
+-		if (ret != cur + 1) {
++		if (ret != cur + 1) {
++			if (mtu_cancel_pending(vpninfo))
++				goto fail;
+@@ -549 +562,3 @@
+-	keep_waiting:
++	keep_waiting:
++		if (mtu_cancel_pending(vpninfo))
++			goto fail;
+--- a/library.c
++++ b/library.c
+@@ -500 +500,7 @@
+-int openconnect_setup_dtls(struct openconnect_info *vpninfo,
++void openconnect_set_mtu_cancel_handler(struct openconnect_info *vpninfo,
++				       int (*cancelled)(void *privdata))
++{
++	vpninfo->mtu_cancelled = cancelled;
++}
++
++int openconnect_setup_dtls(struct openconnect_info *vpninfo,
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -651 +651,2 @@
+-	int dtls_attempt_period;
++	int dtls_attempt_period;
++	int (*mtu_cancelled)(void *privdata);
+--- a/openconnect.h
++++ b/openconnect.h
+@@ -724,2 +724,7 @@
+ #endif
++/* Optional, nonblocking stop check during MTU detection. Does not consume
++ * commands or replace the command pipe. */
++void openconnect_set_mtu_cancel_handler(struct openconnect_info *vpninfo,
++				       int (*cancelled)(void *privdata));
++
+ /* Optional call to enable DTLS on the connection. */
