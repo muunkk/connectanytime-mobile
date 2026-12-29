@@ -40,7 +40,7 @@ class ConnectVpnService : VpnService() {
     @Volatile private var tetherAddress: String? = null
     @Volatile private var tetherProxy: TetherProxy? = null
     internal fun tetherVpnInterface(): String? = tetherAddress?.let { address ->
-        java.net.NetworkInterface.getByInetAddress(android.net.InetAddresses.parseNumericAddress(address))?.name
+        PhoneInterfaces.scan().nameOf(android.net.InetAddresses.parseNumericAddress(address))
     }
     private var watch: NetworkWatch? = null
     /** The physical network the VPN runs over; its kind is shown on the sharing card and widget. */

@@ -24,6 +24,8 @@ import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 sealed interface TetherShare {
     /** Neither USB nor hotspot sharing is turned on. */
@@ -56,8 +58,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     @Volatile private var connected = false
     @Volatile private var reconnecting = false
     private val bindFailures = mutableSetOf<Binding>()
-    // Atomic, not the controller monitor: reconcile and close hold that while joining this
-    // accept thread, which would then wait out the join timeout to log a refusal.
+    // Atomic, not the controller monitor: a check must not wait for a rescan to log a refusal.
     private val lastRefusal = java.util.concurrent.atomic.AtomicLong(0)
     /** Who is using each link, for the status card (ConnectApp.tetherUsage). */
     private val meter = UsageMeter()
@@ -123,12 +124,9 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                 iface.interfaceAddresses.any { it.address is Inet4Address && !it.address.isLinkLocalAddress }
         }
     }.getOrDefault(false)
-    /** Whether a listener's link is still what it was bound as, checked for every new client. */
-    private fun stillServes(b: Binding): Boolean = runCatching {
-        !closed.get() && app.store.shares(b.link) && tetherLink(b.name, tethered, upstream()) == b.link &&
-            NetworkInterface.getByName(b.name)?.let { iface -> iface.isUp && iface.interfaceAddresses.any {
-                it.address == b.address && it.networkPrefixLength.toInt() == b.prefix } } == true
-    }.getOrDefault(false)
+    /** Whether a listener's link is still the kind it was bound as. Throws if unreadable. */
+    private fun sameLink(b: Binding): Boolean =
+        !closed.get() && app.store.shares(b.link) && tetherLink(b.name, tethered, upstream()) == b.link
     /**
      * Whether new clients are taken now. Connected, always. While the VPN reconnects, only on
      * Manual, as before Automatic existed: the tunnel is often back within seconds, so a request
@@ -218,14 +216,51 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             try { socket.reuseAddress = true; socket.bind(InetSocketAddress(binding.address, port), 32) }
             catch (e: Exception) { socket.close(); throw e }
         }
+        // Accepted, but not checked yet. Not sessions, so they take no session slot or worker.
+        private val unchecked = LinkedHashSet<Socket>()
+        private val maxUnchecked = 32 // More wait in the backlog.
+        private val uncheckedLock = ReentrantLock()
+        private val uncheckedChanged = uncheckedLock.newCondition()
         private var server = bind()
         private var thread = acceptThread(server)
         val accepting: Boolean get() = !server.isClosed
         private fun acceptThread(server: ServerSocket) = Thread({
+            Thread({ checkClients(server) }, "Tether proxy check").start()
             while (!server.isClosed) {
                 val client = try { server.accept() } catch (_: Exception) { break }
+                uncheckedLock.withLock {
+                    while (unchecked.size >= maxUnchecked && !server.isClosed) uncheckedChanged.awaitUninterruptibly()
+                    if (server.isClosed) client.close() else { unchecked.add(client); uncheckedChanged.signalAll() }
+                }
+            }
+        }, "Tether proxy accept")
+        /** Checks everyone who arrived during the last check together, so a burst doesn't queue for a scan each. */
+        private fun checkClients(server: ServerSocket) {
+            while (true) {
+                val clients = uncheckedLock.withLock {
+                    while (unchecked.isEmpty() && !server.isClosed) uncheckedChanged.awaitUninterruptibly()
+                    unchecked.toList()
+                }
+                if (server.isClosed) return
+                check(server, clients)
+            }
+        }
+        private fun check(server: ServerSocket, clients: List<Socket>) {
+            // Read only now that all of these clients have been accepted.
+            val sameLink = runCatching { sameLink(binding) }
+            val scan = runCatching { PhoneInterfaces.scan() }
+            val serves = runCatching { sameLink.getOrThrow() && scan.getOrThrow().has(binding.name, binding.address, binding.prefix) }
+            if (serves.isFailure && clients.size > 1) {
+                // One failure must not refuse them all: each gets a check of its own.
+                for (client in clients) { if (server.isClosed) return; check(server, listOf(client)) }
+                return
+            }
+            var linkChanged = false
+            for (client in clients) {
+                // Gone if the listener stopped meanwhile, which closed it.
+                if (!uncheckedLock.withLock { unchecked.remove(client).also { uncheckedChanged.signalAll() } }) continue
                 if (!allowedPeer(binding.address, binding.prefix, client.inetAddress,
-                        runCatching { phoneOwnsAddress(client.inetAddress) }.getOrDefault(true))) {
+                        runCatching { phoneOwnsAddress(client.inetAddress, scan.getOrThrow()) }.getOrDefault(true))) {
                     client.close()
                     val now = System.nanoTime()
                     val last = lastRefusal.get()
@@ -233,10 +268,9 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                         app.log.add(service.getString(R.string.tether_refused))
                     continue
                 }
-                if (!stillServes(binding)) {
-                    // The link changed under this listener; the rescan closes it.
+                if (!serves.getOrDefault(false)) {
                     client.close()
-                    runCatching { timer.execute { reconcile() } }
+                    linkChanged = true
                     continue
                 }
                 synchronized(sessions) {
@@ -247,10 +281,17 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                     }
                 }
             }
-        }, "Tether proxy accept")
+            // The link changed under this listener; the rescan closes it.
+            if (linkChanged) runCatching { timer.execute { reconcile() } }
+        }
         fun start() = thread.start()
         fun pause() {
             server.close()
+            uncheckedLock.withLock {
+                unchecked.forEach { runCatching { it.close() } }
+                unchecked.clear()
+                uncheckedChanged.signalAll()
+            }
             thread.join(1000)
         }
         fun resume() {
@@ -261,7 +302,8 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         }
         override fun close() {
             pause()
-            sessions.filter { it.binding == binding }.forEach { it.close() }
+            // Under the lock a check admits clients with: one still running has added its session or sees the closed server.
+            synchronized(sessions) { sessions.filter { it.binding == binding } }.forEach { it.close() }
             app.log.add(service.getString(if (binding.link == TetherLink.Usb) R.string.tether_stopped else R.string.tether_stopped_hotspot))
         }
     }

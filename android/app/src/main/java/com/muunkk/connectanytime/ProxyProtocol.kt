@@ -6,7 +6,6 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.ConnectException
 import java.net.UnknownHostException
-import java.net.NetworkInterface
 import java.net.InetAddress
 import java.net.Socket
 import java.net.URI
@@ -40,7 +39,8 @@ internal fun allowedDestination(address: InetAddress, assignedToPhone: Boolean):
     return !assignedToPhone && !normalized.isLoopbackAddress && !normalized.isAnyLocalAddress &&
         !normalized.isLinkLocalAddress && !normalized.isMulticastAddress
 }
-internal fun phoneOwnsAddress(address: InetAddress) = NetworkInterface.getByInetAddress(normalizedAddress(address)) != null
+internal fun phoneOwnsAddress(address: InetAddress, scan: InterfaceScan = PhoneInterfaces.scan()) =
+    scan.nameOf(normalizedAddress(address)) != null
 private fun normalizedAddress(address: InetAddress): InetAddress {
     val bytes = address.address
     // Inet6Address can retain mapped IPv4 bytes, unlike InetAddress.getByAddress.
