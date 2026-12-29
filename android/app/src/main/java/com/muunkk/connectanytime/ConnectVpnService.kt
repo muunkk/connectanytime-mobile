@@ -392,6 +392,7 @@ class ConnectVpnService : VpnService() {
                 tuns.offer(establish(cfg))
                 command(NativeBridge.SWITCH_TUN)
             } catch (e: Exception) {
+                if (stopping) return // The stop already sent CANCEL or DETACH.
                 // Only if Android refused the interface. End this run (it saves the session
                 // as it ends); rejoining builds a new interface.
                 log(getString(R.string.switch_failed, safeMessage(e)))
@@ -529,6 +530,8 @@ class ConnectVpnService : VpnService() {
             underlying = physicalNetwork(getSystemService(ConnectivityManager::class.java))
         }
         builder.setUnderlyingNetworks(underlying?.let { arrayOf(it) } ?: emptyArray())
+        // A stop may have arrived while building a large split-route list.
+        checkNotStopping()
         // Never allowBypass. The caller closes the old fd only after this one is up.
         val replacement = builder.establish() ?: error(getString(R.string.need_consent))
         installed = cfg
