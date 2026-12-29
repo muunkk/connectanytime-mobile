@@ -11,7 +11,6 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.content.ComponentName
-import androidx.collection.MutableScatterSet
 import java.net.InetAddress
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -20,9 +19,11 @@ import java.util.concurrent.TimeUnit
 // API 33+ Builder replaces a route at its original position for the same destination.
 // Keep the first exact spelling per list. Exclusions must still override inclusions.
 internal fun parseRoutes(raw: List<String>): List<Prefix> {
-    if (Build.VERSION.SDK_INT < 33 || raw.size < 2) return raw.map(Prefix::parse)
-    val seen = MutableScatterSet<String>()
-    return raw.mapNotNull { if (seen.add(it)) Prefix.parse(it) else null }
+    if (Build.VERSION.SDK_INT < 33) return raw.map(Prefix::parse)
+    // Equal strings have equal hashes. Without a repeated hash, skip building a set.
+    val hashes = IntArray(raw.size) { raw[it].hashCode() }.apply { sort() }
+    val mayRepeat = (1 until hashes.size).any { hashes[it] == hashes[it - 1] }
+    return (if (mayRepeat) raw.distinct() else raw).map(Prefix::parse)
 }
 
 class ConnectVpnService : VpnService() {
