@@ -1,0 +1,41 @@
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -907,9 +907,19 @@
+ {
+ 	int alloc_len = sizeof(struct pkt) + len;
+ 
+-	if (vpninfo->free_queue.head &&
+-	    vpninfo->free_queue.head->alloc_len >= alloc_len)
+-		return dequeue_packet(&vpninfo->free_queue);
++	/* Take the first free packet that fits. The queue is short and
++	 * free_pkt() keeps the smallest packets ahead of larger ones. */
++	struct pkt_q *q = &vpninfo->free_queue;
++	for (struct pkt **prev = &q->head; *prev; prev = &(*prev)->next) {
++		struct pkt *pkt = *prev;
++		if (pkt->alloc_len < alloc_len)
++			continue;
++		*prev = pkt->next;
++		if (q->tail == &pkt->next)
++			q->tail = prev;
++		q->count--;
++		return pkt;
++	}
+ 
+ 	if (alloc_len < 2048)
+ 		alloc_len = 2048;
+@@ -925,10 +935,12 @@
+ 	if (!pkt)
+ 		return;
+ 
+-	if (vpninfo->free_queue.count < vpninfo->max_qlen * 2)
+-		requeue_packet(&vpninfo->free_queue, pkt);
+-	else
++	if (vpninfo->free_queue.count >= vpninfo->max_qlen * 2)
+ 		free(pkt);
++	else if (pkt->alloc_len > 2048)
++		queue_packet(&vpninfo->free_queue, pkt);
++	else
++		requeue_packet(&vpninfo->free_queue, pkt);
+ }
+ 
+ #define vpn_progress(_v, lvl, ...) do {				\
