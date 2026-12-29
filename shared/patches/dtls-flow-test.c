@@ -227,8 +227,10 @@ static void *drain(void *unused)
                         (end.tv_nsec - start.tv_nsec) / 1e6;
     command(OC_CMD_CANCEL);
     printf("TUN drained %d packets in %.1f ms\n", BURST, elapsed_ms);
-    /* Allow ample scheduling slack. A fixed 10 ms retry took seconds. */
-    assert(elapsed_ms < 500);
+    /* Report scheduling outliers. The retry check below runs without
+     * a competing reader, and the watchdog still bounds the full drain. */
+    if (elapsed_ms >= 500)
+        fprintf(stderr, "Slow TUN drain: %.1f ms for %d packets\n", elapsed_ms, BURST);
     return NULL;
 }
 
@@ -236,6 +238,19 @@ static int idle_tcp(struct openconnect_info *v, int *timeout, int readable)
 {
     return 0;
 }
+
+#ifdef __APPLE__
+static void check_stalled_retry(int remaining)
+{
+    int timeout;
+    for (int i = 0; i < 12; i++) {
+        timeout = 100;
+        tun_mainloop(vpn, &timeout, 0, 0);
+        assert(timeout >= 0 && timeout <= 10);
+    }
+    assert(timeout == 10 && vpn->incoming_queue.count == remaining);
+}
+#endif
 
 static void burst(void)
 {
@@ -259,21 +274,33 @@ static void burst(void)
         assert(!queue_new_packet(vpn, &vpn->incoming_queue, packet, PAYLOAD));
     }
 #ifdef __APPLE__
-    /* With no progress the retry should settle at 10 ms. Productive
-     * passes skip the wait, so the first idle retry should be short. */
     if (enobufs) {
-        int timeout;
-        for (int i = 0; i < 12; i++) {
-            timeout = 100;
-            tun_mainloop(vpn, &timeout, 0, 0);
-        }
-        assert(timeout == 10);
+        check_stalled_retry(BURST);
+
+        /* Empty only the filler. The next pass makes progress and then
+         * hits ENOBUFS again. A fixed delay here costs one sleep per
+         * socketful. Leave every delivered packet for drain() to verify. */
+        unsigned char buf[PAYLOAD + 4];
+        ssize_t len;
+        while ((len = recv(tun[1], buf, sizeof(buf), MSG_DONTWAIT)) > 0)
+            assert(len == 1);
+        assert(len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+        int timeout = 100;
+        tun_mainloop(vpn, &timeout, 0, 0);
+        int remaining = vpn->incoming_queue.count;
+        assert(remaining > 0 && remaining < BURST);
+        assert(timeout == 0);
+        check_stalled_retry(remaining);
+
+        /* Productive passes skip the wait. The first idle retry should be short. */
+        timeout = 100;
         tun_mainloop(vpn, &timeout, 0, 1);
         timeout = 100;
         tun_mainloop(vpn, &timeout, 0, 0);
         assert(timeout > 0 && timeout <= 2);
-        assert(vpn->incoming_queue.count == BURST);
-    }
+        assert(vpn->incoming_queue.count == remaining);
+    } else
+        puts("Darwin ENOBUFS retry check skipped: socket returned EAGAIN");
 #endif
     cmd = openconnect_setup_cmd_pipe(vpn);
     assert(cmd >= 0);
