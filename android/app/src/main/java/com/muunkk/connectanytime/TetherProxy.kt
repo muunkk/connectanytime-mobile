@@ -53,6 +53,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     private val listeners = mutableMapOf<Binding, Listener>()
     private val sessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Session>()
     private val closed = AtomicBoolean()
+    private val statePending = AtomicBoolean()
     @Volatile private var connected = false
     @Volatile private var reconnecting = false
     private val bindFailures = mutableSetOf<Binding>()
@@ -92,7 +93,15 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     }
     fun state(connected: Boolean, reconnecting: Boolean) {
         this.connected = connected; this.reconnecting = reconnecting
-        if (!closed.get()) runCatching { timer.execute { reconcile() } }
+        // A queued scan already reads the latest state. Once it starts, a change
+        // must queue another scan even if the first is still discovering bindings.
+        if (closed.get() || !statePending.compareAndSet(false, true)) return
+        runCatching {
+            timer.execute {
+                statePending.set(false)
+                reconcile()
+            }
+        }.onFailure { statePending.set(false) }
     }
     internal data class Binding(val name: String, val link: TetherLink, val address: InetAddress, val prefix: Int)
     /** Interfaces of the phone's own networks. Throws if unreadable: then nothing is shared. */
