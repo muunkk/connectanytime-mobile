@@ -66,7 +66,7 @@
 +	int err;
 +
 +	/* Check whether connect() succeeded or failed by using
-@@ -265,1 +283,118 @@
+@@ -265,1 +283,133 @@
 -int connect_https_socket(struct openconnect_info *vpninfo)
 +/* The bridges install a pin only on rejoin, which skips obtain_cookie.
 + * Keep the resolver's order for all other lists and all later requests. */
@@ -136,6 +136,10 @@
 +		}
 +
 +		int n = poll(p, 3, wait);
++		/* A stop or first connection can land as the timer expires.
++		 * Recheck both before opening the other socket. */
++		if (!n && wait > 0)
++			n = poll(p, 3, 0);
 +		if (n < 0) {
 +			if (errno == EINTR)
 +				continue;
@@ -165,6 +169,17 @@
 +			if (p[i].fd < 0 || !p[i].revents)
 +				continue;
 +			int err = connect_result(p[i].fd);
++			if (!err && p[1 - i].fd >= 0) {
++				/* getpeername can still succeed after a FIN. Before
++				 * discarding the other socket, check for EOF without
++				 * blocking or consuming any bytes intended for TLS. */
++				char byte;
++				ssize_t len = recv(p[i].fd, &byte, 1, MSG_PEEK);
++				if (!len)
++					err = -ENOTCONN;
++				else if (len < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
++					err = -errno;
++			}
 +			if (!err) {
 +				result = p[i].fd;
 +				p[i].fd = -1;
@@ -186,7 +201,7 @@
 +}
 +
 +int connect_https_socket(struct openconnect_info *vpninfo)
-@@ -269,2 +404,5 @@
+@@ -269,2 +419,5 @@
 -
 -	/* A phone changes networks, and an address from one (e.g. a NAT64-translated
 +	int initial = vpninfo->initial_login;
@@ -194,7 +209,7 @@
 +	vpninfo->initial_login = 0;
 +
 +	/* A phone changes networks, and an address from one (e.g. a NAT64-translated
-@@ -448,1 +586,12 @@
+@@ -448,1 +601,12 @@
 -		for (rp = result; rp ; rp = rp->ai_next) {
 +		rp = result;
 +		if (initial && direct_pair(vpninfo, result)) {
@@ -208,10 +223,10 @@
 +		}
 +
 +		for (; rp ; rp = rp->ai_next) {
-@@ -453,1 +602,1 @@
+@@ -453,1 +617,1 @@
 -					 sizeof(host), NULL, 0, NI_NUMERICHOST))
 +					 sizeof(host), NULL, 0, NI_NUMERICHOST) && ssl_sock < 0)
-@@ -462,7 +611,7 @@
+@@ -462,7 +626,7 @@
 -			ssl_sock = socket(rp->ai_family, rp->ai_socktype,
 -					  rp->ai_protocol);
 -			if (ssl_sock < 0)

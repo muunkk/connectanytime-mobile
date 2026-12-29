@@ -6,8 +6,9 @@
 #include <fcntl.h>
 #include <poll.h>
 
-enum scenario { FAST, FIRST, SECOND, REFUSE_FIRST, REFUSE_SECOND, REFUSE_BOTH,
-                CANCEL_EARLY, CANCEL, PAUSE, DETACH, REJOIN, COOKIE, CACHED, RETRY };
+enum scenario { FAST, FIRST, SECOND, TIE, READY_AT_TIMEOUT, FIRST_FIN, FIRST_RESET,
+                REFUSE_FIRST, REFUSE_SECOND, REFUSE_BOTH, CANCEL_EARLY, CANCEL_AT_TIMEOUT,
+                CANCEL, PAUSE, DETACH, REJOIN, COOKIE, CACHED, RETRY };
 static enum scenario test;
 static int listener[2], peer[2];
 static int v4first, port, command_fd, lookups, protects, attempts, polls, fd[2];
@@ -66,6 +67,13 @@ static int readiness(struct pollfd *p, nfds_t count, int timeout)
             errno = EINTR;
             return -1;
         }
+        if (timeout && test == CANCEL_AT_TIMEOUT) {
+            // Queue a stop just after poll decided to report a timeout.
+            char cmd = OC_CMD_CANCEL;
+            assert(write(command_fd, &cmd, 1) == 1);
+        }
+        if (!timeout && (test == CANCEL_AT_TIMEOUT || test == READY_AT_TIMEOUT))
+            return poll(p, count, 0);
         elapsed = 250;
         return 0; // Simulate the first family's head start expiring.
     }
@@ -73,6 +81,22 @@ static int readiness(struct pollfd *p, nfds_t count, int timeout)
         (test >= CANCEL && test <= DETACH && attempts == 2)) {
         char cmd = test == PAUSE ? OC_CMD_PAUSE : test == DETACH ? OC_CMD_DETACH : OC_CMD_CANCEL;
         assert(write(command_fd, &cmd, 1) == 1);
+    }
+    if (attempts == 2 && p[0].fd >= 0 && (test == FIRST_FIN || test == FIRST_RESET)) {
+        // Lose the first path while the second still appears pending.
+        if (test == FIRST_RESET) {
+            struct linger reset = { 1, 0 };
+            assert(!setsockopt(peer[0], SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)));
+        }
+        close(peer[0]);
+        peer[0] = -1;
+        struct pollfd closed = { fd[0], POLLIN, 0 };
+        assert(poll(&closed, 1, 1000) == 1);
+        p[1].fd = -1;
+        int n = poll(p, count, 1000);
+        p[1].fd = fd[1];
+        assert(n == 1 && p[0].revents);
+        return n;
     }
     if (attempts == 2 && (test == FIRST || test == SECOND)) {
         int loser = test == FIRST ? 1 : 0;
@@ -82,7 +106,12 @@ static int readiness(struct pollfd *p, nfds_t count, int timeout)
         p[loser].fd = fd[loser];
         return n;
     }
-    return poll(p, count, timeout);
+    if (attempts == 2 && test == TIE)
+        assert(write(peer[0], "y", 1) == 1);
+    int n = poll(p, count, timeout);
+    if (attempts == 2 && (test == TIE || test == CANCEL))
+        assert((p[0].revents & POLLOUT) && (p[1].revents & POLLOUT));
+    return n;
 }
 
 #define connect dial
@@ -146,7 +175,9 @@ static void run(void)
     attempts = protects = lookups = polls = elapsed = 0;
     int out = test == REJOIN ? connect_https_socket(v) : openconnect_obtain_cookie(v);
     assert(lookups == 1 + (test == RETRY) && !!polls == (test < REJOIN));
-    assert(attempts == (test == FAST || test == CANCEL_EARLY || test >= REJOIN ? 1 : 2));
+    int single = test == FAST || test == READY_AT_TIMEOUT || test == CANCEL_EARLY ||
+                 test == CANCEL_AT_TIMEOUT || test >= REJOIN;
+    assert(attempts == (single ? 1 : 2));
     assert(protects == attempts);
     int winner = -1;
     if (test == REFUSE_BOTH) {
@@ -156,13 +187,20 @@ static void run(void)
         if (test == PAUSE) assert(v->got_pause_cmd);
         else assert(v->got_cancel_cmd && v->cancel_type == (test == DETACH ? OC_CMD_DETACH : OC_CMD_CANCEL));
     } else {
-        winner = test == SECOND || test == REFUSE_FIRST;
+        winner = test == SECOND || test == REFUSE_FIRST || test == FIRST_FIN || test == FIRST_RESET;
         int v4 = v4first ^ winner;
         assert(out >= 0 && out == fd[winner]);
         assert(v->peer_addr->sa_family == (v4 ? AF_INET : AF_INET6));
         assert(!strcmp(v->ip_info.gateway_addr, ip[v4]));
         assert(!strcmp(v->unique_hostname, v4 ? ip[v4] : "[::1]"));
         assert(!strcmp(openconnect_get_dnsname(v), "vpn.invalid"));
+        if (test == TIE) {
+            // The first address wins a tie, with all its bytes intact.
+            struct pollfd readable = { out, POLLIN, 0 };
+            char byte;
+            assert(poll(&readable, 1, 1000) == 1);
+            assert(read(out, &byte, 1) == 1 && byte == 'y');
+        }
         assert(write(out, "x", 1) == 1);
         close(out);
     }
