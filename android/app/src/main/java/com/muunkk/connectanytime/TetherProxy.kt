@@ -325,7 +325,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                     } catch (_: Exception) { close() } finally { uploadDone.countDown() }
                 }
                 if (tunnel) {
-                    ProxyInput.tunnel(remote.getInputStream()) { traffic(false, it) }.copyTo(client.getOutputStream(), 16384)
+                    ProxyInput.tunnel(remote.getInputStream()) { traffic(false, it) }.relayTunnel(client.getOutputStream())
                 } else {
                     val incoming = ProxyInput(remote.getInputStream()) { traffic(false, it) }
                     var response: ProxyProtocol.Head

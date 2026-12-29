@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.FilterInputStream
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -159,6 +160,59 @@ class TetherProxyInputTest {
         } finally { workers.shutdownNow() }
     }
 
+    @Test fun tunnelUsesOneSmallBufferThroughHandshakeThenReusesOneBulkBuffer() {
+        val payload = ByteArray(1024 * 1024 + 17) { (it xor (it shr 12)).toByte() }
+        val buffers = mutableListOf<ByteArray>()
+        val source = object : FilterInputStream(payload.inputStream()) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                buffers.add(b)
+                return super.read(b, off, len)
+            }
+        }
+        val output = ByteArrayOutputStream()
+        var counted = 0
+        ProxyInput.tunnel(source) { counted += it }.relayTunnel(output)
+        assertArrayEquals(payload, output.toByteArray())
+        assertEquals(payload.size, counted)
+        assertEquals(1024, buffers.first().size)
+        assertEquals(16384, buffers.last().size)
+        // Eight waits on the small buffer, each followed by a temporary burst array.
+        val prefix = buffers.take(16).chunked(2)
+        prefix.forEach { assertSame(buffers.first(), it.first()) }
+        prefix.forEach { (_, burst) -> assertEquals(1, buffers.count { it === burst }) }
+        buffers.drop(16).forEach { assertSame(buffers.last(), it) }
+    }
+
+    @Test fun queuedMessagesLeaveTheTunnelInOneWrite() {
+        // 1,024 bytes has nothing queued behind it and must not wait for another read.
+        val sizes = listOf(700, 1024, 1150, 1750, 2030, 3300, 6500, 16384)
+        for (upload in listOf(true, false)) {
+            val pending = ArrayDeque(sizes)
+            var left = 0
+            val writes = mutableListOf<Int>()
+            val source = object : InputStream() {
+                override fun read(): Int = error("Unexpected single-byte read")
+                override fun available() = left
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (left == 0) {
+                        // The peer sends each message only after the previous one arrives.
+                        assertEquals(sizes.take(sizes.size - pending.size), writes)
+                        left = pending.removeFirstOrNull() ?: return -1
+                    }
+                    return minOf(left, len).also { left -= it }
+                }
+            }
+            val out = object : ByteArrayOutputStream() {
+                override fun write(b: ByteArray, off: Int, len: Int) { writes.add(len) }
+            }
+            var counted = 0
+            val input = if (upload) ProxyInput(source) { counted += it } else ProxyInput.tunnel(source) { counted += it }
+            input.relayTunnel(out)
+            assertEquals(sizes, writes)
+            assertEquals(sizes.sum(), counted)
+        }
+    }
+
     @Test fun loopbackTunnelForwardsBeforeFinAndKeepsUploadingAfterServerFin() {
         val worker = Executors.newSingleThreadExecutor()
         try {
@@ -180,7 +234,7 @@ class TetherProxyInputTest {
                     server.shutdownOutput()
                     var down = 0
                     val incoming = ProxyInput.tunnel(remote.getInputStream()) { down += it }
-                    incoming.copyTo(local.getOutputStream(), 16384)
+                    incoming.relayTunnel(local.getOutputStream())
                     local.shutdownOutput()
                     assertEquals(42, client.getInputStream().read())
                     assertEquals(-1, client.getInputStream().read())
@@ -217,7 +271,7 @@ class TetherProxyInputTest {
                 input.unread(input.read())
                 assertTrue(ProxyProtocol.http(input).connect)
                 val forwarded = ByteArrayOutputStream()
-                val upload = worker.submit { input.copyTo(forwarded, 16384) }
+                val upload = worker.submit { input.relayTunnel(forwarded) }
                 assertTrue(refill.await(3, TimeUnit.SECONDS))
                 local.close()
                 val failure = assertThrows(ExecutionException::class.java) { upload.get(3, TimeUnit.SECONDS) }
@@ -243,7 +297,7 @@ class TetherProxyInputTest {
                 val out = ByteArrayOutputStream()
                 server.getOutputStream().write(byteArrayOf(1, 2, 3))
                 val download = worker.submit {
-                    if (tunnel) ProxyInput.tunnel(source) { counted += it }.copyTo(out, 16384)
+                    if (tunnel) ProxyInput.tunnel(source) { counted += it }.relayTunnel(out)
                     else {
                         val head = ProxyProtocol.Head("HTTP/1.1 200 OK", listOf("Content-Length" to "32768"))
                         ProxyProtocol.body(ProxyInput(source) { counted += it }, out, head)
@@ -259,12 +313,22 @@ class TetherProxyInputTest {
         } finally { worker.shutdownNow() }
     }
 
-    @Test fun chunkBackpressureStopsRefillsUntilWriteIsCancelled() {
+    @Test fun chunkAndTunnelBackpressureStopRefillsUntilWriteIsCancelled() {
+        checkBlockedWrite(tunnel = false)
+        checkBlockedWrite(tunnel = true)
+        // Fail partway through the last temporary burst and the first bulk write.
+        checkBlockedWrite(tunnel = true, beforeWrite = 7 * 16384)
+        checkBlockedWrite(tunnel = true, beforeWrite = 8 * 16384)
+    }
+
+    private fun checkBlockedWrite(tunnel: Boolean, beforeWrite: Int = 0) {
         val worker = Executors.newSingleThreadExecutor()
         val writing = CountDownLatch(1)
         val cancel = CountDownLatch(1)
         val out = object : ByteArrayOutputStream() {
             override fun write(b: ByteArray, off: Int, len: Int) {
+                if (size() < beforeWrite) return super.write(b, off, len)
+                if (tunnel) super.write(b, off, 17)
                 writing.countDown()
                 check(cancel.await(5, TimeUnit.SECONDS))
                 throw SocketException("closed")
@@ -272,16 +336,22 @@ class TetherProxyInputTest {
         }
         try {
             val head = ProxyProtocol.Head("HTTP/1.1 200 OK", listOf("Transfer-Encoding" to "chunked"))
-            val source = ("4000\r\n" + "a".repeat(16384) + "\r\n0\r\n\r\n").byteInputStream()
+            val payload = ByteArray(10 * 16384) { (it xor (it shr 10)).toByte() }
+            val source = if (tunnel) payload.inputStream()
+                else ("4000\r\n" + "a".repeat(16384) + "\r\n0\r\n\r\n").byteInputStream()
+            val expectedRead = beforeWrite + if (tunnel) 16384 else 1024
             var counted = 0
-            val input = ProxyInput(source) { counted += it }
-            val download = worker.submit { input.body(out, head) }
+            val download = worker.submit {
+                if (tunnel) ProxyInput.tunnel(source) { counted += it }.relayTunnel(out)
+                else ProxyInput(source) { counted += it }.body(out, head)
+            }
             assertTrue(writing.await(3, TimeUnit.SECONDS))
-            assertEquals(1024, counted)
+            assertEquals(expectedRead, counted)
             cancel.countDown()
             val failure = assertThrows(ExecutionException::class.java) { download.get(3, TimeUnit.SECONDS) }
             assertTrue(failure.cause is SocketException)
-            assertEquals(1024, counted)
+            assertEquals(expectedRead, counted)
+            if (tunnel) assertArrayEquals(payload.copyOf(beforeWrite + 17), out.toByteArray())
         } finally {
             cancel.countDown()
             worker.shutdownNow()

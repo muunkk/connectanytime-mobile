@@ -15,6 +15,13 @@ internal class ProxyInput private constructor(private val socket: Metered) :
     companion object {
         // Raw CONNECT/SOCKS downloads never parse headers or need pushback.
         fun tunnel(source: InputStream, onRead: IntConsumer): InputStream = Metered(source, onRead)
+
+        // Bytes a tunnel can read now. available() stays 0 so buffered wrappers never probe.
+        fun queued(input: InputStream): Int = when (input) {
+            is ProxyInput -> input.socket.queued()
+            is Metered -> input.queued()
+            else -> input.available()
+        }
     }
 
     // Count below the buffer so read-ahead counts once. Drain before *every*
@@ -34,6 +41,7 @@ internal class ProxyInput private constructor(private val socket: Metered) :
 
         // Return a short read immediately without probing the socket for more.
         override fun available() = 0
+        fun queued(): Int = `in`.available()
     }
 
     fun body(output: OutputStream, head: ProxyProtocol.Head) {
@@ -75,4 +83,32 @@ internal class ProxyInput private constructor(private val socket: Metered) :
             socket.flush()
         }
     }
+}
+
+// Wait on 1 KiB so quiet tunnels do not keep 16 KiB per direction. Forward short
+// reads immediately and grow just once for sustained traffic.
+internal fun InputStream.relayTunnel(output: OutputStream) {
+    if (forwardTunnelPrefix(output)) copyTo(output, 16384)
+}
+
+// Return before allocating the bulk buffer so the small array can be reclaimed.
+private fun InputStream.forwardTunnelPrefix(output: OutputStream): Boolean {
+    val buffer = ByteArray(1024)
+    var fullReads = 0
+    while (fullReads < 8) {
+        val count = read(buffer)
+        if (count < 0) return false
+        val queued = if (count == buffer.size) ProxyInput.queued(this) else 0
+        if (queued > 0) forwardBurst(buffer, queued, output) else output.write(buffer, 0, count)
+        if (count == buffer.size) fullReads++
+    }
+    return true
+}
+
+// Send a message larger than the small buffer in one write. Splitting it lets Nagle
+// hold the tail for a round trip. Only this call keeps the larger array.
+private fun InputStream.forwardBurst(prefix: ByteArray, queued: Int, output: OutputStream) {
+    val burst = prefix.copyOf(minOf(prefix.size + queued, 16384))
+    val count = read(burst, prefix.size, burst.size - prefix.size)
+    output.write(burst, 0, prefix.size + maxOf(count, 0))
 }

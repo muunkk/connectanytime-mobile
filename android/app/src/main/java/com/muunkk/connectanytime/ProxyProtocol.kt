@@ -52,7 +52,7 @@ internal fun allowedPeer(local: InetAddress, prefix: Int, peer: InetAddress, ass
 
 internal fun uploadProxyRequest(input: InputStream, remote: Socket, head: ProxyProtocol.Head?) {
     if (head == null) {
-        input.copyTo(remote.getOutputStream(), 16384)
+        input.relayTunnel(remote.getOutputStream())
         remote.shutdownOutput()
     } else if (input is ProxyInput) input.body(remote.getOutputStream(), head)
     else ProxyProtocol.body(input, remote.getOutputStream(), head)
