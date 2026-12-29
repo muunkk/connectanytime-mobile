@@ -1,0 +1,13 @@
+--- a/lzs.c
++++ b/lzs.c
+@@ -134 +134,9 @@
+-		while (length) {
++		/* An offset of one repeats the previous byte. Keep short
++		 * matches in the loop to avoid the cost of a small memset. */
++		if (length >= 16 && offset == 1) {
++			memset(dst + outlen, dst[outlen - 1], length);
++			outlen += length;
++			continue;
++		}
++
++		while (length) {
