@@ -20,6 +20,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 /** The pref behind each share switch. */
 internal fun shareKey(link: TetherLink) = if (link == TetherLink.Usb) "shareWithTether" else "shareOverHotspot"
@@ -54,12 +55,12 @@ internal fun rememberShares(store: Store, link: TetherLink): Boolean {
  */
 @Composable
 internal fun SharingCard(store: Store, vpn: VpnState, modifier: Modifier = Modifier) {
-    val share by ConnectApp.tetherShare.collectAsState()
+    val share by ConnectApp.tetherShare.collectAsStateWithLifecycle()
     // Traffic changes frequently. Only device membership affects the card and row backgrounds.
-    val usage = ConnectApp.tetherUsage.collectAsState()
+    val usage = ConnectApp.tetherUsage.collectAsStateWithLifecycle()
     val usb by remember(usage) { derivedStateOf { usage.value.usb.devices } }
     val hotspot by remember(usage) { derivedStateOf { usage.value.hotspot.devices } }
-    val uplink by ConnectApp.uplink.collectAsState()
+    val uplink by ConnectApp.uplink.collectAsStateWithLifecycle()
     val usbOn = rememberShares(store, TetherLink.Usb)
     val hotspotOn = rememberShares(store, TetherLink.Hotspot)
     val motion = MaterialTheme.motionScheme
