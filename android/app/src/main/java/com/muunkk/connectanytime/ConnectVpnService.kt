@@ -165,16 +165,18 @@ class ConnectVpnService : VpnService() {
                     refreshNetwork()
                     val wait = attempt * 5_000L
                     // With no handle even pinned DNS returns EAI_AGAIN. Save this
-                    // otherwise wasted attempt for a return during the wait. A failed
-                    // early resume still leaves the next scheduled attempt intact.
+                    // otherwise wasted attempt for a return during the wait. An early
+                    // resume ends by the next scheduled attempt and never replaces it.
                     val retryAt = if (attempt <= 2 && underlying == null && !manual && !manualRequested) {
                         awaitStartupNetwork(wait) ?: continue
                     } else null
-                    val result = resume(checkNotNull(saved))
+                    val result = resume(checkNotNull(saved), retryAt)
                     if (result == 0) break
                     checkNotStopping()
                     if (result == NativeBridge.SESSION_ENDED) { store.clearSession(); saved = null; refused = true; break }
-                    if (manual || manualRequested) break
+                    // Connect tapped during an early resume: still try the scheduled one
+                    // before a password and Duo.
+                    if (retryAt == null && (manual || manualRequested)) break
                     if (attempt == 4) error(getString(R.string.unreachable))
                     pause(retryAt?.let(stopSignal::remaining) ?: wait)
                 }
@@ -322,24 +324,25 @@ class ConnectVpnService : VpnService() {
         refreshNetwork(network)
         return retryAt
     }
-    private fun resume(saved: SavedSession): Int {
-        var (result, error) = resumeWith(saved.native())
+    private fun resume(saved: SavedSession, deadline: Long? = null): Int {
+        var (result, error) = resumeWith(saved.native(), deadline)
         if (result == NativeBridge.SESSION_ENDED && saved.candidate.isNotEmpty()) {
             // A reconnect sent the server a newer key and never heard back: it may hold
             // that one. One more CONNECT, no password and no Duo.
             log(getString(R.string.rejoin_candidate))
-            resumeWith(saved.candidateNative()).let { result = it.first; error = it.second }
+            resumeWith(saved.candidateNative(), deadline).let { result = it.first; error = it.second }
         }
         if (result != 0) log(getString(R.string.rejoin_error, error))
         return result
     }
-    /** One CONNECT with a saved cookie; on failure, the native error and no session. */
-    private fun resumeWith(values: Array<String>): Pair<Int, String> {
+    /** One CONNECT with a saved cookie; on failure, the native error and no session.
+     *  Detached after 30 s, or at [deadline]: that keeps the server's session. */
+    private fun resumeWith(values: Array<String>, deadline: Long?): Pair<Int, String> {
         val s = newSession("")
         val token = generation
         val timer = deadlines.scheduleWithFixedDelay({
             synchronized(sessionLock) { if (session == s && generation == token) native.command(s, NativeBridge.DETACH) }
-        }, 30, 1, TimeUnit.SECONDS)
+        }, deadline?.let(stopSignal::remaining) ?: 30_000L, 1_000L, TimeUnit.MILLISECONDS)
         val result = try { native.resume(s, values) } finally { timer.cancel(false) }
         if (result == 0) return result to ""
         val error = native.error(s)

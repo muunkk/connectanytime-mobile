@@ -13,6 +13,7 @@ import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.WorkManager
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -39,6 +40,7 @@ class StartupNetworkTest {
     @Implements(Store::class, isInAndroidSdk = false)
     class Session {
         @Implementation fun session() = SavedSession("example.invalid", "demo", "test", "stub", "example.invalid", "")
+        @Implementation fun password() = "stub"
     }
 
     @Implements(NativeBridge::class, isInAndroidSdk = false)
@@ -47,6 +49,9 @@ class StartupNetworkTest {
             @JvmStatic @Implementation fun __staticInitializer__() {}
             val attempts = LinkedBlockingQueue<Long>()
             var slow = false
+            val logins = LinkedBlockingQueue<Int>()
+            var duringResume: () -> Unit = {}
+            var detached = CountDownLatch(0)
         }
         private var network = 0L
         @Implementation fun setNetwork(handle: Long) { network = handle }
@@ -54,11 +59,13 @@ class StartupNetworkTest {
         @Implementation fun resume(handle: Long, saved: Array<String>): Int {
             if (slow) SystemClock.sleep(5100) // Advance Robolectric uptime past the first retry.
             attempts.add(network)
+            duringResume()
             return -1 // Ordinary transport failure, including a validated but unreachable server.
         }
         @Implementation fun error(handle: Long) = "offline"
         @Implementation fun free(handle: Long) {}
-        @Implementation fun command(handle: Long, command: Int) {}
+        @Implementation fun connect(handle: Long): Int { logins.add(attempts.size); return -1 }
+        @Implementation fun command(handle: Long, command: Int) { if (command == NativeBridge.DETACH) detached.countDown() }
     }
 
     @Implements(ConnectivityManager::class)
@@ -100,6 +107,8 @@ class StartupNetworkTest {
         networks.clearAllNetworks()
         Bridge.attempts.clear()
         Bridge.slow = false
+        Bridge.logins.clear()
+        Bridge.duringResume = {}
         app.store.prefs.edit().clear().putString("user", "demo").putString("server", "example.invalid")
             .putString("session", "stub").commit()
     }
@@ -177,6 +186,48 @@ class StartupNetworkTest {
         callback.onCapabilitiesChanged(wifi, caps)
         repeat(2) { assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS)) }
         disconnect()
+    }
+
+    @Test fun hungEarlyResumeYieldsToTheScheduledRetryOnTheNewNetwork() {
+        val callback = start()
+        restore()
+        SystemClock.sleep(4000)
+        Bridge.detached = CountDownLatch(1)
+        val yielded = LinkedBlockingQueue<Boolean>()
+        Bridge.duringResume = {
+            Bridge.duringResume = {}
+            yielded.add(Bridge.detached.await(3, TimeUnit.SECONDS)) // One second of the wait remains.
+        }
+        callback.onCapabilitiesChanged(wifi, caps)
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        val mobile = ShadowNetwork.newInstance(87)
+        networks.removeNetwork(wifi)
+        networks.addNetwork(mobile, ShadowNetworkInfo.newInstance(NetworkInfo.DetailedState.CONNECTED,
+            ConnectivityManager.TYPE_MOBILE, 0, true, true))
+        networks.setNetworkCapabilities(mobile, caps)
+        assertEquals(true, yielded.poll(4, TimeUnit.SECONDS))
+        SystemClock.sleep(1000)
+        assertEquals(mobile.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        disconnect()
+    }
+
+    @Test fun connectDuringEarlyResumeKeepsTheScheduledResumeBeforeLogin() {
+        val callback = start()
+        restore()
+        SystemClock.sleep(4700)
+        Bridge.duringResume = {
+            Bridge.duringResume = {}
+            service.onStartCommand(Intent(ConnectVpnService.CONNECT), 0, 2)
+        }
+        callback.onCapabilitiesChanged(wifi, caps)
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        assertNull(Bridge.logins.poll(100, TimeUnit.MILLISECONDS))
+        SystemClock.sleep(300)
+        // The login sees the scheduled resume already recorded, and there is only one.
+        assertEquals(1, Bridge.logins.poll(2, TimeUnit.SECONDS))
+        assertEquals(wifi.networkHandle, Bridge.attempts.poll(2, TimeUnit.SECONDS))
+        queue.submit {}.get(3, TimeUnit.SECONDS)
+        assertTrue(Bridge.logins.isEmpty() && Bridge.attempts.isEmpty())
     }
 
     @Test fun registrationFailureStillAllowsRecoveryDuringSecondWait() {
