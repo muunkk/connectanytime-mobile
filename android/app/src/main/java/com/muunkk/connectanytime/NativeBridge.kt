@@ -25,6 +25,8 @@ class NativeBridge {
     external fun config(handle: Long): Array<String>?
     external fun run(handle: Long, fd: Int): Int
     external fun abortBeforePassword(handle: Long): Boolean
+    /** Whether [DETACH] could interrupt a resume started now even if its DNS stalls. */
+    external fun lookupCanStop(): Boolean
     external fun command(handle: Long, command: Int)
     external fun free(handle: Long)
     companion object {

@@ -317,7 +317,8 @@ class ConnectVpnService : VpnService() {
         // In the last 100 ms a fast failure could put two resumes almost back
         // to back. Keep just the scheduled attempt at its original deadline.
         val remaining = stopSignal.remaining(retryAt)
-        if (network == null || manualRequested || remaining <= 100L) {
+        // An early resume that couldn't be stopped would hold up the scheduled one.
+        if (network == null || manualRequested || remaining <= 100L || !native.lookupCanStop()) {
             pause(remaining)
             return null
         }
@@ -340,12 +341,20 @@ class ConnectVpnService : VpnService() {
     private fun resumeWith(values: Array<String>, deadline: Long?): Pair<Int, String> {
         val s = newSession("")
         val token = generation
+        var returned = false
+        var detached = false
         val timer = deadlines.scheduleWithFixedDelay({
-            synchronized(sessionLock) { if (session == s && generation == token) native.command(s, NativeBridge.DETACH) }
+            synchronized(sessionLock) {
+                if (!returned && session == s && generation == token) { detached = true; native.command(s, NativeBridge.DETACH) }
+            }
         }, deadline?.let(stopSignal::remaining) ?: 30_000L, 1_000L, TimeUnit.MILLISECONDS)
-        val result = try { native.resume(s, values) } finally { timer.cancel(false) }
+        var result = try { native.resume(s, values) } finally { timer.cancel(false) }
+        val late = synchronized(sessionLock) { returned = true; detached }
+        // Detached just as it succeeded: the connection would drop as soon as it ran.
+        // The scheduled resume is due now, so leave it to that.
+        if (result == 0 && late && deadline != null) result = NativeBridge.UNREACHABLE
         if (result == 0) return result to ""
-        val error = native.error(s)
+        val error = native.error(s).ifEmpty { "Timed out." }
         freeSession()
         return result to error
     }
