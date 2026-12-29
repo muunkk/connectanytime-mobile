@@ -68,16 +68,20 @@ static void log_server_limits(struct ocb_session *s) {
     static const char *limits[] = { "X-CSTP-Lease-Duration", "X-CSTP-Session-Timeout",
         "X-CSTP-Session-Timeout-Remaining", "X-CSTP-Idle-Timeout",
         "X-CSTP-Disconnected-Timeout", "X-CSTP-Session-Timeout-Alert-Interval", NULL };
+    static const char split[] = "X-CSTP-Split-";
     const struct oc_vpn_option *opt = NULL;
     if (openconnect_get_ip_info(s->vpn, NULL, &opt, NULL)) return;
     // Only the ones that changed since they were last logged, so reconnects through
     // the night don't push older lines out of the Activity log.
-    for (; opt; opt = opt->next)
-        for (int i = 0; opt->option && opt->value && limits[i]; i++)
+    for (; opt; opt = opt->next) {
+        // OpenConnect keeps one option per split route. None can be a session limit.
+        if (!opt->option || !opt->value || !strncmp(opt->option, split, sizeof split - 1)) continue;
+        for (int i = 0; limits[i]; i++)
             if (!strcasecmp(opt->option, limits[i]) && strcmp(s->limits_logged[i], opt->value)) {
                 snprintf(s->limits_logged[i], sizeof s->limits_logged[i], "%s", opt->value);
                 logf_(s, PRG_INFO, "Server limit %s: %s", opt->option + 7, opt->value);
             }
+    }
 }
 
 // OpenSSL on iOS has no CA store, so OpenConnect asks us. Verify the server's
@@ -270,7 +274,11 @@ static char *join_routes(struct oc_split_include *list) {
     if (!len) return NULL;
     char *out = calloc(1, len + 1), *p = out;
     if (!out) return NULL;
-    for (struct oc_split_include *r = list; r; r = r->next) p += sprintf(p, "%s\n", r->route);
+    for (struct oc_split_include *r = list; r; r = r->next) {
+        p = stpcpy(p, r->route);
+        *p++ = '\n';
+    }
+    *p = '\0';
     return out;
 }
 
@@ -305,11 +313,19 @@ int ocb_get_config(ocb_session *s, ocb_config *out) {
 static char *config_key(const ocb_config *c) {
     const char *parts[] = { c->addr, c->netmask, c->addr6, c->dns[0], c->dns[1], c->dns[2],
                             c->domain, c->gateway, c->split_includes, c->split_excludes, c->split_dns };
-    size_t n = sizeof parts / sizeof *parts, len = 16;
-    for (size_t i = 0; i < n; i++) len += (parts[i] ? strlen(parts[i]) : 0) + 1;
+    enum { n = sizeof parts / sizeof *parts };
+    size_t sizes[n], len = 16;
+    for (size_t i = 0; i < n; i++) {
+        sizes[i] = parts[i] ? strlen(parts[i]) : 0;
+        len += sizes[i] + 1;
+    }
     char *key = calloc(1, len), *p = key;
     if (!key) return NULL;
-    for (size_t i = 0; i < n; i++) p += sprintf(p, "%s|", parts[i] ? parts[i] : "");
+    for (size_t i = 0; i < n; i++) {
+        if (sizes[i]) memcpy(p, parts[i], sizes[i]);
+        p += sizes[i];
+        *p++ = '|';
+    }
     sprintf(p, "%d", c->mtu);
     return key;
 }
