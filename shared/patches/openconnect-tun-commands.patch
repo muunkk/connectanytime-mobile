@@ -1,0 +1,36 @@
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -22 +22,2 @@
+-#include <unistd.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
+@@ -89 +90,3 @@
+-	while ((this = dequeue_packet(&vpninfo->incoming_queue))) {
++	enum { cmd_interval = 128 };
++	int remaining = cmd_interval;
++	while ((this = dequeue_packet(&vpninfo->incoming_queue))) {
+@@ -101 +104,13 @@
+-		free_pkt(vpninfo, this);
++		free_pkt(vpninfo, this);
++
++		/* Leave dispatch (including TUN replacement) to the main loop.
++		 * Report work on yield so a stats request cannot strand the
++		 * remaining packets waiting for an unrelated socket event. */
++		if (!--remaining && vpninfo->incoming_queue.head) {
++			int bytes;
++			remaining = cmd_interval;
++			if (vpninfo->got_cancel_cmd || vpninfo->got_pause_cmd ||
++			    (vpninfo->cmd_fd >= 0 &&
++			     !ioctl(vpninfo->cmd_fd, FIONREAD, &bytes) && bytes > 0))
++				return 1;
++		}
+@@ -250,2 +265,7 @@
+-		if (vpninfo->need_poll_cmd_fd)
+-			poll_cmd_fd(vpninfo, 0);
++		if (vpninfo->need_poll_cmd_fd) {
++			int old_tun = vpninfo->tun_fd;
++			poll_cmd_fd(vpninfo, 0);
++			/* The stats handler can also replace an already blocked TUN. */
++			if (old_tun != vpninfo->tun_fd && vpninfo->incoming_queue.head)
++				did_work++;
++		}
