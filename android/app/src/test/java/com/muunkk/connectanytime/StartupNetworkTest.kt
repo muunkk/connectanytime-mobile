@@ -2,6 +2,7 @@
 
 package com.muunkk.connectanytime
 
+import android.app.Application
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.ConnectivityManager.NetworkCallback
@@ -10,6 +11,8 @@ import android.net.NetworkInfo
 import android.net.NetworkRequest
 import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.WorkManager
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -103,6 +106,14 @@ class StartupNetworkTest {
         controller.destroy()
         assertTrue(queue.awaitTermination(5, TimeUnit.SECONDS))
         assertTrue(networks.networkCallbacks.isEmpty())
+    }
+
+    @After fun awaitWorkManagerStartup() {
+        // Finish background SQLite startup before Robolectric switches SDKs.
+        val application: Application = app
+        if (application is Configuration.Provider) {
+            WorkManager.getInstance(application).getWorkInfosByTag("startup-test").get(10, TimeUnit.SECONDS)
+        }
     }
 
     private fun start(): NetworkCallback {
