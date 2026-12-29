@@ -104,8 +104,9 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     private fun bindings(): Set<Binding> {
         val before = upstream()
         val found = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-            .filter { it.isUp && !it.isLoopback && !it.isPointToPoint }
+            // Only query interface flags for possible downstream links.
             .mapNotNull { iface -> tetherLink(iface.name, tethered, before)?.let { iface to it } }
+            .filter { (iface, _) -> iface.isUp && !iface.isLoopback && !iface.isPointToPoint }
             .flatMap { (iface, link) -> iface.interfaceAddresses.filter { it.address is Inet4Address && !it.address.isLoopbackAddress && !it.address.isLinkLocalAddress && it.networkPrefixLength in 1..32 }
                 .map { Binding(iface.name, link, it.address, it.networkPrefixLength.toInt()) } }
         // Check again after reading the addresses: if the hotspot's interface became the phone's
@@ -119,7 +120,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     private fun hotspotSuspected(): Boolean = runCatching {
         val upstream = upstream()
         NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().any { iface ->
-            iface.isUp && wifiTetherName(iface.name) && iface.name !in upstream &&
+            wifiTetherName(iface.name) && iface.name !in upstream && iface.isUp &&
                 iface.interfaceAddresses.any { it.address is Inet4Address && !it.address.isLinkLocalAddress }
         }
     }.getOrDefault(false)
