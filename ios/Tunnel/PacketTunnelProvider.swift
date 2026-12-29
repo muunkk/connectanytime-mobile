@@ -12,6 +12,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var _stopping = false
     /// The single retry wait on `queue`, under sessionLock.
     private var _retryWait: DispatchSemaphore?
+    /// An early rejoin was given up on, so this start makes no more (see resumeEarly).
+    /// Only touched on `queue`.
+    private var earlyGaveUp = false
     /// The rejoin under way, so a timer can abort it if it hangs (under sessionLock).
     private var _resumeToken: UUID?
     /// Likewise the login under way (see connectWithDeadline), and whether it ran out of time.
@@ -169,21 +172,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// A refusal ends the saved session. A network failure leaves it available
     /// for the next automatic start, even when the server might hold a newer key.
+    /// If the network comes back during a wait, one extra try is made right away. The four
+    /// scheduled ones still happen when they would have, so an extra try that fails, or
+    /// hangs, costs nothing: seven at most.
     private func restore(_ saved: SavedSession, manual: Bool) throws -> OpaquePointer? {
         var message = [CChar](repeating: 0, count: 512)
         var attempt = 1
+        /// Whether the server ended the session.
+        func ended(_ result: Int32) throws -> Bool {
+            if stopping { throw failure("Cancelled.") }
+            guard result == OCB_SESSION_ENDED else { return false }
+            log("The server has ended the saved session")
+            sessionStore.clear()
+            return true
+        }
         while true {
             let (resumed, result) = resume(saved, err: &message)
             if let resumed { return resumed }
-            if stopping { throw failure("Cancelled.") }
-            if result == OCB_SESSION_ENDED {
-                log("The server has ended the saved session")
-                sessionStore.clear()
-                return nil
-            }
-            if manual { return nil }
+            if try ended(result) || manual { return nil }
             guard attempt < 4 else { throw failure(String(cString: message)) }
-            guard sleepUnlessStopping(Double(attempt) * 5) else { throw failure("Cancelled.") }
+            let retryAt = ContinuousClock.now + .seconds(Double(attempt) * 5)
+            if networkReturns(saved, before: retryAt) {
+                let (resumed, result) = resumeEarly(saved, until: retryAt)
+                if let resumed { return resumed }
+                if try ended(result) { return nil }
+            }
+            guard pause(until: retryAt) else { throw failure("Cancelled.") }
             attempt += 1
         }
     }
@@ -259,7 +273,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// A new OpenConnect session, set as the current one. Nil if creating it failed
     /// or the tunnel is already stopping.
-    private func newSession(server: String, user: String, password: String) -> OpaquePointer? {
+    /// `early`: nil too once that rejoin has been given up on.
+    private func newSession(server: String, user: String, password: String,
+                            early: EarlyResume? = nil) -> OpaquePointer? {
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         guard let s = ocb_new(server, user, password, AppConfig.duoSecondPassword, { ctx, _, line in
             guard let ctx, let line else { return }
@@ -288,8 +304,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // Checked under the lock stopTunnel takes, so a stop can't slip in between and
         // leave this session running, say waiting for Duo.
         let stopped = sessionLock.withLock {
-            if !_stopping { session = s }
-            return _stopping
+            let stopped = _stopping || early?.over == true
+            if !stopped { session = s }
+            return stopped
         }
         if stopped { ocb_free(s) }
         return stopped ? nil : s
@@ -337,14 +354,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// left a candidate (see SavedSession), that's tried too, once, before the session
     /// counts as ended. If the candidate's attempt fails some other way, such as the
     /// network dropping, the result is that failure, not the cookie's refusal: the
-    /// session is kept and the caller tries again later. Blocks; call on `queue`.
-    private func resume(_ saved: SavedSession, err: inout [CChar]) -> (OpaquePointer?, Int32) {
+    /// session is kept and the caller tries again later. Blocks; call on `queue`, or for
+    /// `early` while `queue` waits for it.
+    private func resume(_ saved: SavedSession, err: inout [CChar],
+                        early: EarlyResume? = nil) -> (OpaquePointer?, Int32) {
         var failed = false // the last attempt's ocb_resume failed, and `err` says why
         let (s, result) = saved.rejoin(refused: { $0.1 == OCB_SESSION_ENDED }) { cookie, isCandidate in
             // The last reconnect sent the server a newer key and never heard back: the
             // server may hold that one. One more request; no password, no Duo.
             if isCandidate { log("The saved session key was refused; trying the newer one") }
-            let attempt = resumeOnce(saved, cookie: cookie, err: &err)
+            let attempt = resumeOnce(saved, cookie: cookie, err: &err, early: early)
             failed = attempt.failed
             return (attempt.session, attempt.result)
         }
@@ -355,11 +374,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// One attempt at rejoining `saved`, presenting `cookie`. `failed`: ocb_resume ran
     /// and failed, leaving its reason in `err`. A connect or TLS handshake has no timeout
     /// of its own, so an attempt that hangs is aborted after 30 s.
-    private func resumeOnce(_ saved: SavedSession, cookie: String,
-                            err: inout [CChar]) -> (session: OpaquePointer?, result: Int32, failed: Bool) {
-        guard let s = newSession(server: server, user: user, password: "") else { return (nil, -1, false) }
+    private func resumeOnce(_ saved: SavedSession, cookie: String, err: inout [CChar],
+                            early: EarlyResume?) -> (session: OpaquePointer?, result: Int32, failed: Bool) {
+        guard let s = newSession(server: server, user: user, password: "", early: early) else { return (nil, -1, false) }
         let token = UUID()
-        sessionLock.withLock { _resumeToken = token }
+        sessionLock.withLock { if session == s { _resumeToken = token } } // else given up on: see below
         let timer = DispatchSource.makeTimerSource(queue: .global())
         timer.schedule(deadline: .now() + 30, repeating: 1)
         var logged = false
@@ -377,10 +396,70 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         timer.resume()
         defer { timer.cancel() }
         let result = ocb_resume(s, saved.url, cookie, saved.dnsName, saved.ip, &err, err.count)
-        sessionLock.withLock { _resumeToken = nil }
+        // Given up on meanwhile (see resumeEarly): `session` may already be the next one.
+        let current = sessionLock.withLock {
+            if session == s { _resumeToken = nil }
+            return session == s
+        }
+        guard current else {
+            ocb_free(s)
+            return (nil, -1, false)
+        }
         if result == 0 { return (s, 0, false) }
         freeSession()
         return (nil, result, true)
+    }
+
+    /// A rejoin made before its scheduled time. Both under sessionLock.
+    private final class EarlyResume {
+        var result: (OpaquePointer?, Int32)?
+        var over = false // given up on: it must leave `session` alone and free its own
+    }
+
+    /// Rejoins `saved` ahead of the try due at `retryAt`, giving up by then so that one
+    /// isn't held up. On a thread of its own: a name lookup can't be interrupted, so one
+    /// that hangs is left to end by itself. Detaching keeps the server's session.
+    /// Whether it got through or was given up on is settled under the lock, so one that
+    /// succeeds just then is either used or freed, never used after being told to stop.
+    private func resumeEarly(_ saved: SavedSession, until retryAt: ContinuousClock.Instant) -> (OpaquePointer?, Int32) {
+        let early = EarlyResume()
+        let done = DispatchSemaphore(value: 0)
+        Thread { // keeps self, which OpenConnect's callbacks use, until it returns
+            var err = [CChar](repeating: 0, count: 512)
+            let result = self.resume(saved, err: &err, early: early)
+            let unwanted = self.sessionLock.withLock {
+                if !early.over { early.result = result }
+                return early.over ? result.0 : nil
+            }
+            if let unwanted { ocb_free(unwanted) }
+            done.signal()
+        }.start()
+        pause(until: retryAt, orSignal: done)
+        return sessionLock.withLock {
+            if let result = early.result { return result }
+            early.over = true
+            earlyGaveUp = true
+            if let s = session, !_stopping { ocb_detach(s) } // stopTunnel has told it already
+            session = nil
+            _resumeToken = nil
+            return (nil, -1)
+        }
+    }
+
+    /// Waits for the network to come back, until `retryAt` at the latest. False if it
+    /// didn't, or so late that the scheduled try is as good. Not once an early rejoin has
+    /// been given up on: its lookup may still be stuck, and they mustn't pile up.
+    private func networkReturns(_ saved: SavedSession, before retryAt: ContinuousClock.Instant) -> Bool {
+        guard !earlyGaveUp,
+              let host = saved.dnsName ?? URL(string: saved.url)?.host else { return false }
+        let wake = DispatchSemaphore(value: 0)
+        let network = NetworkReturn(host: host) { wake.signal() }
+        defer { network.cancel() }
+        while pause(until: retryAt, orSignal: wake), ContinuousClock.now < retryAt {
+            // Not if it went away again just now.
+            if network.ready { return retryAt - ContinuousClock.now > .milliseconds(100) }
+        }
+        return false
     }
 
     /// Logs in on `s` (ocb_connect). Reaching the server has no timeout of its own, and a
@@ -428,8 +507,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// Waits, returning early (false) if the tunnel is stopping.
     private func sleepUnlessStopping(_ seconds: Double) -> Bool {
-        let until = ContinuousClock.now + .seconds(seconds)
-        let wait = DispatchSemaphore(value: 0)
+        pause(until: ContinuousClock.now + .seconds(seconds))
+    }
+
+    /// The same, until a given time or a signal on `wait`.
+    @discardableResult
+    private func pause(until: ContinuousClock.Instant, orSignal wait: DispatchSemaphore = .init(value: 0)) -> Bool {
         // Register before checking stopping so a concurrent stop can't be missed.
         sessionLock.withLock { _retryWait = wait }
         defer { sessionLock.withLock { _retryWait = nil } }
