@@ -1,6 +1,18 @@
 import XCTest
 
 final class TunnelConfigTests: XCTestCase {
+    func testRouteAndDNSLinesMatchCharacterSplitByteForByte() {
+        let inputs: [String?] = [
+            nil, "", "\n\n", "\r\n", "a\r\nb\r\n\nc\r", "\n10.0.0.0/8\n\nbad\n10.0.0.0/8\n",
+            "例.测试\n\0a\nb\0c\né\ne\u{301}\n\u{301}👩‍💻\u{2028}\nlast",
+            (0..<4096).map { "corp-\($0).example.test" }.joined(separator: "\n")
+        ]
+        for input in inputs {
+            let expected = (input ?? "").split(separator: "\n").map { Array($0.utf8) }
+            XCTAssertEqual(TunnelConfig.lines(input).map { Array($0.utf8) }, expected)
+        }
+    }
+
     func testReconnectOwnsBridgeFieldsBeforeReturningToOpenConnect() {
         var cfg = ocb_config()
         cfg.key = strdup("config A")

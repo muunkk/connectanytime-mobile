@@ -772,10 +772,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func networkSettings(_ cfg: TunnelConfig) -> NEPacketTunnelNetworkSettings? {
-        func lines(_ text: String?) -> [String] {
-            (text ?? "").split(separator: "\n").map(String.init)
-        }
-
         // Bound wasted work after stop without taking the session lock for every route.
         // Cancel the whole build so a partial route list can never reach iOS.
         func routes(_ entries: [String]) -> [NEIPv4Route]? {
@@ -789,11 +785,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: cfg.remoteAddress)
-        let includes = lines(cfg.includes)
+        let includes = TunnelConfig.lines(cfg.includes)
         let tunnelAll = includes.isEmpty
 
         let v4 = NEIPv4Settings(addresses: [cfg.address ?? "0.0.0.0"], subnetMasks: [cfg.netmask ?? "255.255.255.255"])
-        guard let included = routes(includes), let excluded = routes(lines(cfg.excludes)) else { return nil }
+        guard let included = routes(includes), let excluded = routes(TunnelConfig.lines(cfg.excludes)) else { return nil }
         v4.includedRoutes = tunnelAll ? [.default()] : included
         v4.excludedRoutes = excluded
         settings.ipv4Settings = v4
@@ -813,7 +809,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if !cfg.dns.isEmpty {
             let d = NEDNSSettings(servers: cfg.dns)
             if let domain = cfg.domain { d.searchDomains = domain.split(separator: " ").map(String.init) }
-            let splitDNS = lines(cfg.splitDNS)
+            let splitDNS = tunnelAll ? [] : TunnelConfig.lines(cfg.splitDNS)
             d.matchDomains = tunnelAll ? [""] : (splitDNS.isEmpty ? d.searchDomains : splitDNS)
             settings.dnsSettings = d
         }
