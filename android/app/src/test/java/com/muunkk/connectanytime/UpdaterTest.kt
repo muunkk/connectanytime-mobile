@@ -18,8 +18,13 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
+import java.util.concurrent.CancellationException
 
 /** The updater's steps, with a fake GitHub and fake APK facts; runs each step to completion. */
 @RunWith(RobolectricTestRunner::class)
@@ -58,12 +63,19 @@ class UpdaterTest {
         feedJson = list.toString()
     }
 
-    private val http = Http { url, _, etag ->
+    private val replies = ArrayDeque<Response>()
+    private val offsets = mutableListOf<Long>()
+    private var connectionFailure: IOException? = null
+    private val http = Http { url, _, etag, offset ->
         requests += url to etag
         if (url == ReleaseFeed.API) {
             if (etag != null && etag == "\"e-${feedJson.hashCode()}\"") Response(304, etag, null)
             else Response(feedCode, "\"e-${feedJson.hashCode()}\"", feedJson.byteInputStream())
-        } else Response(downloadCode, null, served[url]?.inputStream())
+        } else {
+            offsets += offset
+            connectionFailure?.let { throw it }
+            replies.removeFirstOrNull() ?: Response(downloadCode, null, served[url]?.inputStream())
+        }
     }
 
     private var now = 1_000_000L
@@ -480,6 +492,203 @@ class UpdaterTest {
         reset(); requests.clear(); app.store.autoUpdate = false
         updater().checkIfDue()
         assertTrue(requests.isEmpty())
+    }
+
+    private val cut = 1024 * 1024 + 13 // Stop partway through an output buffer.
+    private val large by lazy { apk(current + 1) + ByteArray(cut + 8192) { it.toByte() } }
+    private val staging get() = File(dir, "download.apk")
+
+    private fun transfer(from: Int = 0, until: Int = large.size, failure: Exception = IOException("dropped")): Response {
+        val body = object : ByteArrayInputStream(large, from, until - from) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (pos == until && until < large.size) throw failure
+                return super.read(b, off, len)
+            }
+        }
+        return if (from == 0) Response(200, null, body)
+        else Response(206, null, body, "bytes $from-${large.lastIndex}/${large.size}")
+    }
+
+    @Test @Config(sdk = [29, 35])
+    fun repeatedDropsResumeAtTheLastWrittenByte() {
+        publish(current + 1 to large)
+        val u = updater()
+        replies += transfer(until = cut)
+        replies += transfer(cut, cut + 100, SocketTimeoutException())
+        replies += transfer(cut + 100)
+        u.checkIfDue()
+        assertEquals(UpdateState.Failed(R.string.update_offline), u.state.value)
+        assertNull(app.store.pendingUpdate)
+        assertEquals(cut.toLong(), staging.length())
+        u.checkIfDue()
+        assertEquals(cut + 100L, staging.length())
+        u.checkIfDue()
+        assertEquals(listOf(0L, cut.toLong(), cut + 100L), offsets)
+        val ready = u.state.value as UpdateState.Ready
+        assertEquals(sha(large), sha(File(dir, ready.release.fileName).readBytes()))
+        assertFalse(staging.exists())
+    }
+
+    @Test fun oneTimeoutBeforeHeadersKeepsTheRangeForTheNextCheck() {
+        publish(current + 1 to large)
+        val u = updater()
+        replies += transfer(until = cut)
+        u.checkIfDue()
+        connectionFailure = SocketTimeoutException()
+        u.checkIfDue()
+        assertEquals(UpdateState.Failed(R.string.update_offline), u.state.value)
+        assertEquals(cut.toLong(), staging.length())
+        connectionFailure = null
+        replies += transfer(cut)
+        u.checkIfDue()
+        assertEquals(listOf(0L, cut.toLong(), cut.toLong()), offsets)
+        assertEquals(sha(large), (u.state.value as UpdateState.Ready).release.sha256)
+    }
+
+    @Test fun aSecondStallRestartsFromZeroEvenIfTheFirstReadTimesOut() {
+        publish(current + 1 to large)
+        val u = updater()
+        replies += transfer(until = cut)
+        replies += Response(429, null, null)
+        replies += transfer(cut, cut, SocketTimeoutException())
+        u.checkIfDue()
+        u.checkIfDue()
+        assertEquals(UpdateState.Failed(R.string.update_busy), u.state.value)
+        assertEquals(cut.toLong(), staging.length())
+        u.checkIfDue()
+        assertEquals(UpdateState.Failed(R.string.update_offline), u.state.value)
+        assertFalse(staging.exists())
+        u.checkIfDue()
+        assertEquals(listOf(0L, cut.toLong(), cut.toLong(), 0L), offsets)
+        assertTrue(u.state.value is UpdateState.Ready)
+    }
+
+    @Test fun ignoredRangeOr416RestartsTheFileAndDigest() {
+        for (reject in listOf(false, true)) {
+            reset()
+            offsets.clear()
+            publish(current + 1 to large)
+            val u = updater()
+            replies += transfer(until = cut)
+            if (reject) replies += Response(416, null, null)
+            replies += transfer()
+            u.check()
+            u.check()
+            assertTrue(u.state.value is UpdateState.Ready)
+            assertEquals(if (reject) listOf(0L, cut.toLong(), 0L) else listOf(0L, cut.toLong()), offsets)
+        }
+    }
+
+    @Test fun invalidOrUnrequestedRangesNeverUseThePrefix() {
+        publish(current + 1 to large)
+        val u = updater()
+        for (range in listOf(null, "bytes 0-${large.lastIndex}/${large.size}", "bytes $cut-${large.lastIndex}/*")) {
+            replies += transfer(until = cut)
+            replies += Response(206, null, transfer(cut).body, range)
+            u.check()
+            u.check()
+            assertEquals(UpdateState.Failed(R.string.update_corrupt), u.state.value)
+            assertFalse(staging.exists())
+        }
+        replies += transfer(until = cut)
+        replies += Response(416, null, null)
+        replies += transfer(cut) // A full request after 416 must not accept a suffix.
+        u.check()
+        u.check()
+        assertEquals(0L, offsets.last())
+        assertEquals(UpdateState.Failed(R.string.update_corrupt), u.state.value)
+        assertFalse(staging.exists())
+    }
+
+    @Test fun changedDigestOrStagingLengthForcesAFullRequest() {
+        publish(current + 1 to large)
+        val u = updater()
+        replies += transfer(until = cut)
+        replies += transfer(until = cut)
+        u.check()
+        staging.appendText("extra")
+        u.check()
+        val rebuilt = large.clone().apply { this[lastIndex]++ }
+        publish(current + 1 to rebuilt)
+        u.check()
+        assertEquals(listOf(0L, 0L, 0L), offsets)
+        assertEquals(sha(rebuilt), (u.state.value as UpdateState.Ready).release.sha256)
+    }
+
+    @Test fun resumedFileIsRehashedAndInspectedBeforeReplacingReady() {
+        val (u, old) = readyUpdater()
+        publish(current + 1 to large)
+        replies += transfer(until = cut)
+        replies += transfer(cut)
+        u.check()
+        java.io.RandomAccessFile(staging, "rw").use { it.write(0) }
+        u.check()
+        assertEquals(UpdateState.Ready(old), u.state.value)
+        assertFalse(staging.exists())
+        assertNull(app.store.rejectedUpdate)
+        replies += transfer(until = cut)
+        replies += transfer(cut)
+        u.check()
+        installed = setOf("different")
+        u.check()
+        assertEquals(sha(large), app.store.rejectedUpdate)
+        assertEquals(UpdateState.Ready(old), u.state.value)
+        assertEquals(old.sha256, sha(File(dir, old.fileName).readBytes()))
+        assertFalse(staging.exists())
+    }
+
+    @Test fun restoreAndWithdrawalRemovePartialsAlongsideReady() {
+        val (u, old) = readyUpdater()
+        publish(current + 1 to large)
+        replies += transfer(until = cut)
+        u.check()
+        assertTrue(staging.isFile)
+        val fresh = updater()
+        assertEquals(UpdateState.Ready(old), fresh.state.value)
+        assertFalse(staging.exists())
+        replies += transfer(until = cut)
+        fresh.check()
+        assertEquals(0L, offsets.last())
+        assertTrue(staging.isFile)
+        publish(current + 1 to apk(current + 1))
+        fresh.check()
+        assertFalse(staging.exists())
+        assertEquals(UpdateState.Ready(old), fresh.state.value)
+    }
+
+    @Test fun installingReadyClearsThePartialEvenIfTheInstallIsCancelledOrFails() {
+        val (u, old) = readyUpdater()
+        publish(current + 1 to large)
+        replies += transfer(until = cut)
+        u.check()
+        assertTrue(staging.isFile)
+        u.install()
+        assertEquals(UpdateState.Installing(old), u.state.value)
+        assertFalse(staging.exists())
+        u.onStatus(app.store.installSession, PackageInstaller.STATUS_FAILURE_ABORTED, null, null)
+        assertEquals(UpdateState.Ready(old, R.string.update_cancelled), u.state.value)
+
+        u.install()
+        u.onStatus(app.store.installSession, PackageInstaller.STATUS_FAILURE_STORAGE, null, null)
+        assertEquals(UpdateState.Ready(old, R.string.update_refused), u.state.value)
+        assertEquals(old.sha256, sha(File(dir, old.fileName).readBytes()))
+        u.check()
+        assertEquals(0L, offsets.last())
+        assertEquals(sha(large), (u.state.value as UpdateState.Ready).release.sha256)
+    }
+
+    @Test fun cancellationAndEarlyDropsDiscardStaging() {
+        publish(current + 1 to large)
+        val u = updater()
+        replies += transfer(until = cut, failure = InterruptedIOException())
+        replies += transfer(until = cut, failure = CancellationException())
+        replies += transfer(until = 4096)
+        repeat(3) {
+            u.check()
+            assertTrue(u.state.value is UpdateState.Failed)
+            assertFalse(staging.exists())
+        }
+        assertEquals(listOf(0L, 0L, 0L), offsets)
     }
 
     @Test fun aListWithoutItsCacheIsFetchedWhole() {
