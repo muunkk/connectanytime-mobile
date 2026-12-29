@@ -1,0 +1,54 @@
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -754 +754,3 @@
+-	int tun_fd;
++	int tun_fd;
++	int tun_write_errno;
++	unsigned int tun_write_failures;
+@@ -1268 +1270,2 @@
+-int os_write_tun(struct openconnect_info *vpninfo, struct pkt *pkt);
++int os_write_tun(struct openconnect_info *vpninfo, struct pkt *pkt);
++void report_tun_write_errors(struct openconnect_info *vpninfo);
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -245,2 +245,6 @@
+-			did_work += tun_mainloop(vpninfo, &timeout, tun_r, did_work);
+-		}
++			did_work += tun_mainloop(vpninfo, &timeout, tun_r, did_work);
++		}
++		/* Even a blocked or interrupted drain must report before
++		 * commands can replace the TUN or end the session. */
++		if (vpninfo->tun_write_failures)
++			report_tun_write_errors(vpninfo);
+--- a/tun.c
++++ b/tun.c
+@@ -536 +536,15 @@
+-int os_write_tun(struct openconnect_info *vpninfo, struct pkt *pkt)
++void report_tun_write_errors(struct openconnect_info *vpninfo)
++{
++	unsigned int n = vpninfo->tun_write_failures;
++	const char *reason = strerror(vpninfo->tun_write_errno);
++
++	vpninfo->tun_write_failures = 0;
++	if (n == 1)
++		vpn_progress(vpninfo, PRG_ERR,
++			     _("Failed to write incoming packet: %s\n"), reason);
++	else
++		vpn_progress(vpninfo, PRG_ERR,
++			     _("Failed to write %u incoming packets: %s\n"), n, reason);
++}
++
++int os_write_tun(struct openconnect_info *vpninfo, struct pkt *pkt)
+@@ -579,4 +593,8 @@
+-		vpn_progress(vpninfo, PRG_ERR,
+-			     _("Failed to write incoming packet: %s\n"),
+-			     strerror(errno));
+-	}
++		/* One JNI log per run of identical errors in this drain. */
++		int error = errno;
++		if (vpninfo->tun_write_failures && vpninfo->tun_write_errno != error)
++			report_tun_write_errors(vpninfo);
++		vpninfo->tun_write_errno = error;
++		vpninfo->tun_write_failures++;
++	} else if (vpninfo->tun_write_failures)
++		report_tun_write_errors(vpninfo);
