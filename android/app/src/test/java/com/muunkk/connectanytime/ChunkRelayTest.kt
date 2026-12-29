@@ -35,6 +35,52 @@ class ChunkRelayTest {
         }
     }
 
+    @Test fun streamedResponseNeverHoldsReceivedPayloadAcrossRepeatedStalls() {
+        val start = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        // Small events, then chunks around and above the 1 KiB relay buffer.
+        val sizes = List(20) { 1 + it * 7 } + listOf(1000, 1023, 1024, 1025, 3000) + List(20) { 5 }
+        val wire = ByteArrayOutputStream().apply { write(start.toByteArray()) }
+        val payload = ByteArrayOutputStream()
+        // Payload bytes contained in each wire prefix.
+        val payloadBefore = java.util.TreeMap<Int, Int>().apply { put(0, 0) }
+        for (size in sizes) {
+            wire.write("${size.toString(16)}\r\n".toByteArray())
+            repeat(size) {
+                val letter = 'A'.code + payload.size() % 26
+                wire.write(letter)
+                payload.write(letter)
+                payloadBefore[wire.size()] = payload.size()
+            }
+            wire.write("\r\n".toByteArray())
+        }
+        wire.write("0\r\n\r\n".toByteArray())
+        for (seed in 0 until 40) {
+            val random = java.util.Random(seed.toLong())
+            val most = listOf(1, 3, 40, 900)[seed % 4]
+            var delivered = 0
+            val out = object : ByteArrayOutputStream() {
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    for (i in off until off + len) if (b[i] in 'A'.code..'Z'.code) delivered++
+                    super.write(b, off, len)
+                }
+            }
+            val source = object : ByteArrayInputStream(wire.toByteArray()) {
+                // Every socket read is a possible stall. The page must already have it all.
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (pos > start.length) {
+                        assertEquals("seed=$seed pos=$pos", payloadBefore.floorEntry(pos)!!.value, delivered)
+                    }
+                    // The first event can share a packet with the response head.
+                    val size = if (pos == 0) start.length + random.nextInt(12) else 1 + random.nextInt(most)
+                    return super.read(b, off, minOf(len, size))
+                }
+            }
+            val input = ProxyInput(source) {}
+            input.body(out, ProxyProtocol.head(input))
+            assertEquals(payload.toString(), out.toString().filter { it in 'A'..'Z' })
+        }
+    }
+
     @Test fun uploadCombinesSmallChunksAndFinishesWithoutClosingTheSocket() {
         val wire = "1\r\na\r\n".repeat(100) + "0\r\n\r\n"
         val out = object : ByteArrayOutputStream() {
