@@ -275,16 +275,20 @@ struct ActivityView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                ShareLink(item: ([AppConfig.buildDescription] + lines).joined(separator: "\n")) {
-                    Label("Share", systemImage: "square.and.arrow.up").labelStyle(.iconOnly) // named for VoiceOver
+                if history.isClearing {
+                    ProgressView().accessibilityLabel("Clearing activity")
+                } else {
+                    ShareLink(item: ([AppConfig.buildDescription] + lines).joined(separator: "\n")) {
+                        Label("Share", systemImage: "square.and.arrow.up").labelStyle(.iconOnly) // named for VoiceOver
+                    }
+                    .disabled(lines.isEmpty)
+                    Button("Clear") { history.clear() }
+                        .disabled(lines.isEmpty)
                 }
-                .disabled(lines.isEmpty)
-                Button("Clear") {
-                    ActivityLog.clear()
-                    history.clear()
-                }
-                .disabled(lines.isEmpty)
             }
+        }
+        .alert("Couldn’t clear activity", isPresented: $history.clearFailed) {
+            Button("OK", role: .cancel) {}
         }
         .refreshable { await history.refresh() }
         .task { await history.refresh() }

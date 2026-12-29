@@ -154,8 +154,10 @@ enum KeychainItem {
         return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 
-    static func delete(_ account: String) {
-        SecItemDelete(base(account) as CFDictionary)
+    @discardableResult
+    static func delete(_ account: String) -> Bool {
+        let status = SecItemDelete(base(account) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 
     /// Whether the Keychain can't be read yet because the iPhone hasn't been unlocked
@@ -204,5 +206,5 @@ enum ActivityLog {
         (KeychainItem.read(account) ?? "").split(separator: "\n").map(String.init)
     }
 
-    static func clear() { KeychainItem.delete(account) }
+    static func clear() -> Bool { KeychainItem.delete(account) }
 }

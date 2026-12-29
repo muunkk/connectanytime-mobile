@@ -31,9 +31,53 @@ final class ActivityHistoryTests: XCTestCase {
         let history = ActivityHistory()
         await history.refresh { ["first"] }
         await history.refresh {
-            history.clear()
+            await history.clear { true }?.value
             return ["stale"]
         }
+        XCTAssertEqual(history.lines, [])
+    }
+
+    @MainActor
+    func testSlowClearKeepsSnapshotAndOrdersReopenAfterDelete() async {
+        let history = ActivityHistory()
+        await history.refresh { ["first"] }
+        let (result, completion) = AsyncStream<Bool>.makeStream()
+        let clear = history.clear {
+            XCTAssertFalse(Thread.isMainThread)
+            var iterator = result.makeAsyncIterator()
+            return await iterator.next() ?? false
+        }
+        XCTAssertTrue(history.isClearing)
+        XCTAssertEqual(history.lines, ["first"])
+        XCTAssertNil(history.clear { XCTFail("Duplicate delete"); return false })
+        await history.refresh { XCTFail("Read during clear"); return ["stale"] }
+        history.invalidate()
+
+        let reopened = ActivityHistory()
+        Task { @MainActor in
+            XCTAssertNil(reopened.lines)
+            completion.yield(true)
+            completion.finish()
+        }
+        await reopened.refresh {
+            XCTAssertFalse(history.isClearing)
+            XCTAssertEqual(history.lines, [])
+            return ["later"]
+        }
+        await clear?.value
+        XCTAssertEqual(reopened.lines, ["later"])
+    }
+
+    @MainActor
+    func testFailedClearKeepsSnapshotAndAllowsRetry() async {
+        let history = ActivityHistory()
+        await history.refresh { ["first"] }
+        await history.clear { false }?.value
+        XCTAssertTrue(history.clearFailed)
+        XCTAssertFalse(history.isClearing)
+        XCTAssertEqual(history.lines, ["first"])
+        await history.clear { true }?.value
+        XCTAssertFalse(history.clearFailed)
         XCTAssertEqual(history.lines, [])
     }
 
