@@ -82,9 +82,12 @@ class EarlyRetryTest {
         var serverUp = true
         var dnsStalls = false
         var handshake = 200L
+        /** Until then the server accepts connections and says nothing. */
+        var silentUntil = 0L
         private var said = true
         var callback: NetworkCallback? = null
-        /** The server's current key for the session. Each CONNECT that reaches it replaces it. */
+        /** The server's current key for the session. A reconnect inside OpenConnect's run replaces
+         *  it; a rejoin presents the saved one (Vendor/tests/strap-cookie-test.c). */
         var key = 0
         var savedKey = 0
 
@@ -149,6 +152,7 @@ class EarlyRetryTest {
             if (net == null || (!works && portal == Portal.Refuses)) return soon(5, ::sleep)
             if (works && serverUp) return soon(RTT) {
                 step = Step.Reached; link!!.onLog("Connected to 192.0.2.1:443".toByteArray())
+                if (now < silentUntil) return@soon soon(3_600_000, ::sleep) // OpenConnect has no limit
                 soon(handshake) { if (works && serverUp) { key++; step = Step.Connected; link!!.onEvent(NativeBridge.RECONNECTED, CONFIG) } else soon(20_000, ::sleep) }
             }
             if (i == SYN.size) return soon(5, ::sleep)
@@ -187,10 +191,10 @@ class EarlyRetryTest {
             }
             if (wait(RTT)) return -1
             link!!.onLog("Connected to 192.0.2.1:443".toByteArray())
+            if (now < silentUntil) { wait(3_600_000); return -1 }
             val cut = wait(handshake)
             if (!works || !serverUp) { if (!cut) wait(20_000); return -1 }
             if (cookie != key) { refused++; return NativeBridge.SESSION_ENDED }
-            key++ // the server has moved on, whether or not we hear about it
             if (cut) return -1
             starting = true
             return 0
@@ -452,19 +456,37 @@ class EarlyRetryTest {
         }
     }
 
-    /** A rejoin that is through to the server when the scheduled one is due keeps going: cutting
-     *  it off then could leave the server with a key that the saved session doesn't have. */
-    @Test fun aSlowEarlyRejoinKeepsTheSession() {
-        val w = play(World()) {
-            joinPortal(); endRunNow(); advance(8_000)
-            handshake = 12_000 // past the scheduled rejoin, about 7 s off
-            signIn()
-            assertTrue(untilConnected() in 12_000..12_500)
-            advance(60_000)
-            assertTrue(ConnectApp.state.value.connected)
+    /** An early rejoin that reaches a server which is slow to answer, or never does, gives way to
+     *  the scheduled one: the VPN is back no later than with the schedule alone. Except from a
+     *  silent server inside OpenConnect's run, below. */
+    @Test fun aSlowOrSilentServerDoesNotHoldUpTheSchedule() {
+        for (ended in listOf(true, false)) for (answer in listOf(1_000L, 3_000L, 8_000L, 20_000L, null)) {
+            var back = longArrayOf(0, 0); val rejoins = intArrayOf(0, 0); var worst = Long.MIN_VALUE; var gaveWay = 0
+            for (signedIn in 1_000L..74_000L step 3_650) {
+                val (before, after) = listOf(true, false).mapIndexed { i, main ->
+                    var took = 0L
+                    val w = play(World(main)) {
+                        joinPortal(); if (ended) endRunNow(); advance(signedIn)
+                        if (answer == null) silentUntil = now + 1_000 else handshake = answer
+                        val from = now
+                        signIn(); took = untilConnected(200_000)
+                        tries.removeAll { it.at < from }
+                    }
+                    assertEquals(0, w.refused)
+                    back[i] += took; rejoins[i] += w.tries.size
+                    took to w.tries.size
+                }
+                worst = maxOf(worst, after.first - before.first)
+                if (after.second > before.second) gaveWay++
+                // A silent server holds a reconnect inside the run, which may have replaced the
+                // session's key, until the watchdog's minute is up.
+                val late = if (ended || answer != null) 100 else 65_000
+                assertTrue("$ended $answer $signedIn $before $after", after.first <= before.first + late && after.second <= before.second + 1)
+            }
+            println("${if (ended) "Waiting to rejoin" else "In the run"}, server ${answer?.let { "answers after ${it / 1000} s" } ?: "silent for 1 s"}: seconds to VPN back ${back.map { it / 1000 }}, tries ${rejoins.toList()}, gave way $gaveWay, worst $worst ms later")
+            if (answer != null) assertTrue(back[1] < back[0])
+            else if (ended) assertTrue(gaveWay > 0)
         }
-        assertEquals(0, w.refused)
-        assertEquals(w.key, w.savedKey)
     }
 
     @Test fun aStalledLookupHoldsUpNothing() {
@@ -521,17 +543,21 @@ class EarlyRetryTest {
 
     /** Random networks, sign-ins, outages, flaps, sleep and ended runs, with and without the news
      *  that a network works. */
-    @Test fun randomSequencesAgainstTheSchedule() {
+    @Test fun randomSequencesAgainstTheSchedule() = compareRandom(SEEDS, slow = false)
+    /** The same with a server that's often slow to answer, or silent for a while. */
+    @Test fun randomSequencesWithASlowServer() = compareRandom(SEEDS / 3, slow = true)
+
+    private fun compareRandom(seeds: Int, slow: Boolean) {
         val sum = LinkedHashMap<String, LongArray>()
         fun add(what: String, before: Number, after: Number) { sum.getOrPut(what) { LongArray(2) }.let { it[0] += before.toLong(); it[1] += after.toLong() } }
-        val dump = System.getenv("EARLY_RETRY_TRACE")?.let { File("$it.${android.os.Build.VERSION.SDK_INT}").apply { delete() } }
+        val dump = System.getenv("EARLY_RETRY_TRACE").takeIf { !slow }?.let { File("$it.${android.os.Build.VERSION.SDK_INT}").apply { delete() } }
         var worst = 0L; var most = 0
-        for (seed in 0 until SEEDS) {
+        for (seed in 0 until seeds) {
             val (before, after) = listOf(true, false).map { main ->
                 val portal = Portal.entries[seed % 2]
                 val start: Long
                 val w = World(main, portal).also { start = it.now }
-                play(w) { random(Random(seed)) }
+                play(w) { if (slow) slowServer(Random(seed + 1_000)); random(Random(seed)) }
                 if (main) dump?.appendText("$seed ${w.tries.map { it.copy(at = it.at - start) }} ${w.commands.map { it - start }} ${w.states.map { it.first - start to it.second }}\n")
                 w to log().toList()
             }
@@ -554,11 +580,19 @@ class EarlyRetryTest {
             add("connected, then cut", a.cuts.count { it.second == Step.Connected }, b.cuts.count { it.second == Step.Connected })
             add("seconds down", a.down / 1000, b.down / 1000)
         }
-        println("$SEEDS random sequences, API ${android.os.Build.VERSION.SDK_INT}: " + sum.entries.joinToString { "${it.key} ${it.value[0]} → ${it.value[1]}" } +
+        println("$seeds random sequences${if (slow) ", slow server" else ""}, API ${android.os.Build.VERSION.SDK_INT}: " + sum.entries.joinToString { "${it.key} ${it.value[0]} → ${it.value[1]}" } +
             "; most extra tries $most, most extra time down $worst ms")
-        assertTrue(sum.getValue("early tries")[1] > SEEDS)
+        assertTrue(sum.getValue("early tries")[1] > seeds)
         assertTrue(sum.getValue("seconds down").let { it[1] < it[0] })
         assertTrue(sum.getValue("cut off after reaching the server").let { it[1] <= it[0] })
+    }
+    private fun World.slowServer(r: Random) {
+        var at = 0L
+        repeat(60) {
+            at += r.nextLong(60_000)
+            val silence = r.nextLong(1_000, 40_000); val answer = longArrayOf(200, 1_000, 3_000, 8_000, 20_000)[r.nextInt(5)]
+            if (r.nextInt(3) == 0) add(at, false) { silentUntil = now + silence } else add(at, false) { handshake = answer }
+        }
     }
     /** Each event has its own time, fixed in advance: however long the service is busy, both runs
      *  live through exactly the same one. */

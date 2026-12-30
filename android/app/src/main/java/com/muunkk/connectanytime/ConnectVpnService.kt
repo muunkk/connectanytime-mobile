@@ -343,11 +343,12 @@ class ConnectVpnService : VpnService() {
         val token = generation
         early.starting()
         var cut = false
-        // Not once it has reached the server: that may already have replaced the session's key,
-        // and a rejoin cut off before hearing so would present the old one and get a 401.
+        // Even once it has reached the server, which may never answer. A rejoin presents the saved
+        // key and no new one, so however far it got, the next can present that key again. (Only
+        // a reconnect inside OpenConnect's run replaces the key: see EarlyRetry.reached.)
         val giveWay = {
             synchronized(sessionLock) {
-                if (session == s && generation == token && !early.reached) { cut = true; native.command(s, NativeBridge.DETACH) }
+                if (session == s && generation == token) { cut = true; native.command(s, NativeBridge.DETACH) }
             }
         }
         if (due != null) earlyRejoin = underlying to giveWay
@@ -358,7 +359,8 @@ class ConnectVpnService : VpnService() {
         var result = try { native.resume(s, values) } finally { timer.cancel(false); dueTimer?.cancel(false); earlyRejoin = null }
         if (result == 0 && synchronized(sessionLock) { cut }) {
             // It got through just as it was cut off, so this connection would end as soon as it
-            // ran. Keep its key for the scheduled try, which is due now.
+            // ran. Leave it to the scheduled try, which is due now. Save the session first, as after
+            // any rejoin: if the candidate key got through, that's the one to present.
             try { saveSession(store.session()) } catch (e: Exception) { log(getString(R.string.save_session_failed, safeMessage(e))) }
             result = NativeBridge.UNREACHABLE
         }

@@ -30,7 +30,8 @@ internal class EarlyRetry(private val vpn: Vpn) {
     private var phase = Phase.Idle
     private var triedAt = 0L
     private var sleepEnds = 0L
-    /** The current try has a TCP connection to the server. Written on OpenConnect's thread. */
+    /** The current try has a TCP connection to the server. Written on OpenConnect's thread. A
+     *  reconnect inside its run may then have replaced the session's key, so it isn't cut off. */
     @Volatile var reached = false; private set
 
     /** When the network started working, until a later try starts. */
