@@ -109,6 +109,10 @@ class Store(private val context: Context) {
     var pendingUpdate: String?
         get() = prefs.getString("pendingUpdate", null)
         set(v) { prefs.edit().apply { if (v == null) remove("pendingUpdate") else putString("pendingUpdate", v) }.commit() }
+    /** The digest of a release whose patch was tried and didn't work, or killed this process. */
+    var patchTried: String?
+        get() = prefs.getString("patchTried", null)
+        set(v) { prefs.edit().apply { if (v == null) remove("patchTried") else putString("patchTried", v) }.commit() }
     /** The installer session of the current attempt, or Updater.NO_SESSION. */
     var installSession: Int
         get() = prefs.getInt("installSession", Updater.NO_SESSION)
