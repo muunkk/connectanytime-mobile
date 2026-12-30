@@ -1,0 +1,150 @@
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -45,12 +45,114 @@
+ 	return 0;
+ }
+ 
++/* Refusals of each kind (TCP, ICMPv6) that may go out at once, and then per second.
++ * Pages and apps that open many connections stay within that. One that retries without
++ * a pause doesn't: its packets are then only dropped, and it waits as if they were lost. */
++#define REFUSE_BURST 400
++#define REFUSE_RATE 100
++
++static uint32_t sum_be16(uint32_t sum, const unsigned char *p, int len)
++{
++	for (; len > 1; len -= 2, p += 2)
++		sum += load_be16(p);
++	return len ? sum + (*p << 8) : sum;
++}
++
++/* Not unspecified, loopback, IPv4-mapped, link-local or multicast */
++static int unicast_ip6(const unsigned char *addr)
++{
++	static const unsigned char zero[10];
++
++	return addr[0] < 0xfe && memcmp(addr, zero, sizeof(zero));
++}
++
++/* The VPN has no IPv6, but the tun takes it so that it can't leak around the VPN. Turn a
++ * packet into the answer that makes its sender give up at once: a reset for a TCP SYN, as
++ * from a closed port, else ICMPv6 Destination Unreachable (RFC 4443). Returns zero if it
++ * must have no answer. The packet is untrusted, and may be cut short. */
++static int refuse_ip6(struct openconnect_info *vpninfo, struct pkt *pkt)
++{
++	unsigned char *ip = pkt->data, *l4 = ip + 40;
++	int left = pkt->len - 40, proto, tcp, hlen, quote, len;
++	uint32_t ports = 0, ack = 0;
++	struct timespec ts;
++	int64_t now, *next;
++
++	if (left < 8 || !unicast_ip6(ip + 8) || !unicast_ip6(ip + 24))
++		return 0;
++
++	proto = ip[6];
++	while (proto == 0 || proto == 43 || proto == 44 || proto == 51 || proto == 60) {
++		if (proto == 44 && (load_be16(l4 + 2) & 0xfff8))
++			return 0; /* not the first fragment: it doesn't say what it's part of */
++		hlen = proto == 44 ? 8 : proto == 51 ? (l4[1] + 2) * 4 : (l4[1] + 1) * 8;
++		proto = l4[0];
++		l4 += hlen;
++		left -= hlen;
++		if (left < 8)
++			return 0;
++	}
++
++	tcp = proto == IPPROTO_TCP;
++	if (tcp) {
++		/* Only new connections: SYN without ACK, RST or FIN */
++		if (left < 20 || (l4[13] & 0x17) != 0x02)
++			return 0;
++		/* What the SYN takes up: itself and any data (TCP Fast Open) */
++		len = 40 + load_be16(ip + 4) - (l4 - ip) - (l4[12] >> 4) * 4;
++		if (len < 0 || (l4[12] >> 4) < 5)
++			return 0;
++		ports = (uint32_t)load_be16(l4) | (uint32_t)load_be16(l4 + 2) << 16;
++		ack = load_be32(l4 + 4) + 1 + len;
++	} else if (proto == 59 || (proto == IPPROTO_ICMPV6 && l4[0] != 128)) {
++		return 0; /* nothing in it, or ICMPv6 other than a ping, such as an error */
++	}
++
++	if (vpninfo->incoming_queue.count >= REFUSE_BURST || clock_gettime(CLOCK_MONOTONIC, &ts))
++		return 0;
++	now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++	next = &vpninfo->refuse_next[tcp];
++	*next = MAX(*next, now);
++	if (*next - now > (REFUSE_BURST - 1) * (1000 / REFUSE_RATE))
++		return 0;
++	*next += 1000 / REFUSE_RATE;
++
++	/* Quote as much as fits in 1280 bytes. alloc_pkt() always leaves room for those. */
++	quote = MIN(pkt->len, 1280 - 48);
++	memmove(ip + 48, ip, quote);
++	memset(ip, 0, 48);
++	len = tcp ? 20 : 8 + quote;
++	ip[0] = 0x60;
++	store_be16(ip + 4, len);
++	ip[6] = tcp ? IPPROTO_TCP : IPPROTO_ICMPV6;
++	ip[7] = 64;
++	memcpy(ip + 8, ip + 48 + 24, 16);
++	memcpy(ip + 24, ip + 48 + 8, 16);
++	l4 = ip + 40;
++	if (tcp) {
++		memset(l4, 0, len);
++		store_be32(l4, ports);
++		store_be32(l4 + 8, ack);
++		l4[12] = 5 << 4;
++		l4[13] = 0x14; /* RST, ACK */
++	} else {
++		/* Port unreachable for UDP: Linux keeps "no route" from the app. */
++		l4[0] = 1;
++		l4[1] = proto == IPPROTO_UDP ? 4 : 1;
++	}
++	pkt->len = 40 + len;
++	ack = sum_be16(sum_be16(len + ip[6], ip + 8, 32), l4, len);
++	ack = (ack & 0xffff) + (ack >> 16);
++	store_be16(l4 + (tcp ? 16 : 2), ~(ack + (ack >> 16)));
++	return 1;
++}
++
+ /* This is here because it's generic and hence can't live in either of the
+    tun*.c files for specific platforms */
+ int tun_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable, int did_work)
+ {
+ 	struct pkt *this;
+-	int work_done = 0;
++	int work_done = 0, refused = 0;
+ 
+ 	if (readable && read_fd_monitored(vpninfo, tun)) {
+ 		struct pkt *out_pkt = vpninfo->tun_pkt;
+@@ -69,6 +171,21 @@
+ 			if (os_read_tun(vpninfo, out_pkt))
+ 				break;
+ 
++			/* Checked every time: a reconnect can bring IPv6. */
++			if ((out_pkt->data[0] >> 4) == 6 &&
++			    !vpninfo->ip_info.addr6 && !vpninfo->ip_info.netmask6) {
++				if (refuse_ip6(vpninfo, out_pkt)) {
++					queue_packet(&vpninfo->incoming_queue, out_pkt);
++					out_pkt = NULL;
++				} else {
++					out_pkt->len = len;
++				}
++				work_done = 1;
++				if (++refused >= vpninfo->max_qlen)
++					break; /* let the rest of the main loop run */
++				continue;
++			}
++
+ 			vpninfo->stats.tx_pkts++;
+ 			vpninfo->stats.tx_bytes += out_pkt->len;
+ 			work_done = 1;
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -776,6 +776,7 @@
+ 	int max_qlen;
+ 	struct oc_stats stats;
+ 	openconnect_stats_vfn stats_handler;
++	int64_t refuse_next[2]; /* rate limits for refuse_ip6(): ICMPv6, TCP */
+ 
+ 	socklen_t peer_addrlen;
+ 	struct sockaddr *peer_addr;

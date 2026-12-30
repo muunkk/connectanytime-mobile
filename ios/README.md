@@ -39,7 +39,8 @@ Sister project: [ConnectAnytime for macOS](https://github.com/muunkk/connectanyt
 - **Activity** in the app shows what the VPN did recently and why it stopped, if it did,
   including when iOS ended the VPN extension without stopping it. Share it from there
   when reporting a problem.
-- **Full tunnel**, like NYU's Cisco setup. IPv6 is dropped rather than bypassing the VPN.
+- **Full tunnel**, like NYU's Cisco setup. If the VPN has no IPv6, apps' IPv6 is
+  refused at once rather than bypassing it.
 
 ## How it works
 
