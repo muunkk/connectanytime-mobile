@@ -20,10 +20,13 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 sealed interface TetherShare {
     /** Neither USB nor hotspot sharing is turned on. */
@@ -45,16 +48,32 @@ sealed interface TetherShare {
     }
 }
 
+/**
+ * How long Automatic lets devices wait for a reconnecting VPN before they're refused. OpenConnect's first try
+ * takes a few round trips, after a 2 s wait if the phone changed network. Its next try is 10 s later.
+ */
+private const val RECONNECT_WAIT_MS = 5_000L
+/** Room for everyone who waits for a reconnect. They stay in here, unaccepted. */
+private const val BACKLOG = 128
+/** How long turning everyone away may take in all. Whoever is slower is cut off. */
+private const val TURN_AWAY_MS = 5_000L
+
 /** One controller per service, serialized reconciliation; accepted sockets belong to a binding. */
 internal class TetherProxy(private val service: ConnectVpnService, private val app: ConnectApp, private val port: Int = 1080,
-    private val bindingSource: (() -> Set<Binding>)? = null) : AutoCloseable {
+    private val waitMs: Long = RECONNECT_WAIT_MS, private val bindingSource: (() -> Set<Binding>)? = null) : AutoCloseable {
     private val timer = Executors.newSingleThreadScheduledExecutor()
     private val workers = ThreadPoolExecutor(0, 512, 30, TimeUnit.SECONDS, SynchronousQueue())
+    /** For clients that waited in vain, apart from [workers] so they can't take those from sessions. */
+    private val turningAway = ThreadPoolExecutor(32, 32, 5, TimeUnit.SECONDS, LinkedBlockingQueue()).apply { allowCoreThreadTimeOut(true) }
     private val listeners = mutableMapOf<Binding, Listener>()
     private val sessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Session>()
     private val closed = AtomicBoolean()
     @Volatile private var connected = false
     @Volatile private var reconnecting = false
+    /** So a rescan never sees half a change of those two, which would look like a disconnect. */
+    private val stateLock = Any()
+    /** When devices stop waiting for the latest reconnect (System.nanoTime); null before the first. */
+    @Volatile private var waitUntil: Long? = null
     private val bindFailures = mutableSetOf<Binding>()
     // Atomic, not the controller monitor: reconcile and close hold that while joining this
     // accept thread, which would then wait out the join timeout to log a refusal.
@@ -91,7 +110,11 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         timer.scheduleWithFixedDelay({ reconcile() }, 0, 2, TimeUnit.SECONDS)
     }
     fun state(connected: Boolean, reconnecting: Boolean) {
-        this.connected = connected; this.reconnecting = reconnecting
+        if (this.connected && reconnecting) {
+            waitUntil = System.nanoTime() + waitMs * 1_000_000
+            runCatching { timer.schedule({ reconcile() }, waitMs, TimeUnit.MILLISECONDS) }
+        }
+        synchronized(stateLock) { this.connected = connected; this.reconnecting = reconnecting }
         if (!closed.get()) runCatching { timer.execute { reconcile() } }
     }
     internal data class Binding(val name: String, val link: TetherLink, val address: InetAddress, val prefix: Int)
@@ -132,17 +155,17 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     /**
      * Whether new clients are taken now. Connected, always. While the VPN reconnects, only on
      * Manual, as before Automatic existed: the tunnel is often back within seconds, so a request
-     * that waits then succeeds. On Automatic the port is closed instead, so a device refused at
-     * connect time falls back to DIRECT (iOS fails over only on a failed connect, not on an error
-     * from a proxy that accepted).
+     * that waits then succeeds. On Automatic new clients wait in the backlog for a short reconnect.
+     * After that the port is closed, so a device refused at connect time falls back to DIRECT, and
+     * those who waited are sent there too (turnAway).
      */
     private fun acceptsNow(connected: Boolean = this.connected, reconnecting: Boolean = this.reconnecting) =
         connected || (reconnecting && app.store.proxySetup != ProxySetup.Automatic)
+    private fun waiting(reconnecting: Boolean) = reconnecting && waitUntil?.let { System.nanoTime() - it < 0 } == true
     @Synchronized private fun reconcile() {
         if (closed.get()) return
         // One reading per scan: these change on other threads.
-        val connected = this.connected
-        val reconnecting = this.reconnecting
+        val (connected, reconnecting) = synchronized(stateLock) { this.connected to this.reconnecting }
         sessions.filter { System.nanoTime() - it.activity > TimeUnit.SECONDS.toNanos(if (it.ready) 300 else 15) }.forEach { it.close() }
         val usbOn = app.store.shareWithTether
         val hotspotOn = app.store.shareOverHotspot
@@ -151,10 +174,10 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             runCatching { bindingSource?.invoke() ?: bindings() }.getOrDefault(emptySet()).filter { app.store.shares(it.link) }.toSet() else emptySet()
         for (key in listeners.keys.toList()) if (key !in wanted) listeners.remove(key)?.close()
         bindFailures.retainAll(wanted)
-        // Retain binding ownership across reconnects. When not taking clients (acceptsNow), close
-        // the accepting socket so they're refused at connect time. Existing sessions keep running.
+        // Retain binding ownership across reconnects. When not taking clients (acceptsNow), let them
+        // wait in the backlog, or close the accepting socket so they're refused. Existing sessions keep running.
         val accepting = acceptsNow(connected, reconnecting)
-        if (!accepting) listeners.values.forEach { it.pause() }
+        if (!accepting && !waiting(reconnecting)) listeners.values.forEach { it.pause() }
         if (accepting) for ((binding, listener) in listeners) {
             try { listener.resume(); bindFailures.remove(binding) }
             catch (e: Exception) {
@@ -215,17 +238,28 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         (e.message.orEmpty().contains("EADDRINUSE") || e.message.orEmpty().contains("in use", ignoreCase = true))
     private inner class Listener(val binding: Binding) : AutoCloseable {
         private fun bind() = ServerSocket().also { socket ->
-            try { socket.reuseAddress = true; socket.bind(InetSocketAddress(binding.address, port), 32) }
+            try { socket.reuseAddress = true; socket.bind(InetSocketAddress(binding.address, port), BACKLOG) }
             catch (e: Exception) { socket.close(); throw e }
         }
+        private val gate = ReentrantLock()
+        private val gateChanged = gate.newCondition()
+        /** Whether the accept thread is not in accept(), so that pause can take over the backlog. */
+        private var parked = false
         private var server = bind()
         private var thread = acceptThread(server)
         val accepting: Boolean get() = !server.isClosed
         private fun acceptThread(server: ServerSocket) = Thread({
-            while (!server.isClosed) {
-                val client = try { server.accept() } catch (_: Exception) { break }
-                if (!allowedPeer(binding.address, binding.prefix, client.inetAddress,
-                        runCatching { phoneOwnsAddress(client.inetAddress) }.getOrDefault(true))) {
+            var again: Socket? = null
+            while (again != null || !server.isClosed) {
+                val client = again ?: try { gate.withLock { parked = false }; server.accept() } catch (_: Exception) { break }
+                again = null
+                // Not taking clients: take no more from the backlog until that changes or the port closes.
+                gate.withLock {
+                    parked = true
+                    while (!acceptsNow() && !server.isClosed) gateChanged.awaitUninterruptibly()
+                }
+                if (server.isClosed) { turnAway(listOf(client)); break }
+                if (!allowed(client)) {
                     client.close()
                     val now = System.nanoTime()
                     val last = lastRefusal.get()
@@ -240,7 +274,9 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                     continue
                 }
                 synchronized(sessions) {
-                    if (closed.get() || server.isClosed || !app.store.shares(binding.link) || !acceptsNow() || sessions.size >= 256) client.close()
+                    // The VPN dropped during these checks. Closing the client would make Chrome skip the proxy.
+                    if (server.isClosed || !acceptsNow()) again = client
+                    else if (closed.get() || !app.store.shares(binding.link) || sessions.size >= 256) client.close()
                     else {
                         val session = Session(binding, client); sessions.add(session)
                         try { workers.execute { session.run() } } catch (_: Exception) { session.close() }
@@ -248,13 +284,47 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                 }
             }
         }, "Tether proxy accept")
+        private fun allowed(client: Socket) = allowedPeer(binding.address, binding.prefix, client.inetAddress,
+            runCatching { phoneOwnsAddress(client.inetAddress) }.getOrDefault(true))
+        /**
+         * Makes clients that waited in vain ask again, now that the port is closed: refused, they go DIRECT.
+         * Their requests went nowhere, so asking again is safe. A reset does it for CONNECT. For plain HTTP
+         * browsers report that as an error, so they're redirected to the same address.
+         */
+        private fun turnAway(clients: List<Socket>) {
+            if (clients.isEmpty()) return
+            // One deadline for all, however slowly they send or how many are ahead of them.
+            try { timer.schedule({ clients.forEach { runCatching { it.close() } } }, TURN_AWAY_MS, TimeUnit.MILLISECONDS) }
+            catch (_: Exception) { return clients.forEach { it.close() } }
+            for (client in clients) turningAway.execute { client.use {
+                if (!allowed(client)) return@use
+                try {
+                    client.soTimeout = 250 // Sent long ago, unless it only connected in advance.
+                    val input = client.getInputStream().buffered()
+                    val head = ProxyProtocol.head(input)
+                    if (head.first.matches(Regex("[A-Z]+ http://[^ ]+ HTTP/1\\.[01]"))) {
+                        client.soTimeout = 1000
+                        ProxyProtocol.discardBody(input, head)
+                        return@use ProxyProtocol.askAgain(client.getOutputStream(), head)
+                    }
+                } catch (_: Exception) {}
+                runCatching { client.setSoLinger(true, 0) }
+            } }
+        }
         fun start() = thread.start()
         fun pause() {
-            server.close()
+            val waiting = mutableListOf<Socket>()
+            gate.withLock {
+                // Closing would reset whoever is in the backlog, so take them out first.
+                if (parked) runCatching { server.soTimeout = 1; while (waiting.size < 4 * BACKLOG) waiting.add(server.accept()) }
+                server.close()
+                gateChanged.signalAll()
+            }
+            turnAway(waiting)
             thread.join(1000)
         }
         fun resume() {
-            if (accepting) return
+            if (accepting) return gate.withLock { gateChanged.signalAll() }
             server = bind()
             thread = acceptThread(server)
             thread.start()
@@ -363,9 +433,10 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         if (!closed.compareAndSet(false, true)) return
         app.store.prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
         runCatching { service.unregisterReceiver(tetherReceiver) }
-        timer.shutdown()
         // reconcile uses this same monitor; a timed executor wait alone cannot protect the map.
         listeners.values.toList().forEach { runCatching { it.close() } }; listeners.clear()
+        // Both still finish with whoever was turned away, within TURN_AWAY_MS.
+        timer.shutdown(); turningAway.shutdown()
         synchronized(sessions) { sessions.toList().forEach { it.close() } }
         workers.shutdownNow(); workers.awaitTermination(3, TimeUnit.SECONDS)
         ConnectApp.mutableTetherShare.value = if (app.store.sharing) TetherShare.VpnNotConnected else TetherShare.Off

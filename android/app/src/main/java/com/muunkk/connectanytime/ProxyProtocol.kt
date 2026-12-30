@@ -176,6 +176,29 @@ internal object ProxyProtocol {
         if (!http.head.first.startsWith("HEAD ")) output.write(body)
         output.flush()
     }
+    /** Reads a request's body away. Closing with some of it unread would reset the client before it sees the reply. */
+    fun discardBody(input: InputStream, head: Head) {
+        val nowhere = object : OutputStream() {
+            override fun write(b: Int) {}
+            override fun write(b: ByteArray, off: Int, len: Int) {}
+        }
+        // A client that waits for "100 Continue" never sends one.
+        try { if (head.chunked() || head.length() != null) body(input, nowhere, head) } catch (_: java.net.SocketTimeoutException) {}
+    }
+    /**
+     * Has a client send its plain HTTP request again on a new connection, method and body included. Browsers
+     * don't follow a redirect for a cross-origin check (OPTIONS), but Chrome retries that one on a 421.
+     */
+    fun askAgain(output: OutputStream, request: Head) {
+        val (method, url) = request.first.split(' ')
+        val origin = request.values("origin").singleOrNull()
+        output.write((if (method == "OPTIONS") "HTTP/1.1 421 Misdirected Request\r\n" else
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: $url\r\n" +
+                // Lets a cross-origin request follow it. The site still decides about the answer.
+                (if (origin == null) "" else "Access-Control-Allow-Origin: $origin\r\nAccess-Control-Allow-Credentials: true\r\n"))
+            .plus("Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1))
+        output.flush()
+    }
     fun writeHead(output: OutputStream, head: Head, chunked: Boolean = head.chunked()) {
         val text = head.first + "\r\n" + head.cleaned().joinToString("") { "${it.first}: ${it.second}\r\n" } +
             (if (chunked) "Transfer-Encoding: chunked\r\n" else "") + "Connection: close\r\n\r\n"

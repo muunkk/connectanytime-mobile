@@ -550,10 +550,15 @@ browsing uses the VPN.
 The file is served from the proxy's own port, to the same devices the proxy accepts, and
 only while that link is sharing and the VPN is connected.
 
-On Automatic, so that `DIRECT` takes over when the VPN can't be used, the proxy stops
-listening while the VPN reconnects and starts again once it's connected. Connections that
-are already open keep going. iOS falls back to `DIRECT` only when it can't connect to the
-proxy at all, not when the proxy accepts and then fails. On Manual nothing changes: during a
+On Automatic, new connections wait up to 5 seconds while the VPN reconnects, and use it if
+it comes back. Without that wait, Chrome skips the proxy for 5 minutes after even a
+one-second reconnect. After 5 seconds the proxy stops listening, so that `DIRECT` takes
+over, and starts again once the VPN is connected. Whoever was waiting is made to ask again
+and so goes direct too: HTTPS connections are reset, and plain HTTP requests are redirected
+to their own address. Nothing is sent for them before that. When you disconnect or turn
+sharing off, nobody waits. Connections that are already open keep going. iOS falls back to
+`DIRECT` only when it can't connect to the proxy at all, not when the proxy accepts and then
+answers with an error. On Manual nothing changes: during a
 reconnect the proxy keeps taking requests, which often go through once the tunnel is back a
 few seconds later. When sharing or the VPN is off, nothing listens in either mode.
 
