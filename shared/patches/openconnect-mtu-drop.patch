@@ -1,0 +1,155 @@
+--- a/cstp.c
++++ b/cstp.c
+@@ -739,9 +739,12 @@ int cstp_connect(struct openconnect_info *vpninfo)
+ 	 * in practice is that one is enabled and the other isn't. */
+ 	compr_type = vpninfo->cstp_compr | vpninfo->dtls_compr;
+ 
++	/* Compressed packets come from the tun, so may exceed the current MTU */
++	int max_mtu = MAX(vpninfo->ip_info.mtu, vpninfo->max_tun_mtu);
++
+ 	/* This will definitely be smaller than zlib's */
+ 	if (compr_type & (COMPR_LZS|COMPR_LZ4))
+-		deflate_bufsize = vpninfo->ip_info.mtu;
++		deflate_bufsize = max_mtu;
+ 
+ 	/* If deflate compression is enabled (which is CSTP-only), it needs its
+ 	 * context to be allocated. */
+@@ -759,7 +762,7 @@ int cstp_connect(struct openconnect_info *vpninfo)
+ 
+ 		/* Add four bytes for the adler32 */
+ 		deflate_bufsize = deflateBound(&vpninfo->deflate_strm,
+-					       vpninfo->ip_info.mtu) + 4;
++					       max_mtu) + 4;
+ 	}
+ 
+ 	/* If *any* compression is enabled, we'll need a deflate_pkt to compress into */
+@@ -1098,6 +1101,8 @@ int cstp_mainloop(struct openconnect_info *vpninfo, in
+ 			   fd to ->select_wfds if appropriate, so we can just
+ 			   return and wait. Unless it's been stalled for so long
+ 			   that DPD kicks in and we kill the connection. */
++			if (vpninfo->tls_queue.head)
++				vpninfo->tls_waited = 1;
+ 			switch (ka_stalled_action(&vpninfo->ssl_times, timeout)) {
+ 			case KA_DPD_DEAD:
+ 				goto peer_dead;
+@@ -1118,6 +1123,13 @@ int cstp_mainloop(struct openconnect_info *vpninfo, in
+ 			vpninfo->quit_reason = "Internal error";
+ 			return 1;
+ 		}
++		/* There's room again, so the peer acknowledged data. Nothing else may
++		 * show that it's alive: its packets come over DTLS, and our DPD
++		 * request waits behind all that the socket holds. */
++		if (vpninfo->tls_waited) {
++			vpninfo->tls_waited = 0;
++			vpninfo->ssl_times.last_rx = time(NULL);
++		}
+ 		/* Don't free the 'special' packets */
+ 		if (vpninfo->current_ssl_pkt == vpninfo->deflate_pkt) {
+ 			free_pkt(vpninfo, vpninfo->pending_deflated_pkt);
+@@ -1202,7 +1214,8 @@ int cstp_mainloop(struct openconnect_info *vpninfo, in
+ 
+ 	/* Service outgoing packet queue, if no DTLS */
+ 	while (vpninfo->dtls_state != DTLS_CONNECTED &&
+-	       (vpninfo->current_ssl_pkt = dequeue_packet(&vpninfo->outgoing_queue))) {
++	       ((vpninfo->current_ssl_pkt = dequeue_packet(&vpninfo->tls_queue)) ||
++		(vpninfo->current_ssl_pkt = dequeue_packet(&vpninfo->outgoing_queue)))) {
+ 		struct pkt *this = vpninfo->current_ssl_pkt;
+ 
+ 		if (vpninfo->cstp_compr) {
+--- a/dtls.c
++++ b/dtls.c
+@@ -415,6 +415,16 @@ int dtls_mainloop(struct openconnect_info *vpninfo, in
+ 		struct pkt *this = dequeue_packet(&vpninfo->outgoing_queue);
+ 		struct pkt *send_pkt = this;
+ 		int ret;
++
++		/* Too big for the MTU that DTLS detected: TLS sends it later in this
++		 * pass. The rest don't wait for it, because TLS can be much slower.
++		 * So when TLS falls too far behind, drop the oldest, as a router
++		 * would. To stop reading the tun would hold up small packets too. */
++		if (this->len > vpninfo->ip_info.mtu) {
++			if (queue_packet(&vpninfo->tls_queue, this) > TLS_QUEUE_MAX)
++				free_pkt(vpninfo, dequeue_packet(&vpninfo->tls_queue));
++			continue;
++		}
+ 
+ 		/* If TOS optname is set, we want to copy the TOS/TCLASS header
+ 		   to the outer UDP packet */
+--- a/library.c
++++ b/library.c
+@@ -200,6 +200,9 @@ struct openconnect_info *openconnect_vpninfo_new(const
+ 	init_pkt_queue(&vpninfo->incoming_queue);
+ 	init_pkt_queue(&vpninfo->outgoing_queue);
+ 	init_pkt_queue(&vpninfo->tcp_control_queue);
++	init_pkt_queue(&vpninfo->tls_queue);
++	/* The interface may date from an earlier session with a larger MTU. */
++	vpninfo->max_tun_mtu = 1500;
+ 	vpninfo->max_qlen = 32;	  /* >=16 will enable vhost-net on Linux */
+ 	vpninfo->peer_addr = NULL;
+ 	vpninfo->dtls_addr = NULL;
+@@ -746,6 +749,10 @@ int install_vpn_opts(struct openconnect_info *vpninfo,
+ 	/* Install the new options */
+ 	vpninfo->cstp_options = opt;
+ 	vpninfo->ip_info = *ip_info;
++
++	/* The caller sizes its interface from this MTU, perhaps only later on, and
++	 * leaves it that way when DTLS detects a smaller one. */
++	vpninfo->max_tun_mtu = MAX(vpninfo->max_tun_mtu, ip_info->mtu);
+ 
+ 	return 0;
+ }
+@@ -937,6 +944,11 @@ void openconnect_vpninfo_free(struct openconnect_info 
+ 		close(vpninfo->epoll_fd);
+ #endif
+ 
++	/* The packet TLS was still sending. Only packets from alloc_pkt() have an
++	 * alloc_len: the control packets are static, and deflate_pkt goes below. */
++	if (vpninfo->current_ssl_pkt && vpninfo->current_ssl_pkt->alloc_len)
++		free_pkt(vpninfo, vpninfo->current_ssl_pkt);
++	free_pkt(vpninfo, vpninfo->pending_deflated_pkt);
+ 	free_pkt(vpninfo, vpninfo->deflate_pkt);
+ 	free_pkt(vpninfo, vpninfo->tun_pkt);
+ 	free_pkt(vpninfo, vpninfo->dtls_pkt);
+@@ -950,6 +962,8 @@ void openconnect_vpninfo_free(struct openconnect_info 
+ 		free(pkt);
+ 	while ((pkt = dequeue_packet(&vpninfo->tcp_control_queue)))
+ 		free(pkt);
++	while ((pkt = dequeue_packet(&vpninfo->tls_queue)))
++		free(pkt);
+ 	while ((pkt = dequeue_packet(&vpninfo->free_queue)))
+ 		free(pkt);
+ 
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -55,7 +55,8 @@ int tun_mainloop(struct openconnect_info *vpninfo, int
+ 	if (readable && read_fd_monitored(vpninfo, tun)) {
+ 		struct pkt *out_pkt = vpninfo->tun_pkt;
+ 		while (1) {
+-			int len = vpninfo->ip_info.mtu;
++			/* A shorter read would cut the packet. */
++			int len = MAX(vpninfo->ip_info.mtu, vpninfo->max_tun_mtu);
+ 
+ 			if (!out_pkt) {
+ 				out_pkt = alloc_pkt(vpninfo, len + vpninfo->pkt_trailer);
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -413,6 +413,9 @@ struct vpn_proto;
+ };
+ 
+ struct vpn_proto;
++
++/* How many packets may wait in tls_queue. About 2 MB, so that ordinary uploads fit. */
++#define TLS_QUEUE_MAX 1024
+ 
+ struct openconnect_info {
+ 	const struct vpn_proto *proto;
+@@ -638,6 +641,9 @@ struct openconnect_info {
+ 	struct pkt *cstp_pkt;
+ 	struct pkt *dtls_pkt;
+ 	struct pkt *tun_pkt;
++	int max_tun_mtu; /* Largest packet the tun interface may hand over */
++	struct pkt_q tls_queue; /* Packets too big for the MTU that DTLS detected */
++	int tls_waited; /* TLS had no room while packets waited in tls_queue */
+ 	int pkt_trailer; /* How many bytes after payload for encryption (ESP HMAC) */
+ 
+ 	z_stream inflate_strm;

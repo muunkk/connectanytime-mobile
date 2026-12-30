@@ -122,9 +122,9 @@ data class TunnelConfig(
     /** Whether an interface built from [installed] can't carry these settings. Builder
      *  can't change an established interface, but most of what a reconnect changes
      *  never reached it: the server's address and split DNS aren't used, routes are a
-     *  set, and a larger MTU still fits. A smaller one doesn't: OpenConnect reads each
-     *  packet into a buffer of the new MTU. DNS servers and search domains stay
-     *  ordered, because the order is their priority. */
+     *  set, and a larger MTU still fits. A smaller one doesn't: the old interface would
+     *  keep sending packets larger than the server asked for. DNS servers and search
+     *  domains stay ordered, because the order is their priority. */
     fun needsNewInterface(installed: TunnelConfig?) = installed == null ||
         address != installed.address || mask != installed.mask || address6 != installed.address6 ||
         dns != installed.dns || domains != installed.domains ||
