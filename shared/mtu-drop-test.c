@@ -2,8 +2,8 @@
  * keeps handing over larger packets. Run OpenConnect's own TUN, DTLS and CSTP loops and
  * check that each packet still leaves once and whole: over TLS, in order, if it is too
  * big for DTLS, and otherwise over DTLS without waiting for the big ones. Only a full
- * queue for TLS may lose packets, the oldest big ones. Only the TLS and DTLS record calls
- * are replaced. No network. */
+ * queue for TLS may lose packets, the oldest big ones. A TLS connection that is slow to
+ * take them isn't dead. Only the TLS and DTLS record calls are replaced. No network. */
 #include <config.h>
 #include "openconnect-internal.h"
 #include <assert.h>
@@ -15,7 +15,7 @@ enum { NEGOTIATED = 1294, DETECTED = 577, MAX_SENT = 2048 };
 #ifndef TLS_QUEUE_MAX /* without the patch */
 enum { TLS_QUEUE_MAX = 1024 };
 #endif
-enum fault { NONE, TLS_BLOCKED, TLS_STUCK, DTLS_BLOCKED, DTLS_DEAD };
+enum fault { NONE, TLS_BLOCKED, TLS_STUCK, TLS_SLOW, DTLS_BLOCKED, DTLS_DEAD };
 
 static struct openconnect_info *vpn;
 static struct vpn_proto proto;
@@ -62,6 +62,16 @@ int SSL_write(SSL *ssl, const void *buf, int size)
     if (!dtls && blocked) {
         ssl_error = SSL_ERROR_WANT_WRITE;
         return -1;
+    }
+    if (size <= 8)
+        return size; /* a DPD request */
+    if (!dtls && fault == TLS_SLOW) { /* has room only every other time */
+        static int full;
+        full = !full;
+        ssl_error = SSL_ERROR_WANT_WRITE;
+        if (full)
+            return -1;
+        usleep(45000);
     }
     assert(nsent < MAX_SENT && size > head + 20);
     assert(dtls ? p[0] == AC_PKT_DATA : p[6] == AC_PKT_DATA && load_be16(p + 4) == size - 8);
@@ -286,6 +296,42 @@ static void full_queue(const char *name, int dtls_state)
     stop();
 }
 
+/* Nothing arrives over TLS, as when the server answers over DTLS. That must only count
+ * against it while it takes no data either. */
+static int given_up;
+
+static int watch_tcp(struct openconnect_info *v, int *timeout, int readable)
+{
+    if (time(NULL) + 1 >= v->ssl_times.last_rx + 2 * v->ssl_times.dpd) {
+        given_up = 1; /* cstp_mainloop() would soon reconnect */
+        command(OC_CMD_CANCEL);
+        v->ssl_times.last_rx = time(NULL);
+    }
+    return cstp_mainloop(v, timeout, readable);
+}
+
+static void quiet_tls(const char *name, enum fault which)
+{
+    int len[100];
+    for (int i = 0; i < 100; i++)
+        len[i] = NEGOTIATED;
+    start(NEGOTIATED);
+    proto.tcp_mainloop = watch_tcp;
+    vpn->ip_info.mtu = DETECTED;
+    vpn->ssl_times.dpd = 2;
+    vpn->ssl_times.last_rx = time(NULL);
+    given_up = 0;
+    packets(len, 100);
+    fault = which;
+    if (which == TLS_STUCK)
+        block_tls();
+    int ended = openconnect_mainloop(vpn, 0, 0) == -EINTR;
+    int ok = ended && (which == TLS_SLOW ? !given_up && nsent == 100 : given_up && !nsent);
+    printf("%s: %d/100 sent, %s: %s\n", name, nsent, given_up ? "given up" : "kept", ok ? "ok" : "FAILED");
+    failures += !ok;
+    stop();
+}
+
 static int blocks_in_use(void)
 {
     malloc_statistics_t s;
@@ -329,6 +375,9 @@ int main(void)
 
     full_queue("TLS stalls with its queue full", DTLS_ESTABLISHED);
     full_queue("TLS stalls without DTLS", DTLS_DISABLED);
+
+    quiet_tls("TLS is slow but takes data", TLS_SLOW);
+    quiet_tls("TLS takes nothing", TLS_STUCK);
 
     /* iOS changes the MTU of the same interface after a reconnect. */
     start(1200);
