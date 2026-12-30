@@ -401,6 +401,13 @@ and 0.1.1 have no updater: install a current APK over them by hand.
     the next check can try the same range once more. A full response starts over.
     The app discards partial files after two attempts without progress, on restart,
     or when you install an earlier verified download.
+  - If the release has a patch for exactly the APK that's installed, the app fetches that
+    instead (`PatchedApk.java`) and rebuilds the new APK from the installed one. The result
+    goes through the same staging file and the same checks as a download. If anything goes
+    wrong, it downloads the whole APK, and a patch that arrived but didn't work isn't tried
+    again for that release. Patches are named
+    `ConnectAnytime-<versionName>-<versionCode>-from-<old versionCode>-<first 16 hex digits of the old APK's SHA-256>.patch`.
+    Releases without them, and versions without this feature, download the whole APK.
   - Android must then read it as `com.muunkk.connectanytime`, with the expected version
     code, signed with this app's certificate. Anything else is deleted, and that
     release isn't downloaded again.
@@ -460,7 +467,8 @@ verify from `android/`, then attach `ConnectAnytime-<versionName>-<versionCode>.
 - `PacFile.kt`, `ProxySetupUi.kt`: the Automatic setup's PAC file, its ranges, and the
   Manual/Automatic choice and cards.
 - `Updates.kt`, `UpdateSection.kt`: GitHub release check, verified download,
-  PackageInstaller session and its status receiver, and their UI.
+  PackageInstaller session and its status receiver, and their UI. `PatchedApk.java`
+  applies update patches, which `scripts/make-patches.sh` makes and proves with it.
 - `app/src/main/AndroidManifest.xml`, `res/`: permissions, Android components,
   icons, shortcuts and backup exclusions.
 - `Vendor/`, `gradle/`, root Gradle files: pinned builds and Android patches.

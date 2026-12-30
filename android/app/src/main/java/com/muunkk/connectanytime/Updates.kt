@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
@@ -58,6 +59,7 @@ object ReleaseFeed {
     // The release asset name is ConnectAnytime-<versionName>-<versionCode>.apk.
     private val NAME = Regex("""ConnectAnytime-(\d+(?:\.\d+){1,3})-(\d{1,9})\.apk""")
     private val DIGEST = Regex("""sha256:([0-9a-f]{64})""")
+    private val FROM = Regex("""-from-(\d{1,9})-([0-9a-f]{16})\.patch""")
 
     /**
      * The newest release above [current], or null. Android releases use prereleases.
@@ -90,7 +92,41 @@ object ReleaseFeed {
         }
         return best
     }
+
+    /**
+     * Patches in [release]'s own GitHub release that turn a build [current] APK into its APK,
+     * held to the same rules: a digest from GitHub, served beside the APK, a plausible size.
+     * One is named like the APK, but ends in -from-<versionCode>-<start of the old APK's SHA-256>.patch.
+     */
+    internal fun patches(json: String, release: Release, current: Int): List<Patch> {
+        val found = mutableListOf<Patch>()
+        val releases = JSONArray(json)
+        for (i in 0 until releases.length()) {
+            val entry = releases.optJSONObject(i) ?: continue
+            if (entry.optBoolean("draft", false) || entry.optString("html_url") != release.page) continue
+            val assets = entry.optJSONArray("assets") ?: continue
+            for (j in 0 until assets.length()) {
+                val asset = assets.optJSONObject(j) ?: continue
+                val name = asset.optString("name")
+                val stem = release.fileName.removeSuffix(".apk")
+                if (!name.startsWith(stem)) continue
+                val match = FROM.matchEntire(name.removePrefix(stem)) ?: continue
+                if (match.groupValues[1].toIntOrNull() != current) continue
+                val digest = DIGEST.matchEntire(asset.optString("digest"))?.groupValues?.get(1) ?: continue
+                val url = asset.optString("browser_download_url")
+                if (url != release.apkUrl.substringBeforeLast('/') + "/" + name) continue
+                if (asset.optString("state", "uploaded") != "uploaded") continue
+                val size = asset.optLong("size", -1)
+                if (size !in PatchedApk.HEADER..PatchedApk.maxPatch(release.size)) continue
+                found += Patch(url, size.toInt(), digest, match.groupValues[2])
+            }
+        }
+        return found
+    }
 }
+
+/** A patch from the APK whose SHA-256 starts with [base]. */
+internal data class Patch(val url: String, val size: Int, val sha256: String, val base: String)
 
 sealed interface UpdateState {
     data object Idle : UpdateState
@@ -139,6 +175,8 @@ class Updater internal constructor(
     dispatcher: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
     // For the retry window only: elapsed time, which a clock change can't move.
     private val clock: () -> Long = android.os.SystemClock::elapsedRealtime,
+    private val installedApk: () -> File? = { platformApk(app.applicationInfo) },
+    private val freeSpace: (File) -> Long = { it.usableSpace },
 ) {
     constructor(app: ConnectApp) : this(app, Http(::platformGet))
 
@@ -247,7 +285,7 @@ class Updater internal constructor(
                 }
                 else -> {
                     store.upToDateAt = 0
-                    download(release)
+                    if (!rebuild(release)) download(release)
                     store.lastUpdateCheck = now
                 }
             }
@@ -294,10 +332,61 @@ class Updater internal constructor(
     }
 
     /**
+     * Gets [release] by fetching a small patch and applying it to the installed APK. The result
+     * goes through [download] in place of GitHub's bytes, so it meets the same checks. False if
+     * there's no patch for this exact APK, or anything at all goes wrong: then download it whole.
+     */
+    private fun rebuild(release: Release): Boolean {
+        // Once a patch has arrived it's tried once, even if this process dies trying. And with
+        // part of the whole APK already here, finish that.
+        if (store.patchTried == release.sha256 || partial?.release == release) return false
+        try {
+            val patches = ReleaseFeed.patches(feed.readText(), release, current)
+            if (patches.isEmpty()) return false
+            val base = installedApk() ?: return false
+            val installed = MessageDigest.getInstance("SHA-256")
+            base.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) { val n = input.read(buffer); if (n < 0) break; installed.update(buffer, 0, n) }
+            }
+            val digest = hex(installed.digest())
+            val patch = patches.firstOrNull { digest.startsWith(it.base) } ?: return false
+            download(release, { _, _, _, _ -> Response(200, null, PatchedApk(base, fetchPatch(release, patch), release.size)) }, PATCH_SHARE)
+            store.patchTried = null
+            return true
+        } catch (e: Throwable) {
+            // The rebuilt APK had the release's digest, so a download would be refused too.
+            if (e is UpdateFailure && e.reason == R.string.update_wrong_app) throw e
+            return false
+        }
+    }
+
+    private fun fetchPatch(release: Release, patch: Patch): ByteArray {
+        val bytes = ByteArray(patch.size) // ReleaseFeed.patches caps it
+        http.get(patch.url, "application/octet-stream", null).use { r ->
+            if (r.code != 200) throw IOException("HTTP ${r.code}")
+            val input = r.body ?: throw IOException("no body")
+            var done = 0
+            var shown = -1
+            while (done < bytes.size) {
+                val n = input.read(bytes, done, minOf(64 * 1024, bytes.size - done))
+                if (n < 0) throw IOException("short patch")
+                done += n
+                val percent = (done * 100L / bytes.size).toInt()
+                if (percent != shown) { shown = percent; mutable.value = UpdateState.Downloading(release, PATCH_SHARE * done / bytes.size) }
+            }
+        }
+        store.patchTried = release.sha256
+        if (hex(MessageDigest.getInstance("SHA-256").digest(bytes)) != patch.sha256) throw IOException("patch digest mismatch")
+        return bytes
+    }
+
+    /**
      * Downloads to a staging file and only then replaces the kept APK, so a failure here
      * leaves an earlier verified download (even one with the same name) ready to install.
+     * [source] is where the APK comes from; progress starts at [from].
      */
-    private fun download(release: Release) {
+    private fun download(release: Release, source: Http = http, from: Float = 0f) {
         mutable.value = UpdateState.Downloading(release, 0f)
         dir.mkdirs()
         val kept = store.pendingUpdate?.let(Release::parse)?.fileName
@@ -308,9 +397,9 @@ class Updater internal constructor(
         try {
             val offset = prefix?.size ?: 0L
             // Reserve the rest of staging plus a full install copy.
-            if (dir.usableSpace < release.size * 2 - offset) throw UpdateFailure(R.string.update_storage, "low space")
+            if (freeSpace(dir) < release.size * 2 - offset) throw UpdateFailure(R.string.update_storage, "low space")
             var response = try {
-                http.get(release.apkUrl, "application/octet-stream", null, offset)
+                source.get(release.apkUrl, "application/octet-stream", null, offset)
             } catch (e: IOException) {
                 if (e is SocketTimeoutException || e is UnknownHostException || e is ConnectException)
                     partial = prefix?.afterStall()
@@ -319,7 +408,7 @@ class Updater internal constructor(
             if (response.code == 416 && prefix != null) {
                 response.close()
                 prefix = null
-                response = http.get(release.apkUrl, "application/octet-stream", null)
+                response = source.get(release.apkUrl, "application/octet-stream", null)
             }
             response.use { r ->
                 if (r.code == 429 || r.code == 503) partial = prefix?.afterStall()
@@ -330,7 +419,7 @@ class Updater internal constructor(
                     403, 429 -> throw UpdateFailure(R.string.update_busy, "HTTP ${r.code}")
                     else -> throw IOException("HTTP ${r.code}")
                 }
-                writeDownload(release, staging, r.body ?: throw IOException("no body"), prefix)
+                writeDownload(release, staging, r.body ?: throw IOException("no body"), prefix, from)
             }
             try { verify(staging, release) } catch (e: UpdateFailure) {
                 if (e.reason == R.string.update_wrong_app) {
@@ -353,7 +442,7 @@ class Updater internal constructor(
         }
     }
 
-    private fun writeDownload(release: Release, staging: File, input: InputStream, prefix: Partial?) {
+    private fun writeDownload(release: Release, staging: File, input: InputStream, prefix: Partial?, from: Float) {
         val digest = prefix?.digest ?: MessageDigest.getInstance("SHA-256")
         var done = prefix?.size ?: 0L
         var shown = -1
@@ -372,7 +461,7 @@ class Updater internal constructor(
                 digest.update(buffer, 0, n)
                 output.write(buffer, 0, n)
                 val percent = (done * 100 / release.size).toInt()
-                if (percent != shown) { shown = percent; mutable.value = UpdateState.Downloading(release, done.toFloat() / release.size) }
+                if (percent != shown) { shown = percent; mutable.value = UpdateState.Downloading(release, from + (1 - from) * (done.toFloat() / release.size)) }
             }
         }
         // Only keep a substantial prefix once the buffered writes and close succeeded.
@@ -562,6 +651,8 @@ class Updater internal constructor(
 
     companion object {
         const val INTERVAL = 6 * 60 * 60 * 1000L
+        /** How much of the progress bar fetching a patch fills; rebuilding the APK fills the rest. */
+        private const val PATCH_SHARE = 0.9f
         const val NO_SESSION = -1
         const val REJECTED_BY_APP = "app"
         const val REJECTED_BY_ANDROID = "android"
@@ -582,7 +673,9 @@ class Updater internal constructor(
 
 private fun platformGet(url: String, accept: String, etag: String?, offset: Long): Response {
     val c = URL(url).openConnection() as HttpURLConnection
-    c.connectTimeout = 15_000; c.readTimeout = 30_000
+    // A patch that stalls still leaves the whole APK to fetch, so wait less for one.
+    val patch = url.endsWith(".patch")
+    c.connectTimeout = if (patch) 5_000 else 15_000; c.readTimeout = if (patch) 5_000 else 30_000
     // A generic name: GitHub asks API clients for one, and it says nothing about who's asking.
     c.setRequestProperty("User-Agent", "ConnectAnytime-Android")
     c.setRequestProperty("Accept", accept)
@@ -598,6 +691,10 @@ private fun platformGet(url: String, accept: String, etag: String?, offset: Long
         Response(code, c.getHeaderField("ETag"), body, c.getHeaderField("Content-Range")) { c.disconnect() }
     } catch (e: Exception) { c.disconnect(); throw e }
 }
+
+/** The installed APK, or null if Android has it in several files: a patch needs the published one. */
+internal fun platformApk(info: ApplicationInfo): File? =
+    if (info.splitSourceDirs.isNullOrEmpty()) info.sourceDir?.let(::File) else null
 
 private fun digests(signatures: Array<android.content.pm.Signature>?) =
     signatures?.map { Updater.hex(MessageDigest.getInstance("SHA-256").digest(it.toByteArray())) }?.toSet()

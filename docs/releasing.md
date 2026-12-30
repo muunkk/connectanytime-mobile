@@ -187,6 +187,21 @@ LOCAL_SHA256=$(shasum -a 256 "$ASSET" | awk '{print $1}')
 echo "Local SHA-256: $LOCAL_SHA256"
 ```
 
+Optionally, make small patches from the last few published versions, so their users download a fraction of the APK. Each patch is proved by rebuilding this APK from the old one and comparing every byte. If the script fails, or you skip this step, publish without patches: everyone downloads the whole APK, as before.
+
+```sh
+OLD_APKS=$(mktemp -d /tmp/connectanytime-old-apks.XXXXXX)
+gh release list --repo muunkk/connectanytime-mobile --exclude-drafts --limit 10 --json tagName \
+  --jq '[.[].tagName | select(startswith("android-v"))][:3][]' |
+  while read -r TAG; do
+    gh release download "$TAG" --repo muunkk/connectanytime-mobile --pattern 'ConnectAnytime-*.apk' --dir "$OLD_APKS"
+  done
+scripts/make-patches.sh "$ASSET" "$OLD_APKS"/*.apk
+ls -l "${ASSET%.apk}"-from-*.patch
+```
+
+Versions from before the app could use patches ignore them. A patch made from a different build of an old version is never used, so take the old APKs from GitHub, not from a local build. `SKIPPED` means a patch came out too large to help. If the APK changes after this, delete the patches and make them again.
+
 Push the verified tag. Create a **draft** prerelease so you can check the uploaded APK before it appears in the public feed:
 
 ```sh
@@ -198,6 +213,12 @@ gh release create "android-v${VERSION_NAME}" "$ASSET" \
   --draft \
   --title "ConnectAnytime Android ${VERSION_NAME} (build ${VERSION_CODE})" \
   --notes "<release notes>"
+```
+
+If you made patches, add them to the draft now, before it's published:
+
+```sh
+gh release upload "android-v${VERSION_NAME}" "${ASSET%.apk}"-from-*.patch --repo muunkk/connectanytime-mobile
 ```
 
 Use a GitHub login with push access to see the draft. Check the exact asset name, upload state, and digest across all pages. Continue only if this command prints a release ID and exits successfully.
