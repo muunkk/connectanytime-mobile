@@ -1,0 +1,425 @@
+--- a/dtls.c
++++ b/dtls.c
+@@ -232,9 +232,13 @@
+ 	return 0;
+ }
+ 
++static void mtu_probe_answered(struct openconnect_info *vpninfo, int size);
++static void mtu_probe_send(struct openconnect_info *vpninfo, int *timeout);
++
+ int dtls_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable)
+ {
+ 	int work_done = 0;
++	int probing = vpninfo->mtu_probe.size;
+ 	char magic_pkt;
+ 
+ 	if (vpninfo->dtls_need_reconnect) {
+@@ -315,6 +319,14 @@
+ 			continue;
+ 
+ 		case AC_PKT_DPD_RESP:
++			/* Only MTU probes are padded, and so are the answers to them. */
++			if (len > 1) {
++				vpn_progress(vpninfo, PRG_DEBUG,
++					     _("Received MTU DPD probe (%u bytes)\n"), len - 1);
++				if (vpninfo->mtu_probe.size)
++					mtu_probe_answered(vpninfo, len - 1);
++				break;
++			}
+ 			vpn_progress(vpninfo, PRG_DEBUG, _("Got DTLS DPD response\n"));
+ 			break;
+ 
+@@ -409,6 +421,16 @@
+ 		;
+ 	}
+ 
++	if (probing) {
++		/* Leave the queue to TLS until it's known what fits here. That includes
++		 * packets queued before a smaller MTU was found just now. */
++		unmonitor_write_fd(vpninfo, dtls);
++		if (!vpninfo->mtu_probe.size)
++			return 1;
++		mtu_probe_send(vpninfo, timeout);
++		return work_done;
++	}
++
+ 	/* Service outgoing packet queue */
+ 	unmonitor_write_fd(vpninfo, dtls);
+ 	while (vpninfo->outgoing_queue.head) {
+@@ -463,200 +485,160 @@
+ # define IPV6_PATHMTU 61
+ #endif
+ 
+-#define PKT_INTERVAL_MS 50
+-
+-/* Performs a binary search to detect MTU.
+- * @buf: is preallocated with MTU size
+- *
+- * Returns: new MTU or 0
+- */
+-static int probe_mtu(struct openconnect_info *vpninfo, unsigned char *buf)
+-{
+-	int max, min, cur, ret, absolute_min, last;
+-	int tries = 0; /* Number of loops in bin search - includes resends */
+-	struct timeval start_tv, now_tv, last_tv;
+-
+-	absolute_min = 576;
+-	if (vpninfo->ip_info.addr6)
+-		absolute_min = 1280;
+-
+-	/* We'll assume that it is at least functional, and permits the bare
+-	 * minimum MTU for the protocol(s) it transports. All else is mad. */
+-	min = absolute_min;
+-
+-	/* First send a probe at the configured maximum. Most of the time, this
+-	   one will probably work. */
+-	last = cur = max = vpninfo->ip_info.mtu;
+-
+-	if (max <= min)
+-		goto fail;
+-
+-	vpn_progress(vpninfo, PRG_DEBUG,
+-		     _("Initiating MTU detection (min=%d, max=%d)\n"), min, max);
+-
+-	memset(buf, 0x5a, max + 1);
+-
+-	gettimeofday(&start_tv, NULL);
+-	last_tv = start_tv;
+-
+-	while (1) {
+-		int wait_ms;
+-
+-#ifdef HAVE_IPV6_PATHMTU
+-		if (vpninfo->peer_addr->sa_family == AF_INET6) {
+-			struct ip6_mtuinfo mtuinfo;
+-			socklen_t len = sizeof(mtuinfo);
+-			int newmax;
+-
+-			if (getsockopt(vpninfo->dtls_fd, IPPROTO_IPV6, IPV6_PATHMTU, &mtuinfo, &len) >= 0) {
+-				newmax = mtuinfo.ip6m_mtu;
+-				if (newmax > 0) {
+-					newmax = dtls_set_mtu(vpninfo, newmax) - /*ipv6*/40 - /*udp*/20 - /*oc dtls*/1;
+-					if (absolute_min > newmax)
+-						goto fail;
+-					if (max > newmax)
+-						max = newmax;
+-					if (cur > newmax)
+-						cur = newmax;
+-				}
+-			}
+-		}
+-#endif
+-
+-		buf[0] = AC_PKT_DPD_OUT;
+-
+-		vpn_progress(vpninfo, PRG_DEBUG,
+-			     _("Sending MTU DPD probe (%u bytes)\n"), cur);
+-		dump_buf_hex(vpninfo, PRG_TRACE, '>', buf, cur + 1);
+-		ret = openconnect_dtls_write(vpninfo, buf, cur + 1);
+-		if (ret != cur + 1) {
+-			vpn_progress(vpninfo, PRG_ERR,
+-				     _("Failed to send DPD request (%d %d)\n"), cur, ret);
+-			if (cur == max) {
+-				max = --cur;
+-				if (cur >= absolute_min)
+-					continue;
+-			}
+-			goto fail;
+-		}
+-		if (last == cur)
+-			tries++;
+-		else {
+-			tries = 0;
+-			last = cur;
+-		}
+-
+-	keep_waiting:
+-		gettimeofday(&now_tv, NULL);
+-
+-		if (now_tv.tv_sec > start_tv.tv_sec + 10) {
+-			if (absolute_min == min) {
+-				/* Hm, we never got *anything* back successfully? */
+-				vpn_progress(vpninfo, PRG_ERR,
+-				             _("Too long time in MTU detect loop; assuming negotiated MTU.\n"));
+-				goto fail;
+-			} else {
+-				vpn_progress(vpninfo, PRG_ERR,
+-				             _("Too long time in MTU detect loop; MTU set to %d.\n"), min);
+-				ret = min;
+-				goto out;
+-			}
+-		}
+-
+-
+-		wait_ms = PKT_INTERVAL_MS -
+-			((now_tv.tv_sec - last_tv.tv_sec) * 1000) -
+-			((now_tv.tv_usec - last_tv.tv_usec) / 1000);
+-		if (wait_ms <= 0 || wait_ms > PKT_INTERVAL_MS)
+-			wait_ms = PKT_INTERVAL_MS;
+-
+-		ret = openconnect_dtls_read(vpninfo, buf, max+1, wait_ms);
+-		if (ret > 0) {
+-			dump_buf_hex(vpninfo, PRG_TRACE, '<', buf, ret);
+-			if (buf[0] != AC_PKT_DPD_RESP || ret != cur + 1) {
+-				vpn_progress(vpninfo, PRG_DEBUG,
+-					     _("Received unexpected packet (type 0x%02x, %d bytes, expected %d) in MTU detection; skipping.\n"),
+-					     buf[0], ret, cur + 1);
+-				goto keep_waiting;
+-			}
+-
+-			vpn_progress(vpninfo, PRG_DEBUG,
+-				     _("Received MTU DPD probe (%u bytes)\n"), ret - 1);
+-			ret--;
+-			tries = 0;
+-		} else if (ret == -ETIMEDOUT) {
+-			if (tries < 6)
+-				continue;
+-
+-			vpn_progress(vpninfo, PRG_DEBUG,
+-				     _("No response to size %u after %d tries (min %d max %d)\n"),
+-				     last, tries, min, max);
+-			if (cur <= max)
+-				max = cur - 1;
+-			if (cur <= min + 1) {
+-				ret = min;
+-				goto out;
+-			}
+-		} else {
+-			vpn_progress(vpninfo, PRG_ERR,
+-				     _("Failed to recv DPD request (%d)\n"), ret);
+-			goto fail;
+-		}
+-
+-		if (ret == max)
+-			goto out;
+-
+-		if (ret > min) {
+-			min = ret;
+-			if (min >= last) {
+-				cur = (min + max + 1) / 2;
+-			} else {
+-				cur = (min + last + 1) / 2;
+-			}
+-		} else {
+-			cur = (min + last + 1) / 2;
+-		}
+-	}
+- fail:
+-	ret = 0;
+- out:
+-	return ret;
+-}
+-
+-
+-
+-void dtls_detect_mtu(struct openconnect_info *vpninfo)
+-{
+-	int mtu;
+-	int prev_mtu = vpninfo->ip_info.mtu;
+-	unsigned char *buf;
+-
+-	if (vpninfo->proto->proto != PROTO_ANYCONNECT)
+-		return;
+-
+-	if (vpninfo->ip_info.mtu < 1 + sizeof(uint32_t))
+-		return;
+-
+-	/* detect MTU */
+-	buf = calloc(1, 1 + vpninfo->ip_info.mtu);
+-	if (!buf) {
+-		vpn_progress(vpninfo, PRG_ERR, _("Allocation failed\n"));
+-		return;
+-	}
+-
+-	mtu = probe_mtu(vpninfo, buf);
+-	if (mtu == 0)
+-		goto skip_mtu;
+-
+-	vpninfo->ip_info.mtu = mtu;
+-	if (prev_mtu != vpninfo->ip_info.mtu) {
+-		vpn_progress(vpninfo, PRG_INFO,
+-		     _("Detected MTU of %d bytes (was %d)\n"), vpninfo->ip_info.mtu, prev_mtu);
+-	} else {
+-		vpn_progress(vpninfo, PRG_DEBUG,
+-		     _("No change in MTU after detection (was %d)\n"), prev_mtu);
+-	}
+-
+- skip_mtu:
+-	free(buf);
+-}
++#define MTU_PROBE_INTERVAL_MS 50
++#define MTU_PROBE_LOSSES 5
++
++static int64_t mtu_probe_clock(void)
++{
++	struct timespec now;
++
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++/* The bare minimum MTU for the protocol(s) the tunnel transports */
++static int mtu_probe_floor(struct openconnect_info *vpninfo)
++{
++	return vpninfo->ip_info.addr6 ? 1280 : 576;
++}
++
++static void mtu_probe_try(struct openconnect_info *vpninfo, int size)
++{
++	vpninfo->mtu_probe.size = size;
++	vpninfo->mtu_probe.round++;
++	vpninfo->mtu_probe.sent = vpninfo->mtu_probe.lost = 0;
++	vpninfo->mtu_probe.wait_ms = MTU_PROBE_INTERVAL_MS;
++	vpninfo->mtu_probe.due_ms = 0;
++}
++
++/* Try the next size, or finish. */
++static void mtu_probe_next(struct openconnect_info *vpninfo)
++{
++	int min = vpninfo->mtu_probe.min, max = vpninfo->mtu_probe.max;
++	int prev_mtu = vpninfo->ip_info.mtu;
++
++	if (min < max) {
++		mtu_probe_try(vpninfo, (min + max + 1) / 2);
++		return;
++	}
++	if (min < mtu_probe_floor(vpninfo)) {
++		vpn_progress(vpninfo, PRG_INFO,
++			     _("DTLS can't carry packets of %d bytes; sending over TLS instead\n"),
++			     min + 1);
++		vpninfo->mtu_probe.due_ms = INT64_MAX;
++		return;
++	}
++
++	vpninfo->mtu_probe.size = 0;
++	if (min < prev_mtu) {
++		vpninfo->ip_info.mtu = min;
++		vpn_progress(vpninfo, PRG_INFO,
++			     _("Detected MTU of %d bytes (was %d)\n"), min, prev_mtu);
++	} else {
++		vpn_progress(vpninfo, PRG_DEBUG,
++			     _("No change in MTU after detection (was %d)\n"), prev_mtu);
++	}
++}
++
++/* The peer answers each probe with a packet of the same size. */
++static void mtu_probe_answered(struct openconnect_info *vpninfo, int size)
++{
++	if (size == vpninfo->mtu_probe.round) {
++		if (++vpninfo->mtu_probe.lost < MTU_PROBE_LOSSES) {
++			if (vpninfo->mtu_probe.wait_ms > MTU_PROBE_INTERVAL_MS) {
++				/* Answers are coming (again), so stop holding back once
++				 * those to the first burst have had time to follow. */
++				vpninfo->mtu_probe.wait_ms = MTU_PROBE_INTERVAL_MS;
++				vpninfo->mtu_probe.sent = vpninfo->mtu_probe.lost;
++				vpninfo->mtu_probe.due_ms = mtu_probe_clock() +
++					MTU_PROBE_LOSSES * MTU_PROBE_INTERVAL_MS;
++			}
++			return;
++		}
++		vpn_progress(vpninfo, PRG_DEBUG, _("No response to size %d\n"),
++			     vpninfo->mtu_probe.size);
++		vpninfo->mtu_probe.max = vpninfo->mtu_probe.size - 1;
++	} else if (size > vpninfo->mtu_probe.min && size <= vpninfo->ip_info.mtu) {
++		/* However late, and whichever size is being tried now, this one fits.
++		 * If it had been ruled out, so were larger ones, perhaps as wrongly. */
++		vpninfo->mtu_probe.min = size;
++		if (size > vpninfo->mtu_probe.max)
++			vpninfo->mtu_probe.max = vpninfo->ip_info.mtu;
++	} else {
++		return;
++	}
++	mtu_probe_next(vpninfo);
++}
++
++static int mtu_probe_write(struct openconnect_info *vpninfo, int size)
++{
++	unsigned char *buf = malloc(size + 1);
++	int ret;
++
++	if (!buf)
++		return 0;
++	memset(buf, 0x5a, size + 1);
++	buf[0] = AC_PKT_DPD_OUT;
++	ret = ssl_nonblock_write(vpninfo, 1, buf, size + 1);
++	free(buf);
++	return ret;
++}
++
++static void mtu_probe_send(struct openconnect_info *vpninfo, int *timeout)
++{
++	int64_t now = mtu_probe_clock();
++
++	if (now >= vpninfo->mtu_probe.due_ms) {
++#ifdef HAVE_IPV6_PATHMTU
++		struct ip6_mtuinfo mtuinfo;
++		socklen_t len = sizeof(mtuinfo);
++
++		if (vpninfo->peer_addr->sa_family == AF_INET6 &&
++		    getsockopt(vpninfo->dtls_fd, IPPROTO_IPV6, IPV6_PATHMTU, &mtuinfo, &len) >= 0 &&
++		    (int)mtuinfo.ip6m_mtu > 0) {
++			int fits = dtls_set_mtu(vpninfo, mtuinfo.ip6m_mtu) - /*ipv6*/40 - /*udp*/20 - /*oc dtls*/1;
++
++			fits = MAX(fits, mtu_probe_floor(vpninfo) - 1);
++			if (fits < vpninfo->mtu_probe.max) {
++				vpninfo->mtu_probe.max = fits;
++				vpninfo->mtu_probe.min = MIN(vpninfo->mtu_probe.min, fits);
++				if (fits == vpninfo->mtu_probe.min) {
++					mtu_probe_next(vpninfo);
++					return;
++				}
++				mtu_probe_try(vpninfo, fits);
++			}
++		}
++#endif
++		vpn_progress(vpninfo, PRG_DEBUG,
++			     _("Sending MTU DPD probe (%u bytes)\n"), vpninfo->mtu_probe.size);
++		/* If only the second is answered, the first was lost or too big. */
++		if (mtu_probe_write(vpninfo, vpninfo->mtu_probe.size))
++			mtu_probe_write(vpninfo, vpninfo->mtu_probe.round);
++
++		/* No answer at all says nothing about the size, so just slow down. */
++		if (++vpninfo->mtu_probe.sent > MTU_PROBE_LOSSES)
++			vpninfo->mtu_probe.wait_ms = MIN(vpninfo->mtu_probe.wait_ms * 2, 10000);
++		vpninfo->mtu_probe.due_ms = now + vpninfo->mtu_probe.wait_ms;
++	}
++	if (vpninfo->mtu_probe.due_ms - now < *timeout)
++		*timeout = vpninfo->mtu_probe.due_ms - now;
++}
++
++/* Finds the largest packet that DTLS can carry, from the main loop and without holding
++ * it up: meanwhile the peer can already use DTLS, and what we send goes over TLS. */
++void dtls_detect_mtu(struct openconnect_info *vpninfo)
++{
++	int floor = mtu_probe_floor(vpninfo);
++
++	vpninfo->mtu_probe.size = 0;
++	if (vpninfo->proto->proto != PROTO_ANYCONNECT || vpninfo->ip_info.mtu <= floor)
++		return;
++
++	vpninfo->mtu_probe.min = floor - 1;
++	vpninfo->mtu_probe.max = vpninfo->ip_info.mtu;
++	vpninfo->mtu_probe.round = 0;
++	mtu_probe_try(vpninfo, vpninfo->ip_info.mtu);
++	vpn_progress(vpninfo, PRG_DEBUG,
++		     _("Initiating MTU detection (min=%d, max=%d)\n"), floor, vpninfo->ip_info.mtu);
++}
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -680,6 +680,16 @@
+ 				  * over the TCP channel to switch to UDP. */
+ 
+ 	struct keepalive_info dtls_times;
++
++	/* The search for the largest packet DTLS can carry. See dtls_detect_mtu(). */
++	struct {
++		int size;	/* being tried; 0 when not searching */
++		int min, max;	/* largest known to fit, and largest that still might */
++		int round;	/* counts the sizes tried */
++		int sent, lost;	/* in this round */
++		int wait_ms;
++		int64_t due_ms;
++	} mtu_probe;
+ 	unsigned char dtls_session_id[32];
+ 	unsigned char dtls_secret[TLS_MASTER_KEY_SIZE];
+ 	unsigned char dtls_app_id[32];
