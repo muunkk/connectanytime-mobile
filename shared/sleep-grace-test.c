@@ -248,6 +248,21 @@ int main(void)
     script(0, 1, 0.04, nap, 0);
     run(5, 30);
     assert(dead[0] == 1 && !dead[1]);
+    /* DTLS, silent for the DPD interval on waking, is dropped as soon as probes fail: TLS
+     * carries on without it. TLS keeps the server's limit, and so does a shorter silence. */
+    for (int c = 0; c < 2; c++) {
+        nap[0] = 6;
+        script(c == 1, c == 0, 0.04, nap, 0);
+        known_rtt = 40;
+        run(5, 30);
+        assert(dead[c] == 1 && !dead[!c]);
+        assert(c ? dead_at[c] - first_wake < 0.5 && held[c] : dead_at[c] - first_wake > 2.9);
+    }
+    nap[0] = 3;
+    script(1, 0, 0.04, nap, 0);
+    known_rtt = 40;
+    run(5, 30);
+    assert(!dead[0] && dead[1] == 1 && dead_at[1] - first_wake > 5);
     puts("ok   TLS and DTLS are judged separately");
 
     /* Short wakes can't add up: one grace period per silence, not per sleep. */
