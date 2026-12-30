@@ -451,9 +451,13 @@ class ConnectVpnService : VpnService() {
         }, "connectanytime.early").start()
     }
     /** On the rejoin's thread: the server's certificate is good, and nothing of the session has
-     *  been sent. End OpenConnect's run, or refuse, which ends the rejoin here. */
+     *  been sent. End OpenConnect's run, or refuse, which ends the rejoin here. OpenConnect asks
+     *  on every connection: again if the server drops the first, and for each later reconnect. */
     private fun claim(b: Beside): Boolean = synchronized(sessionLock) {
-        if (stopping || b.cut || beside !== b || session != b.run || !early.claim()) return false
+        if (b.token != -1) return true // it's the service's session now
+        if (stopping || b.cut || beside !== b) return false
+        if (b.claimed) return true
+        if (session != b.run || !early.claim()) return false
         b.claimed = true
         endedOnPurpose = getString(R.string.server_answers)
         native.command(session, NativeBridge.DETACH)

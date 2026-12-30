@@ -92,6 +92,12 @@ class EarlyRetryTest {
         var strict = false
         /** Whether the certificate that a rejoin beside OpenConnect sees is good. */
         var trusted = true
+        /** The server closes that many of its connections right after TLS. OpenConnect connects
+         *  once more by itself, and asks about the certificate again. */
+        var drops = 0
+        /** The key each request beside OpenConnect's run presented, and good certificates refused. */
+        val presented = ArrayList<Int>()
+        var rejected = 0
         private var gone = false
         /** OpenConnect sent a new key that the server never handled, and will present it again. */
         private var unresolved = false
@@ -168,6 +174,7 @@ class EarlyRetryTest {
                     if (silentAfterTls) { unresolved = true; link!!.onLog("Connected to HTTPS on example.invalid with ciphersuite X".toByteArray()) }
                     return@soon soon(3_600_000, ::sleep) // OpenConnect has no limit
                 }
+                if (!link!!.verify(arrayOf(), "example.invalid") && trusted) { rejected++; return@soon soon(5, ::sleep) }
                 link!!.onLog("Connected to HTTPS on example.invalid with ciphersuite X".toByteArray())
                 soon(handshake) { if (works && serverUp && (gone || unresolved)) { refused++; if (strict) gone = true; endRun(-1) } else if (works && serverUp) { key++; step = Step.Connected; link!!.onEvent(NativeBridge.RECONNECTED, CONFIG) } else soon(20_000, ::sleep) }
             }
@@ -196,6 +203,7 @@ class EarlyRetryTest {
         private inner class Side(val handle: Long, val link: NativeBridge.Callbacks) {
             val end = LinkedBlockingQueue<Int>()
             private var over = false
+            private var again = false
             private fun soon(ms: Long, run: () -> Unit) = add(ms, false) { if (!over) run() }
             fun finish(result: Int) {
                 if (over) return
@@ -207,9 +215,15 @@ class EarlyRetryTest {
                 if (works && serverUp) return soon(RTT) {
                     link.onLog("Connected to 192.0.2.1:443".toByteArray())
                     if (now < silentUntil && !silentAfterTls) return@soon
-                    if (!link.verify(arrayOf(), "example.invalid")) return@soon finish(-1)
-                    sent++
+                    if (!link.verify(arrayOf(), "example.invalid")) { if (again) rejected++; return@soon finish(-1) }
                     link.onLog("Connected to HTTPS on example.invalid with ciphersuite X".toByteArray())
+                    if (drops > 0) {
+                        drops--
+                        if (again) return@soon finish(-1)
+                        again = true
+                        return@soon soon(RTT) { dial(now, 0, cookie) }
+                    }
+                    sent++; presented.add(cookie)
                     if (now < silentUntil) return@soon
                     soon(handshake) {
                         if (!works || !serverUp) return@soon soon(20_000) { finish(-1) }
@@ -592,6 +606,48 @@ class EarlyRetryTest {
             assertTrue(after.sent == 0 && after.ended.isEmpty())
             assertEquals(before.tries.map { it.kind }, after.tries.map { it.kind } - "beside")
             assertTrue("$portal ${before.down} ${after.down}", after.down in before.down - 100..before.down + 100)
+        }
+    }
+
+    /** The server closes the early rejoin's first connection after TLS. OpenConnect's run is over
+     *  by the time the second one asks about the certificate. */
+    @Test fun aRejoinThatHasToConnectAgainStillGetsIn() {
+        for (portal in Portal.entries) {
+            val w = play(World(portal = portal)) {
+                joinPortal(); advance(43_000)
+                drops = 1; signIn()
+                assertTrue(untilConnected() <= 600)
+                assertEquals(0, drops)
+                assertEquals(listOf(savedKey), presented)
+            }
+            assertEquals(0, w.rejected + w.refused)
+            assertEquals(1, w.ended.size)
+            assertEquals(1, w.tries.count { it.kind == "beside" })
+            // Twice: then the scheduled try is still made.
+            val failing = play(World(portal = portal)) {
+                joinPortal(); advance(43_000)
+                drops = 2; signIn(); untilConnected()
+            }
+            assertEquals(0, failing.rejected + failing.refused)
+        }
+    }
+
+    /** Once an early rejoin has taken over, its run reconnects like any other. */
+    @Test fun aRunThatStartedAsAnEarlyRejoinCanReconnect() {
+        for (portal in Portal.entries) {
+            val w = play(World(portal = portal)) {
+                joinPortal(); advance(43_000); signIn(); untilConnected()
+                assertEquals(1, ended.size)
+                advance(5_000)
+                val rejoins = tries.count { it.kind == "rejoin" }
+                repeat(3) {
+                    join(if (net == WIFI) CAFE else WIFI, works = true)
+                    advance(3_000)
+                    assertTrue("${log()}", ConnectApp.state.value.connected)
+                }
+                assertEquals(rejoins, tries.count { it.kind == "rejoin" })
+            }
+            assertEquals(0, w.rejected + w.refused)
         }
     }
 
