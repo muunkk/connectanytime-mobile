@@ -3,6 +3,7 @@
  * start_cstp_connection over an in-memory TLS session (for STRAP's channel binding)
  * with scripted server replies, and checks which STRAP key the session cookie carries.
  * A rejoin parses that cookie on a fresh vpninfo, as ocb_resume does. */
+#define openconnect_open_https test_open_https /* cstp_connect opens a mock connection */
 #include "cstp.c" /* start_cstp_connection and strap_cookie are static */
 
 #include <openssl/evp.h>
@@ -19,6 +20,8 @@ static void quiet(void *priv, int level, const char *fmt, ...) { (void)priv; (vo
 /* The server: replies to send, in order, then a dropped connection. */
 static const char *const *replies;
 static int reply_count, next_reply;
+static int openable; /* a new HTTPS connection works */
+static int detached; /* the client detaches while it waits for the reply */
 static char sent[65536];
 
 static int mock_write(struct openconnect_info *vpninfo, char *buf, size_t len)
@@ -31,6 +34,8 @@ static int mock_write(struct openconnect_info *vpninfo, char *buf, size_t len)
 static int mock_gets(struct openconnect_info *vpninfo, char *buf, size_t len)
 {
 	(void)vpninfo;
+	if (detached)
+		return -EINTR;
 	if (next_reply >= reply_count)
 		return -EIO;
 	snprintf(buf, len, "%s", replies[next_reply++]);
@@ -74,10 +79,18 @@ static SSL *tls_session(void)
 	return client; /* the server side and contexts leak; it's a test */
 }
 
+int test_open_https(struct openconnect_info *vpninfo)
+{
+	if (!openable)
+		return -EIO;
+	vpninfo->https_ssl = tls_session();
+	return 0;
+}
+
 static struct openconnect_info *new_vpninfo(void)
 {
 	struct openconnect_info *vpninfo = openconnect_vpninfo_new("test", NULL, NULL, NULL, quiet, NULL);
-	/* Nothing listens here, so a reconnect inside start_cstp_connection fails at once. */
+	/* Unless openable is set, a reconnect inside start_cstp_connection fails at once. */
 	openconnect_parse_url(vpninfo, "https://127.0.0.1:1/");
 	openconnect_disable_dtls(vpninfo); /* CSTP is all that carries STRAP */
 	openconnect_set_reqmtu(vpninfo, 1400); /* no socket to measure */
@@ -131,6 +144,30 @@ static char *resume_pubkey(const char *cookie, struct openconnect_info **out)
 	return strdup(vpninfo->strap_pubkey);
 }
 
+/* A rejoin with a saved cookie, through cstp_connect as ocb_resume runs it, detached once
+ * its CONNECT is sent. The next rejoin has to present a key the server still takes, so the
+ * detached one must have presented the saved key itself, and left the cookie as it was. */
+static void check_detached_rejoin(const char *cookie, const char *key, const char *what)
+{
+	struct openconnect_info *vpninfo = new_vpninfo();
+	char *presented, *candidate;
+
+	openconnect_set_cookie(vpninfo, cookie);
+	vpninfo->ssl_write = mock_write;
+	vpninfo->ssl_gets = mock_gets;
+	sent[0] = 0;
+	openable = detached = 1;
+	CHECK(cstp_connect(vpninfo) == -EINTR, what);
+	openable = detached = 0;
+	presented = sent_pubkey();
+	CHECK(presented && key && !strcmp(presented, key), "  it presented the saved key, not a new one");
+	candidate = openconnect_strap_candidate_cookie(vpninfo);
+	CHECK(!strcmp(vpninfo->cookie, cookie) && candidate && !strcmp(candidate, cookie),
+	      "  and the saved cookie is still the one to rejoin with");
+	free(presented);
+	free(candidate);
+}
+
 int main(void)
 {
 	static const char *const ok_then_truncated[] = { "HTTP/1.1 200 OK" };
@@ -179,6 +216,8 @@ int main(void)
 		free(presented);
 	}
 
+	check_detached_rejoin(vpninfo->cookie, accepted, "a rejoin can be detached after its CONNECT is sent");
+
 	/* 3. Another rekeying CONNECT goes out and no reply comes back: the server may or
 	 *    may not hold that key. The cookie keeps the accepted one; the candidate has
 	 *    the new one. */
@@ -197,6 +236,7 @@ int main(void)
 		CHECK(next && unanswered && !strcmp(next, unanswered), "the candidate carries the unanswered key");
 		free(next);
 	}
+	check_detached_rejoin(candidate, unanswered, "and so can a rejoin with the candidate");
 	free(candidate);
 
 	/* 4. That key's 200 was lost, so the server holds it, or it never arrived and the

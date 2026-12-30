@@ -9,20 +9,32 @@ import android.os.Build
 
 /** Watch the best physical network, not our VPN. Identity includes gateways so
  * Wi-Fi to Wi-Fi is visible even when both use wlan0. */
-class NetworkWatch(private val cm: ConnectivityManager, private val changed: (Network?, String) -> Unit) {
+class NetworkWatch(
+    private val cm: ConnectivityManager,
+    /** The network last given to [changed] went from not working (say, before you sign in to
+     *  it) to working, or back. Not told about one that worked from the start. */
+    private val works: (Network, Boolean) -> Unit = { _, _ -> },
+    private val changed: (Network?, String) -> Unit
+) {
     private val links = LinkedHashMap<Network, LinkProperties>()
+    private val validated = HashMap<Network, Boolean>()
     private val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            synchronized(links) { links.clear() }
+            synchronized(links) { links.clear(); validated.clear() }
             // Wait for link properties: onAvailable alone has no stable identity.
         }
         override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = update(network, properties)
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-            synchronized(links) { if (links.containsKey(network)) publish() }
+            synchronized(links) {
+                val now = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                val before = validated.put(network, now)
+                if (links.containsKey(network)) publish()
+                if (before != null && before != now && links.keys.firstOrNull() == network) works(network, now)
+            }
         }
-        override fun onLost(network: Network) { synchronized(links) { if (links.remove(network) != null) publish() } }
+        override fun onLost(network: Network) { synchronized(links) { validated.remove(network); if (links.remove(network) != null) publish() } }
     }
     private fun update(n: Network, p: LinkProperties?) { synchronized(links) { if (p != null) links[n] = p }; publish() }
     private fun publish() = synchronized(links) {
