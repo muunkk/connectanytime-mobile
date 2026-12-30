@@ -170,6 +170,23 @@ START_STICKY so Android can restore it after process death. BOOT_COMPLETED resta
 it after first unlock if a session exists and you did not disconnect. App updates
 use the same consent and Stay Connected checks and only rejoin a saved session.
 
+An automatic start with a saved session tries to rejoin at 0, 5, 15 and 30 seconds. If the
+server still can't be reached, it keeps waiting as a dropped VPN does (see the backoff,
+network watch and 30-minute limit below), and never logs in. Until it's up:
+
+- The status stays "Connecting…" and says that traffic isn't using the VPN yet: there's
+  no VPN interface, so nothing is held in one.
+- Disconnect, turning Stay Connected off, or another app taking the VPN ends it at once.
+  Android doesn't call `onRevoke` before there's an interface, so the service watches for
+  VPN networks and checks that it may still `protect` a socket. `VpnService.prepare`
+  would take the VPN back.
+- A Keystore failure is retried after 2, 8 and 20 seconds (during the wait, on its own
+  schedule). The fourth in a row stops the start and keeps the session.
+- Connect (the launcher shortcut) does what it does with the VPN off, so it may log in.
+
+The `systemExempted` service type may start from BOOT_COMPLETED and has no time limit;
+Android's six-hour limit is for `dataSync` and `mediaProcessing`.
+
 For stronger OS supervision, open **Android VPN settings** from the app and enable
 **Always-on VPN** for ConnectAnytime. Android controls this setting; the app cannot
 enable it for you. Battery restrictions, force-stop and manufacturer policies can
@@ -439,6 +456,7 @@ verify from `android/`, then attach `ConnectAnytime-<versionName>-<versionCode>.
   methods, certificate DER transfer and socket protection.
 - `app/src/main/java/com/muunkk/connectanytime/ConnectVpnService.kt`: lifecycle,
   deadlines, reconnect/rejoin, tunnel replacement and watchdog.
+- `StartWatch.kt`: what ends an automatic start before its VPN is up.
 - `NetworkWatch.kt`, `NativeBridge.kt`: physical network identity and platform trust.
 - `Logic.kt`: route parsing/complement, SAN matching, backoff, start rule,
   config comparison and log filtering; `app/src/test/.../LogicTest.kt` tests these.

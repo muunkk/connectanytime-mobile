@@ -149,7 +149,7 @@ private fun StatusPanel(state: VpnState, server: String, ready: Boolean, problem
     })
     val detail = when (phase) {
         Phase.Idle -> stringResource(if (ready) R.string.status_idle else R.string.status_setup)
-        Phase.Connecting -> stringResource(R.string.status_connecting)
+        Phase.Connecting -> stringResource(if (state.status == ConnectVpnService.WAITING) R.string.status_waiting else R.string.status_connecting)
         Phase.Connected -> stringResource(R.string.status_connected, server)
         Phase.Reconnecting -> stringResource(R.string.status_reconnecting)
         Phase.Failed -> if (ended) stringResource(R.string.session_ended_body) else stringResource(R.string.status_failed)

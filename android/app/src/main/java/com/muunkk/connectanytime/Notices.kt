@@ -40,6 +40,7 @@ object Notices {
     // The line under the status in the ongoing notification.
     private fun detail(c: Context, value: String): String = when {
         value.startsWith("Reconnecting") -> c.getString(R.string.status_reconnecting)
+        value == ConnectVpnService.WAITING -> c.getString(R.string.status_waiting)
         value == "Connected" -> c.getString(R.string.status_connected, (c.applicationContext as ConnectApp).store.server)
         else -> c.getString(R.string.status_connecting)
     }

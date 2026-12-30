@@ -71,6 +71,14 @@ class ConnectVpnService : VpnService() {
     private var foreground = false
     /** Why the service itself ended the current run, to log instead of OpenConnect's errno. */
     private var endedOnPurpose: String? = null
+    /** An automatic start whose VPN isn't up yet. Cleared under sessionLock. */
+    @Volatile private var automatic = false
+    /** That start is over its first tries and now waits in the rejoin loop (on the queue). */
+    private var waiting = false
+    /** Keystore failures in a row while [waiting]. */
+    private var unreadable = 0
+    /** What ends an automatic start from outside, until its VPN is up (on the main thread). */
+    private var startWatch: StartWatch? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
@@ -99,7 +107,7 @@ class ConnectVpnService : VpnService() {
                     val token = checkNotNull(commandToken)
                     if (commands.isCurrent(token) && finished) main.post { restart(token) }
                 }
-            }
+            } else if (manual) queue.execute { if (waiting && !stopping) connectInstead() }
             // A late ARM (or other non-Connect start) after this run finished would leave a
             // started, non-foreground service behind; stop for it instead.
             if (finished && pendingConnect == null) { stopSelfResult(startId); return START_NOT_STICKY }
@@ -129,6 +137,10 @@ class ConnectVpnService : VpnService() {
         val notification = Notices.ongoing(this, "Connecting…")
         if (Build.VERSION.SDK_INT >= 34) startForeground(Notices.ONGOING, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
         else startForeground(Notices.ONGOING, notification)
+        automatic = !manual
+        if (automatic) startWatch = StartWatch(this, store, ::holdsVpn) {
+            synchronized(sessionLock) { if (automatic && !manualRequested) requestStop(false) }
+        }.also { it.start() }
         queue.execute { start(manual) }
         // Not sticky until a successful login saved a session. Android remembers
         // a later onStartCommand return; arm that with an internal action below.
@@ -157,7 +169,7 @@ class ConnectVpnService : VpnService() {
             require(user.isNotBlank()) { getString(R.string.enter_account) }
             log(getString(R.string.connecting_server, server, if (manual) "manual" else "auto"))
             state("Connecting… approve Duo on your phone")
-            var saved = savedSession()
+            var saved = sessionAtStart()
             var refused = false
             if (saved != null) {
                 for (attempt in 1..4) {
@@ -167,7 +179,7 @@ class ConnectVpnService : VpnService() {
                     checkNotStopping()
                     if (result == NativeBridge.SESSION_ENDED) { store.clearSession(); saved = null; refused = true; break }
                     if (manual || manualRequested) break
-                    if (attempt == 4) error(getString(R.string.unreachable))
+                    if (attempt == 4) return waitForServer()
                     pause(attempt * 5_000L)
                 }
             }
@@ -210,17 +222,10 @@ class ConnectVpnService : VpnService() {
             }
             // Save before checking an OS stop: a completed login can still be
             // rejoined next time. A user's Disconnect wins under sessionLock.
-            saveSession(saved, login = saved == null)
-            checkNotStopping()
+            if (automatic && saved != null) saveRejoined(saved) else saveSession(saved, login = saved == null)
+            settle()
             applyConfig(native.config(session)?.let(TunnelConfig::from) ?: error(getString(R.string.no_settings)))
-            checkNotStopping()
-            synchronized(sessionLock) { if (!stopping) { store.runStamp = runStamp(); store.running = true } }
-            log(getString(R.string.connected))
-            Notices.clear(this)
-            state("Connected", true)
-            // Re-deliver an internal (automatic) start only to update Android's
-            // sticky return value; it cannot start a second login.
-            startService(Intent(this, ConnectVpnService::class.java).setAction(ARM))
+            started()
             watchNetwork()
             run()
         } catch (e: Exception) {
@@ -228,14 +233,76 @@ class ConnectVpnService : VpnService() {
         }
     }
 
-    private fun safeMessage(e: Exception): String = when (e) {
-        // Keystore failures Store.recover kept the data through; ProviderException is
-        // Android Keystore's unchecked one, so it isn't a GeneralSecurityException.
-        is java.security.GeneralSecurityException, is java.security.ProviderException -> getString(R.string.credentials_error)
-        else -> e.message ?: getString(R.string.start_error)
+    /** The first connection of a run is up. */
+    private fun started() {
+        checkNotStopping()
+        synchronized(sessionLock) { if (!stopping) { store.runStamp = runStamp(); store.running = true } }
+        log(getString(R.string.connected))
+        Notices.clear(this)
+        state("Connected", true)
+        // Re-deliver an internal (automatic) start only to update Android's
+        // sticky return value; it cannot start a second login.
+        startService(Intent(this, ConnectVpnService::class.java).setAction(ARM))
     }
+    /** The server took the session: from here on it's a running VPN, and what only ends a start
+     *  no longer applies. */
+    private fun settle() {
+        synchronized(sessionLock) { checkNotStopping(); automatic = false }
+        closeStartWatch()
+    }
+    private fun closeStartWatch() { main.post { if (!automatic) { startWatch?.close(); startWatch = null } } }
+    /** The saved session. The Keystore can be busy for a moment, say right after a restart, and
+     *  an automatic start has nobody to try again: ask a few more times, then fail as ever. */
+    private fun sessionAtStart(): SavedSession? {
+        for (wait in KEYSTORE_WAITS) {
+            if (!automatic || manualRequested) break
+            try { return savedSession() } catch (e: Exception) { if (!fromKeystore(e)) throw e }
+            log(getString(R.string.session_unreadable, wait / 1000))
+            val end = SystemClock.uptimeMillis() + wait
+            while (!manualRequested && SystemClock.uptimeMillis() < end) pause(500)
+        }
+        return savedSession()
+    }
+    /** An automatic start has nobody to tap Connect again. After its first tries, carry on as a
+     *  dropped VPN does: the same waits, network watch and 30-minute limit, never a login. */
+    private fun waitForServer() {
+        waiting = true
+        // With no network the watch reports nothing, so its first report is the return.
+        if (underlying == null) networkBaseline.changed("offline")
+        backoff.next(SystemClock.uptimeMillis()) // the try without a wait: one has just failed
+        watchNetwork()
+        scheduleRejoin()
+    }
+    /** Whether the VPN is still this app's. Android refuses to protect a socket once another app
+     *  has it or consent is gone, and tells a service without an interface neither. */
+    private fun holdsVpn() = try { java.net.DatagramSocket().use(::protect) } catch (_: java.io.IOException) { true }
+    /** Connect tapped during that wait: what it does when the VPN is off, which may log in. */
+    private fun connectInstead() {
+        waiting = false; unreadable = 0
+        synchronized(sessionLock) { automatic = false }
+        closeStartWatch()
+        pendingRejoin?.cancel(false); debounce?.cancel(false); watchdog?.cancel(false)
+        watch?.close(); watch = null
+        networkBaseline = NetworkBaseline(); online = false; down = false; downOnline = 0
+        backoff.reset()
+        start(true)
+    }
+    /** Saves the session an automatic start rejoined. A busy Keystore mustn't cost the
+     *  connection: the session is saved again at the next reconnect and when the run ends. */
+    private fun saveRejoined(saved: SavedSession) = try { saveSession(saved) } catch (e: Exception) {
+        if (!fromKeystore(e)) throw e
+        log(getString(R.string.save_session_failed, safeMessage(e)))
+    }
+
+    /** Keystore failures Store.recover kept the data through; ProviderException is
+     *  Android Keystore's unchecked one, so it isn't a GeneralSecurityException. */
+    private fun fromKeystore(e: Exception) = e is java.security.GeneralSecurityException || e is java.security.ProviderException
+    private fun safeMessage(e: Exception): String =
+        if (fromKeystore(e)) getString(R.string.credentials_error) else e.message ?: getString(R.string.start_error)
     private fun savedSession(): SavedSession? {
-        val s = store.session() ?: return null
+        val s = store.session()
+        unreadable = 0
+        if (s == null) return null
         if (s.server == server && s.user == user) return s
         store.clearSession()
         return null
@@ -355,24 +422,28 @@ class ConnectVpnService : VpnService() {
         pendingRejoin = null
         try {
             checkNotStopping()
+            if (waiting && !holdsVpn()) return finish(getString(R.string.need_consent))
             val saved = savedSession() ?: return sessionEnded()
             val result = resume(checkNotNull(saved))
             if (stopping) return finish(null)
             if (result == NativeBridge.SESSION_ENDED) return sessionEnded()
             if (result != 0) return scheduleRejoin()
-            saveSession(saved)
+            if (waiting) { saveRejoined(saved); settle() } else saveSession(saved)
             val cfg = native.config(session)?.let(TunnelConfig::from) ?: error(getString(R.string.no_settings))
             applyConfig(cfg)
-            connected()
+            if (waiting) { started(); waiting = false; down = false } else connected()
             run()
         } catch (e: Exception) {
             freeSession()
             if (stopping) finish(null)
+            // While waiting, what ends a start still does. A Keystore failure only if it keeps failing.
+            else if (waiting && (!fromKeystore(e) || ++unreadable > KEYSTORE_WAITS.size)) finish(safeMessage(e))
             else { log(getString(R.string.rejoin_failed, safeMessage(e))); scheduleRejoin() }
         }
     }
     private fun sessionEnded() {
         store.clearSession()
+        if (waiting && manualRequested) return connectInstead()
         Notices.ended(this)
         finish(StartRule.REFUSAL)
     }
@@ -422,7 +493,7 @@ class ConnectVpnService : VpnService() {
     private fun reconnecting() {
         tuns.reconnecting() // a switch reported from now on doesn't mean the VPN is up
         if (!down) { down = true; downOnline = 0; lastCheck = SystemClock.uptimeMillis(); lastKick = lastCheck }
-        state("Reconnecting…")
+        state(if (waiting) WAITING else "Reconnecting…")
     }
     private fun watchNetwork() {
         val cm = getSystemService(ConnectivityManager::class.java)
@@ -555,6 +626,7 @@ class ConnectVpnService : VpnService() {
         pendingRejoin?.cancel(false); debounce?.cancel(false); watchdog?.cancel(false)
         watch?.close(); watch = null
         synchronized(sessionLock) {
+            automatic = false
             if (session != 0L) {
                 native.command(session, if (logout) NativeBridge.CANCEL else NativeBridge.DETACH)
                 freeSession()
@@ -563,6 +635,8 @@ class ConnectVpnService : VpnService() {
             store.running = false
         }
         runCatching { tetherProxy?.close() }; tetherProxy = null
+        closeStartWatch()
+        waiting = false; unreadable = 0
         tetherAddress = null
         tuns.closeAll()
         if (error != null) log(getString(R.string.failed, error)) else log(if (logout) getString(R.string.disconnected) else getString(R.string.stopped_session))
@@ -603,5 +677,9 @@ class ConnectVpnService : VpnService() {
         const val DISCONNECT = "com.muunkk.connectanytime.DISCONNECT"
         const val AUTOMATIC = "com.muunkk.connectanytime.AUTOMATIC"
         const val ARM = "com.muunkk.connectanytime.ARM"
+        /** The status of an automatic start that's waiting for the server. No VPN interface exists
+         *  yet, so it isn't "Reconnecting…", which says that traffic waits in the VPN. */
+        const val WAITING = "Connecting… waiting for the server"
+        private val KEYSTORE_WAITS = longArrayOf(2_000, 8_000, 20_000)
     }
 }
