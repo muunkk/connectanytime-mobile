@@ -38,7 +38,7 @@ for variant, package, label in [
 jni = (ROOT / "app/src/main/cpp/jni.c").read_text()
 entry_points = re.findall(r"JNIEXPORT \w+ JNICALL API\((\w+)\)", jni)
 callbacks = dict(re.findall(r'GetMethodID\(e, cls, "(\w+)", "([^"]+)"\)', jni))
-assert len(entry_points) == 11 and len(callbacks) == 5
+assert len(entry_points) == 12 and len(callbacks) == 5
 with zipfile.ZipFile(APK) as archive, tempfile.TemporaryDirectory() as folder:
     for abi in ["arm64-v8a", "x86_64"]:
         info = archive.getinfo(f"lib/{abi}/libconnectanytime.so")
@@ -50,7 +50,7 @@ with zipfile.ZipFile(APK) as archive, tempfile.TemporaryDirectory() as folder:
     for name in entry_points:
         assert f"name          : '{name}'" in native, name
     assert re.search(r"name\s+: 'create'\s+type\s+: '\(\[B\[B\[BLcom/muunkk/connectanytime/NativeBridge\$Callbacks;\)J'", native)
-    print("PASS: NativeBridge, all 11 native methods and UTF-8 create signature survived R8")
+    print("PASS: NativeBridge, all 12 native methods and UTF-8 create signature survived R8")
     mapping = (ROOT / "app/build/outputs/mapping/release/mapping.txt").read_text()
     concrete = re.search(r'^com.muunkk.connectanytime.ConnectVpnService\$newSession\$1\$cb\$1 -> ([^:]+):', mapping, re.M)[1]
     descriptor = "L" + concrete.replace(".", "/") + ";"
