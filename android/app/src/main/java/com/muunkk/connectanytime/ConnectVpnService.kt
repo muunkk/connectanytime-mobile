@@ -188,6 +188,7 @@ class ConnectVpnService : VpnService() {
                 if (StartRule.noticeEnded(refused, mayLogin)) Notices.ended(this)
                 check(mayLogin) { StartRule.REFUSAL }
                 val password = store.password() ?: error(getString(R.string.save_account))
+                var rejoined = false
                 for (attempt in 1..3) {
                     checkNotStopping()
                     refreshNetwork()
@@ -214,9 +215,20 @@ class ConnectVpnService : VpnService() {
                     if (synchronized(sessionLock) { timedOut }) error(getString(R.string.login_timeout))
                     if (result != NativeBridge.UNREACHABLE || attempt == 3) error(message)
                     log(getString(R.string.try_again, message))
-                    pause(attempt * 3_000L)
+                    val wait = attempt * 3_000L
+                    val offline = saved?.takeIf { underlying == null }
+                    if (offline == null) { pause(wait); continue }
+                    // With no network, nothing reached the server. Rejoin as soon as a
+                    // validated one returns. A password and Duo keep the schedule: a link
+                    // that comes and goes mustn't use one up.
+                    val retryAt = awaitStartupNetwork(wait, connect = true) ?: continue
+                    val early = resume(offline, retryAt)
+                    if (early == 0) { rejoined = true; break }
+                    checkNotStopping()
+                    if (early == NativeBridge.SESSION_ENDED) { store.clearSession(); saved = null }
+                    pause(stopSignal.remaining(retryAt))
                 }
-                saved = null
+                if (!rejoined) saved = null
             }
             // Save before checking an OS stop: a completed login can still be
             // rejoined next time. A user's Disconnect wins under sessionLock.
@@ -300,7 +312,10 @@ class ConnectVpnService : VpnService() {
         stopSignal.await(ms)
         checkNotStopping()
     }
-    private fun awaitStartupNetwork(ms: Long): Long? {
+    /** Waits [ms] for a validated network. Returns the original deadline for an early resume,
+     *  or null once that has passed. [connect]: Connect was tapped and has a saved session to
+     *  resume. Otherwise a Connect tapped during the wait keeps the schedule. */
+    private fun awaitStartupNetwork(ms: Long, connect: Boolean = false): Long? {
         val cm = getSystemService(ConnectivityManager::class.java)
         fun validatedNetwork(): Network? = try {
             physicalNetwork(cm)?.takeIf { cm.getNetworkCapabilities(it)?.validatedPhysical() == true }
@@ -318,7 +333,7 @@ class ConnectVpnService : VpnService() {
         // to back. Keep just the scheduled attempt at its original deadline.
         val remaining = stopSignal.remaining(retryAt)
         // An early resume that couldn't be stopped would hold up the scheduled one.
-        if (network == null || manualRequested || remaining <= 100L || !native.lookupCanStop()) {
+        if (network == null || (manualRequested && !connect) || remaining <= 100L || !native.lookupCanStop()) {
             pause(remaining)
             return null
         }
