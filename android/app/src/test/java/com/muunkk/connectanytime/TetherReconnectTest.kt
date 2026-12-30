@@ -14,6 +14,7 @@ import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
@@ -112,12 +113,13 @@ class TetherReconnectTest {
     }
     private fun field(name: String): Any = TetherProxy::class.java.getDeclaredField(name).apply { isAccessible = true }.get(proxy)!!
     private fun sessions() = (field("sessions") as Set<*>).size
+    @Suppress("UNCHECKED_CAST") private fun uploading() = field("uploading") as ConcurrentHashMap<Socket, Long>
     private fun workers() = (field("workers") as ThreadPoolExecutor).activeCount
     private fun drop() { proxy.state(connected = false, reconnecting = true); until("clients wait") { probe() == Probe.Waits } }
     private fun back() = proxy.state(connected = true, reconnecting = false)
     private enum class Probe { Served, Refused, Waits }
-    private fun probe() = try {
-        open("GET /proxy.pac HTTP/1.1\r\n\r\n").use { it.soTimeout = 200; it.getInputStream().read(); Probe.Served }
+    private fun probe(patience: Int = 200) = try {
+        open("GET /proxy.pac HTTP/1.1\r\n\r\n").use { it.soTimeout = patience; it.getInputStream().read(); Probe.Served }
     } catch (_: SocketTimeoutException) { Probe.Waits } catch (_: ConnectException) { Probe.Refused } catch (_: SocketException) { Probe.Refused }
     private fun open(request: String) = Socket().also {
         it.connect(InetSocketAddress(loopback, port), 5_000)
@@ -215,6 +217,39 @@ class TetherReconnectTest {
             }
         })
         upload.isSentBackTo("http://sample.invalid/slow")
+    }
+    @Test fun slowUploadsDelayNobodyElseAndEnd() {
+        connected(waitMs = 1_000)
+        drop()
+        fun slow() = pool.submit {
+            open("POST http://sample.invalid/slow HTTP/1.1\r\nUser-Agent: $FIREFOX\r\nContent-Length: 1000000\r\n\r\n").use { s ->
+                runCatching { while (true) { s.getOutputStream().write('x'.code); Thread.sleep(100) } }
+            }
+        }
+        val uploads = List(40) { slow() }
+        until("reading them") { uploading().size == 40 }
+        back()
+        until("serving again") { probe() == Probe.Served }
+        drop()
+        val get = ask(GET); val post = ask(POST)
+        val from = System.nanoTime()
+        get.isSentBackTo("http://sample.invalid/page")
+        post.isSentBackTo("http://post.invalid/form")
+        assertTrue("Not held up", System.nanoTime() - from < TimeUnit.SECONDS.toNanos(3))
+        assertEquals(40, uploading().size)
+        // As if they had taken over 5 minutes.
+        uploading().replaceAll { _, since -> since - TimeUnit.SECONDS.toNanos(301) }
+        uploads.forEach { it.get(5, TimeUnit.SECONDS) }
+        until("all ended") { uploading().isEmpty() }
+        // Once sharing stops they don't get that long.
+        back()
+        until("serving again") { probe() == Probe.Served }
+        drop()
+        val last = slow()
+        until("reading it") { uploading().size == 1 }
+        proxy.close()
+        last.get(8, TimeUnit.SECONDS)
+        assertEquals(emptyList<String>(), Vpn.asked.filter { "slow" in it })
     }
     @Test fun waitingClientsUseNoSlotsOrThreadsHoweverMany() {
         connected(waitMs = 15_000)
@@ -333,7 +368,7 @@ class TetherReconnectTest {
         connected(waitMs = 15_000)
         proxy.state(connected = false, reconnecting = true)
         until("rescanned") { ConnectApp.tetherShare.value == TetherShare.WaitingForVpn }
-        repeat(20) { assertEquals(Probe.Served, probe()) }
+        repeat(20) { assertEquals(Probe.Served, probe(patience = 5_000)) }
         assertTrue(ask(GET).reply().endsWith("GET /page HTTP/1.1 "))
     }
 

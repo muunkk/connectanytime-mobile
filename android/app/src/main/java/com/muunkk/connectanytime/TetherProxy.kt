@@ -57,8 +57,8 @@ private const val RECONNECT_WAIT_MS = 5_000L
 private const val BACKLOG = 128
 /** Whoever hasn't sent the head of their request this long after the wait is cut off. */
 private const val TURN_AWAY_MS = 5_000L
-/** An upload may pause this long, as in a session. */
-private const val UPLOAD_IDLE_MS = 300_000
+/** After that, how long an upload that is still coming in may take in all. */
+private const val UPLOAD_MS = 300_000L
 
 /** One controller per service, serialized reconciliation; accepted sockets belong to a binding. */
 internal class TetherProxy(private val service: ConnectVpnService, private val app: ConnectApp, private val port: Int = 1080,
@@ -67,6 +67,10 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     private val workers = ThreadPoolExecutor(0, 512, 30, TimeUnit.SECONDS, SynchronousQueue())
     /** For clients that waited in vain, apart from [workers] so they can't take those from sessions. */
     private val turningAway = ThreadPoolExecutor(32, 32, 5, TimeUnit.SECONDS, LinkedBlockingQueue()).apply { allowCoreThreadTimeOut(true) }
+    /** For those of them whose upload is still coming in, so that slow ones delay nobody else. As many as sessions. */
+    private val uploads = ThreadPoolExecutor(0, 256, 5, TimeUnit.SECONDS, SynchronousQueue())
+    /** Their sockets, and since when (System.nanoTime). */
+    private val uploading = java.util.concurrent.ConcurrentHashMap<Socket, Long>()
     private val listeners = mutableMapOf<Binding, Listener>()
     private val sessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Session>()
     private val closed = AtomicBoolean()
@@ -169,6 +173,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         // One reading per scan: these change on other threads.
         val (connected, reconnecting) = synchronized(stateLock) { this.connected to this.reconnecting }
         sessions.filter { System.nanoTime() - it.activity > TimeUnit.SECONDS.toNanos(if (it.ready) 300 else 15) }.forEach { it.close() }
+        uploading.forEach { (client, since) -> if (System.nanoTime() - since > TimeUnit.MILLISECONDS.toNanos(UPLOAD_MS)) runCatching { client.close() } }
         val usbOn = app.store.shareWithTether
         val hotspotOn = app.store.shareOverHotspot
         val enabled = usbOn || hotspotOn
@@ -299,24 +304,28 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             val unread = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>().apply { addAll(clients) }
             try { timer.schedule({ unread.forEach { runCatching { it.close() } } }, TURN_AWAY_MS, TimeUnit.MILLISECONDS) }
             catch (_: Exception) { return clients.forEach { it.close() } }
-            for (client in clients) turningAway.execute { client.use {
-                if (!allowed(client)) return@use
+            for (client in clients) turningAway.execute {
                 try {
+                    if (!allowed(client)) return@execute client.close()
                     client.soTimeout = 250 // Sent long ago, unless it only connected in advance.
                     val input = client.getInputStream().buffered()
                     val head = ProxyProtocol.head(input)
                     val how = if (head.first.matches(Regex("[A-Z]+ http://[^ ]+ HTTP/1\\.[01]"))) ProxyProtocol.askAgain(head) else ProxyProtocol.AskAgain.Reset
-                    if (how != ProxyProtocol.AskAgain.Reset) {
-                        unread.remove(client)
-                        // An upload may take its time, as it may in a session.
-                        client.soTimeout = if (head.values("expect").isEmpty()) UPLOAD_IDLE_MS else 1000
-                        ProxyProtocol.discardBody(input, head)
-                        return@use ProxyProtocol.writeAskAgain(client.getOutputStream(), head, how)
+                    if (how == ProxyProtocol.AskAgain.Reset) return@execute reset(client)
+                    if (!head.chunked() && head.length() == null) return@execute client.use { ProxyProtocol.writeAskAgain(it.getOutputStream(), head, how) }
+                    uploading[client] = System.nanoTime()
+                    unread.remove(client)
+                    client.soTimeout = if (head.values("expect").isEmpty()) 0 else 1000
+                    uploads.execute {
+                        try {
+                            ProxyProtocol.discardBody(input, head)
+                            client.use { ProxyProtocol.writeAskAgain(it.getOutputStream(), head, how) }
+                        } catch (_: Exception) { reset(client) } finally { uploading.remove(client) }
                     }
-                } catch (_: Exception) {}
-                runCatching { client.setSoLinger(true, 0) }
-            } }
+                } catch (_: Exception) { uploading.remove(client); reset(client) }
+            }
         }
+        private fun reset(client: Socket) { runCatching { client.setSoLinger(true, 0) }; runCatching { client.close() } }
         fun start() = thread.start()
         fun pause() {
             val waiting = mutableListOf<Socket>()
@@ -441,7 +450,8 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         runCatching { service.unregisterReceiver(tetherReceiver) }
         // reconcile uses this same monitor; a timed executor wait alone cannot protect the map.
         listeners.values.toList().forEach { runCatching { it.close() } }; listeners.clear()
-        // Both still finish with whoever was turned away.
+        // These still finish with whoever was turned away, within TURN_AWAY_MS.
+        runCatching { timer.schedule({ uploading.keys.forEach { runCatching { it.close() } }; uploads.shutdown() }, TURN_AWAY_MS, TimeUnit.MILLISECONDS) }
         timer.shutdown(); turningAway.shutdown()
         synchronized(sessions) { sessions.toList().forEach { it.close() } }
         workers.shutdownNow(); workers.awaitTermination(3, TimeUnit.SECONDS)
