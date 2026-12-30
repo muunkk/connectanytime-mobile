@@ -51,7 +51,32 @@ class ConnectVpnService : VpnService() {
     private var watchdog: ScheduledFuture<*>? = null
     private var debounce: ScheduledFuture<*>? = null
     private var pendingRejoin: ScheduledFuture<*>? = null
+    private var pendingRejoinAt = 0L
     private val backoff = RejoinBackoff()
+    /** The server's name, as a reconnect looks it up. */
+    private var serverName = ""
+    private val lookup = NameLookup()
+    private val early = EarlyRetry(object : EarlyRetry.Vpn {
+        override val waiting get() = down && online && !stopping && !givingUp && debounce?.isDone != false
+        override val running get() = session != 0L
+        override val rejoinAt get() = pendingRejoin?.let { pendingRejoinAt }
+        override fun now() = SystemClock.uptimeMillis()
+        override fun later(ms: Long, run: () -> Unit) = queue.schedule(run, ms, TimeUnit.MILLISECONDS)
+        override fun lookUp(answered: () -> Unit) {
+            // The queue is shut down once the service is destroyed.
+            underlying?.let { lookup.start(it, serverName) { runCatching { queue.execute(answered) } } }
+        }
+        override fun reconnect(early: Boolean) {
+            if (early) log(getString(R.string.network_works))
+            lastKick = SystemClock.uptimeMillis()
+            command(NativeBridge.RECONNECT)
+        }
+        override fun rejoin() {
+            log(getString(R.string.network_works))
+            pendingRejoin?.cancel(false)
+            rejoin(pendingRejoinAt)
+        }
+    })
     private var down = false
     private var downOnline = 0L
     private var lastCheck = SystemClock.uptimeMillis()
@@ -244,6 +269,7 @@ class ConnectVpnService : VpnService() {
     private fun saveSession(previous: SavedSession?, login: Boolean = false) = synchronized(sessionLock) {
         if (logout || store.disconnected) { store.clearSession(); return@synchronized }
         val values = native.saved(session)
+        serverName = (previous?.dnsName ?: values[2]).ifBlank { server }
         check(values[0].isNotBlank() && values[1].isNotBlank()) { getString(R.string.no_session) }
         store.saveSession(SavedSession(server, user, values[0], values[1], previous?.dnsName ?: values[2], previous?.ip ?: values[3], values[4]),
             loginAt = if (login) System.currentTimeMillis() else null)
@@ -253,9 +279,14 @@ class ConnectVpnService : VpnService() {
         val token = ++generation
         val cb = object : NativeBridge.Callbacks {
             // C caps logs at 1023 bytes; replace any truncated UTF-8 tail.
-            override fun onLog(line: ByteArray) = log(line.toString(Charsets.UTF_8))
+            override fun onLog(line: ByteArray) {
+                val text = line.toString(Charsets.UTF_8)
+                log(text)
+                early.heard(text)?.let { queue.execute { if (token == generation && !stopping) early.sleeping(it) } }
+            }
             override fun onEvent(event: Int, config: Array<String>?) {
                 val cfg = config?.let(TunnelConfig::from)
+                if (event == NativeBridge.ATTEMPT) early.starting()
                 queue.execute {
                     if (token != generation || stopping) return@execute
                     when (event) {
@@ -263,7 +294,7 @@ class ConnectVpnService : VpnService() {
                         NativeBridge.TUN_SWITCHED -> switchedTun()
                         else -> {
                             reconnecting()
-                            if (event == NativeBridge.ATTEMPT) lastKick = SystemClock.uptimeMillis()
+                            if (event == NativeBridge.ATTEMPT) { lastKick = SystemClock.uptimeMillis(); early.trying() }
                         }
                     }
                 }
@@ -282,6 +313,7 @@ class ConnectVpnService : VpnService() {
     private fun freeSession() = synchronized(sessionLock) {
         if (session != 0L) native.free(session)
         session = 0L
+        early.ended()
         generation++ // discard any callback queued by the connection just freed
     }
     private fun command(cmd: Int) = synchronized(sessionLock) { if (session != 0L) native.command(session, cmd) }
@@ -291,25 +323,43 @@ class ConnectVpnService : VpnService() {
         while (!stopping && SystemClock.uptimeMillis() < end) Thread.sleep(minOf(100, end - SystemClock.uptimeMillis()).coerceAtLeast(1))
         checkNotStopping()
     }
-    private fun resume(saved: SavedSession): Int {
-        var (result, error) = resumeWith(saved.native())
+    /** [due]: this is an early try, which gives way to the scheduled one at that time. */
+    private fun resume(saved: SavedSession, due: Long? = null): Int {
+        var (result, error) = resumeWith(saved.native(), due)
         if (result == NativeBridge.SESSION_ENDED && saved.candidate.isNotEmpty()) {
             // A reconnect sent the server a newer key and never heard back: it may hold
             // that one. One more CONNECT, no password and no Duo.
             log(getString(R.string.rejoin_candidate))
-            resumeWith(saved.candidateNative()).let { result = it.first; error = it.second }
+            resumeWith(saved.candidateNative(), due).let { result = it.first; error = it.second }
         }
         if (result != 0) log(getString(R.string.rejoin_error, error))
         return result
     }
     /** One CONNECT with a saved cookie; on failure, the native error and no session. */
-    private fun resumeWith(values: Array<String>): Pair<Int, String> {
+    private fun resumeWith(values: Array<String>, due: Long?): Pair<Int, String> {
         val s = newSession("")
         val token = generation
+        early.starting()
+        var cut = false
+        // Not once it has reached the server: that may already have replaced the session's key,
+        // and a rejoin cut off before hearing so would present the old one and get a 401.
+        val giveWay = due?.let {
+            deadlines.schedule({
+                synchronized(sessionLock) {
+                    if (session == s && generation == token && !early.reached) { cut = true; native.command(s, NativeBridge.DETACH) }
+                }
+            }, (it - SystemClock.uptimeMillis()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+        }
         val timer = deadlines.scheduleWithFixedDelay({
             synchronized(sessionLock) { if (session == s && generation == token) native.command(s, NativeBridge.DETACH) }
         }, 30, 1, TimeUnit.SECONDS)
-        val result = try { native.resume(s, values) } finally { timer.cancel(false) }
+        var result = try { native.resume(s, values) } finally { timer.cancel(false); giveWay?.cancel(false) }
+        if (result == 0 && synchronized(sessionLock) { cut }) {
+            // It got through just as it was cut off, so this connection would end as soon as it
+            // ran. Keep its key for the scheduled try, which is due now.
+            saveSession(store.session())
+            result = NativeBridge.UNREACHABLE
+        }
         if (result == 0) return result to ""
         val error = native.error(s)
         freeSession()
@@ -349,17 +399,22 @@ class ConnectVpnService : VpnService() {
         pendingRejoin?.cancel(false)
         val wait = delay ?: backoff.next(SystemClock.uptimeMillis())
         if (wait > 0) log(getString(R.string.rejoin_wait, wait / 1000))
+        pendingRejoinAt = SystemClock.uptimeMillis() + wait
         pendingRejoin = queue.schedule({ rejoin() }, wait, TimeUnit.MILLISECONDS)
+        early.check()
     }
-    private fun rejoin() {
+    /** [due]: when the scheduled rejoin was, if this is an early one. It's still made then. */
+    private fun rejoin(due: Long? = null) {
         pendingRejoin = null
+        early.rejoining()
+        val untilDue = { due?.let { (it - SystemClock.uptimeMillis()).coerceAtLeast(0) } }
         try {
             checkNotStopping()
             val saved = savedSession() ?: return sessionEnded()
-            val result = resume(checkNotNull(saved))
+            val result = resume(checkNotNull(saved), due)
             if (stopping) return finish(null)
             if (result == NativeBridge.SESSION_ENDED) return sessionEnded()
-            if (result != 0) return scheduleRejoin()
+            if (result != 0) return scheduleRejoin(untilDue())
             saveSession(saved)
             val cfg = native.config(session)?.let(TunnelConfig::from) ?: error(getString(R.string.no_settings))
             applyConfig(cfg)
@@ -368,7 +423,7 @@ class ConnectVpnService : VpnService() {
         } catch (e: Exception) {
             freeSession()
             if (stopping) finish(null)
-            else { log(getString(R.string.rejoin_failed, safeMessage(e))); scheduleRejoin() }
+            else { log(getString(R.string.rejoin_failed, safeMessage(e))); scheduleRejoin(untilDue()) }
         }
     }
     private fun sessionEnded() {
@@ -379,6 +434,7 @@ class ConnectVpnService : VpnService() {
     /** OpenConnect reconnected in-process with the existing session (on the queue). */
     private fun reconnected(cfg: TunnelConfig?) {
         lastKick = SystemClock.uptimeMillis()
+        early.connected()
         if (cfg != null) {
             val previous = serverConfig
             serverConfig = cfg
@@ -416,6 +472,7 @@ class ConnectVpnService : VpnService() {
     private fun connected() {
         if (stopping) return
         if (down) log(getString(R.string.back_up))
+        early.connected()
         down = false; downOnline = 0; lastCheck = SystemClock.uptimeMillis()
         state("Connected", true)
     }
@@ -426,7 +483,7 @@ class ConnectVpnService : VpnService() {
     }
     private fun watchNetwork() {
         val cm = getSystemService(ConnectivityManager::class.java)
-        watch = NetworkWatch(cm) { n, id ->
+        watch = NetworkWatch(cm, works = { n, works -> queue.execute { if (n == underlying) early.network(works) } }) { n, id ->
             native.setNetwork(n?.networkHandle ?: 0)
             queue.execute {
                 val changed = networkBaseline.changed(id)
@@ -437,6 +494,7 @@ class ConnectVpnService : VpnService() {
                 if (changed && !stopping) {
                     log(if (n == null) getString(R.string.network_lost) else getString(R.string.network_changed))
                     reconnecting()
+                    early.changed()
                     debounce?.cancel(false)
                     if (n != null) debounce = queue.schedule({
                         if (!stopping) {
@@ -573,7 +631,7 @@ class ConnectVpnService : VpnService() {
         // Leave nothing from this run for a restart in the same instance.
         installed = null; serverConfig = null; networkBaseline = NetworkBaseline(); online = false; underlying = null
         down = false; downOnline = 0; givingUp = false; endedOnPurpose = null
-        backoff.reset()
+        backoff.reset(); early.connected()
         main.post {
             val pending = pendingConnect
             if (pending != null && !destroyed && commands.isCurrent(pending)) restart(pending)
