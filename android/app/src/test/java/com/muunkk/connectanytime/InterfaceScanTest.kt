@@ -213,15 +213,17 @@ class TetherAdmissionTest {
         bind(InetSocketAddress(local, 0)); ShadowListener.peers[localPort] = peer
         soTimeout = 10_000; connect(InetSocketAddress(local, ShadowListener.port), 5000)
     }
-    private fun ask(peer: InetAddress = laptop, to: InetAddress = site): Future<Reply> = pool.submit(Callable {
-        connect(peer).use { client ->
-            val reply = try {
-                client.getOutputStream().write("CONNECT ${to.hostAddress}:443 HTTP/1.1\r\nHost: x\r\n\r\n".toByteArray())
-                client.getInputStream().readBytes().toString(Charsets.US_ASCII)
-            } catch (e: SocketTimeoutException) { throw e } catch (e: IOException) { "" }
-            when { reply.isEmpty() -> Reply.Refused; " 403 " in reply -> Reply.Blocked; " 503 " in reply -> Reply.Passed; else -> error(reply) }
-        }
-    })
+    private fun ask(peer: InetAddress = laptop, to: InetAddress = site): Future<Reply> =
+        pool.submit(Callable { connect(peer).use { request(it, to) } })
+    private fun request(client: Socket, to: InetAddress = site): Reply {
+        val reply = try {
+            client.getOutputStream().write("CONNECT ${to.hostAddress}:443 HTTP/1.1\r\nHost: x\r\n\r\n".toByteArray())
+            client.getInputStream().readBytes().toString(Charsets.US_ASCII)
+        } catch (e: SocketTimeoutException) { throw e } catch (e: IOException) { "" }
+        return when { reply.isEmpty() -> Reply.Refused; " 403 " in reply -> Reply.Blocked; " 503 " in reply -> Reply.Passed; else -> error(reply) }
+    }
+    /** A session closes its client's socket just before it leaves the set, so a client can see its reply end first. */
+    private fun awaitSessions(count: Int) = until("$count sessions") { sessions.size == count }
     private fun List<Future<Reply>>.replies() = map { it.get(15, TimeUnit.SECONDS) }
     /** The first scan reads the phone, then waits for [release]. Later ones take [laterMs]. */
     private inner class SlowScan(laterMs: Long = 0) {
@@ -277,7 +279,7 @@ class TetherAdmissionTest {
     @Test fun aReconnectClosesWaitingClientsKeepsSessionsAndResumes() {
         app.store.proxySetup = ProxySetup.Automatic
         connect().use { live ->
-            until("session") { sessions.size == 1 }
+            awaitSessions(1)
             val slow = SlowScan()
             val clients = List(12) { ask() }
             slow.awaitStart(); until("clients wait") { unchecked == 12 }
@@ -287,9 +289,8 @@ class TetherAdmissionTest {
             rescan(connected = true)
             slow.release.countDown()
             assertEquals(List(12) { Reply.Passed }, List(12) { ask() }.replies())
-            assertEquals(1, sessions.size)
-            live.getOutputStream().write("CONNECT 203.0.113.7:443 HTTP/1.1\r\nHost: x\r\n\r\n".toByteArray())
-            assertTrue(live.getInputStream().readBytes().toString(Charsets.US_ASCII).startsWith("HTTP/1.1 503"))
+            awaitSessions(1)
+            assertEquals(Reply.Passed, request(live))
         }
     }
     @Test fun scanFailuresNeverAllowAClientOrRefuseMoreThanOneEach() {
@@ -334,8 +335,11 @@ class TetherAdmissionTest {
     }
     @Test fun uncheckedClientsAreBoundedAndTakeNoSessionOrWorker() {
         val slow = SlowScan()
-        val clients = List(50) { ask() }
+        // In two steps, as the kernel resets clients that find its backlog of 32 full. Of the last 18,
+        // one is accepted and waits for room, and 17 stay in the backlog.
+        val first = List(32) { ask() }
         slow.awaitStart(); until("clients wait") { unchecked == 32 }
+        val clients = first + List(18) { ask() }
         Thread.sleep(50)
         assertEquals(32, unchecked)
         assertTrue(sessions.isEmpty()); assertEquals(0, (proxy.field("workers") as ThreadPoolExecutor).poolSize)
@@ -343,15 +347,16 @@ class TetherAdmissionTest {
         assertEquals(List(50) { Reply.Passed }, clients.replies())
     }
     @Test fun aBurstAtTheSessionLimitIsRefusedAndLeavesSessionsAlone() {
-        val live = List(256) { connect() }
+        // One at a time: opened faster than they are accepted, they overflow the backlog and the kernel resets some.
+        val live = List(256) { n -> connect().also { awaitSessions(n + 1) } }
         try {
-            until("sessions") { sessions.size == 256 }
             assertEquals(List(30) { Reply.Refused }, List(30) { ask() }.replies())
             assertEquals(256, sessions.size)
             live.first().close()
-            until("a free slot") { sessions.size == 255 }
+            awaitSessions(255)
             assertEquals(Reply.Passed, ask().get(5, TimeUnit.SECONDS))
-            assertEquals(255, sessions.size)
+            awaitSessions(255)
+            assertEquals(List(255) { Reply.Passed }, live.drop(1).map { pool.submit(Callable { request(it) }) }.replies())
         } finally { live.forEach { it.close() } }
     }
 
