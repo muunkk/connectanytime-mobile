@@ -1,6 +1,6 @@
 // Real bridge, OpenConnect login and command pipe. Hold the resolver until
 // after the caller joins and frees the session. No DNS, sockets to a server,
-// or timing threshold required.
+// or timing threshold required. A reconnect has to interrupt a held lookup too.
 #include <config.h>
 #include "openconnect-internal.h"
 #include <assert.h>
@@ -16,7 +16,7 @@ static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static bool hold, multiple;
 static int error;
 static _Atomic int calls, connects, launches;
-static int release_from;
+static int release_from, release_only;
 static const char ipv6[] = "2001:db8::1";
 
 static int lookup(const char *node, const char *service, const struct addrinfo *hints,
@@ -26,7 +26,7 @@ static int lookup(const char *node, const char *service, const struct addrinfo *
         pthread_mutex_lock(&lock);
         int number = ++calls;
         pthread_cond_broadcast(&changed);
-        while (hold && (!release_from || number < release_from))
+        while (hold && (!release_from || number < release_from) && number != release_only)
             pthread_cond_wait(&changed, &lock);
         pthread_mutex_unlock(&lock);
         // These arguments must survive even the destruction of vpninfo.
@@ -151,7 +151,7 @@ static void drop(enum attempt attempt, char command, bool answered) {
 static void release_answers(void) {
     pthread_mutex_lock(&lock);
     hold = false;
-    release_from = 0;
+    release_from = release_only = 0;
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&lock);
     pthread_mutex_lock(&dns_lock);
@@ -267,6 +267,99 @@ static void ordinary(void) {
     ocb_free(r.s);
 }
 
+static _Atomic int pauses;
+static void count_pauses(void *ctx, int level, const char *line) {
+    if (strstr(line, "Caller paused the connection")) pauses++;
+}
+
+static int tun[2];
+static void *run_tunnel(void *arg) {
+    struct request *r = arg;
+    r->result = ocb_run(r->s, tun[0], 300);
+    return NULL;
+}
+
+static void await_lookup(int number) {
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += 5;
+    pthread_mutex_lock(&lock);
+    while (calls < number && !pthread_cond_timedwait(&changed, &lock, &limit)) {}
+    assert(calls == number);
+    pthread_mutex_unlock(&lock);
+}
+
+static void release_only_lookup(int number) {
+    pthread_mutex_lock(&lock);
+    release_only = number;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&lock);
+}
+
+// A running session whose reconnect is stuck in a lookup. Every request for another
+// one starts a fresh lookup at once, on the network of the moment, until four are stuck.
+static void reconnects(bool pinned, bool answers, char stop) {
+    int before = calls, connected_before = connects;
+    hold = true;
+    error = answers ? 0 : EAI_AGAIN;
+    pauses = 0;
+    ocb_session *s = session();
+    s->log = count_pauses;
+    assert(!openconnect_parse_url(s->vpn, url) && !openconnect_set_cookie(s->vpn, "test"));
+    if (pinned) {
+        s->pin_name = strdup(host);
+        s->pin_ip = strdup(ip);
+        openconnect_override_getaddrinfo(s->vpn, pinned_getaddrinfo);
+    }
+    assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, tun));
+    struct request r = { .s = s };
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, run_tunnel, &r));
+    await_lookup(before + 1);
+    for (int i = 1; i < DNS_WORKER_LIMIT; i++) {
+        use_network(5678 + i);
+        ocb_reconnect(s);
+        await_lookup(before + 1 + i);
+        assert(pauses == i && connects == connected_before);
+    }
+    // No worker is left for the next one. It waits, and starts when any lookup ends.
+    use_network(9876);
+    ocb_reconnect(s);
+    usleep(50000);
+    assert(calls == before + DNS_WORKER_LIMIT && dns_workers == DNS_WORKER_LIMIT);
+    release_only_lookup(before + 2);
+    await_lookup(before + DNS_WORKER_LIMIT + 1);
+    assert(pauses == DNS_WORKER_LIMIT && connects == connected_before);
+    // With all four stuck again and another request waiting, a stop still returns.
+    ocb_reconnect(s);
+    if (stop == OC_CMD_DETACH) ocb_detach(s);
+    else ocb_cancel(s);
+    assert(!pthread_join(thread, NULL) && r.result < 0);
+    assert(calls == before + DNS_WORKER_LIMIT + 1 && connects == connected_before);
+    ocb_free(s); // The dropped lookups answer after this.
+    release_answers();
+    close(tun[0]);
+    close(tun[1]);
+    use_network(5678);
+}
+
+// A login keeps its lookup: a request that comes too early must not cost an attempt.
+static void reconnect_during_login(void) {
+    int before = calls, connected_before = connects;
+    hold = true;
+    error = 0;
+    struct request r = { .s = session(), .attempt = LOGIN };
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, run, &r));
+    await_lookup(before + 1);
+    ocb_reconnect(r.s);
+    release_answers();
+    assert(!pthread_join(thread, NULL));
+    assert(r.result == OCB_UNREACHABLE);
+    assert(calls == before + 1 && connects == connected_before + 1);
+    ocb_free(r.s);
+}
+
 int main(void) {
     alarm(30); // Bound a regression that waits for DNS on shutdown.
     for (int i = 0; i < 6; i++) {
@@ -281,5 +374,8 @@ int main(void) {
         release_answers();
     }
     ordinary();
-    puts("DNS stop, late answers, saturation, resolver errors and address fallback passed");
+    for (int i = 0; i < 8; i++)
+        reconnects(i & 1, i & 2, i & 4 ? OC_CMD_DETACH : OC_CMD_CANCEL);
+    reconnect_during_login();
+    puts("DNS stop, reconnect, late answers, saturation, resolver errors and address fallback passed");
 }

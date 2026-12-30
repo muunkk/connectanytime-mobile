@@ -52,6 +52,14 @@ static bool dns_stopped(ocb_session *s) {
     return state == LOGIN_CANCELLED || state == LOGIN_TIMED_OUT;
 }
 
+// The app asked for a reconnect (see ocb_reconnect) after this attempt began, so this
+// lookup may be stuck on a network that's gone. Drop it: OpenConnect ends the attempt as
+// for any failed lookup, reads the command and starts again. Never during a login or
+// rejoin, which have deadlines of their own.
+static bool dns_superseded(ocb_session *s) {
+    return s->running && __atomic_load_n(&s->reconnects, __ATOMIC_SEQ_CST) != s->reconnects_seen;
+}
+
 // Resolve on the caller's thread, as the bridge did before it had workers.
 // A stop then takes effect when the resolver returns.
 static int lookup_inline(ocb_session *s, uint64_t network, const char *node, const char *service,
@@ -69,7 +77,7 @@ static int physical_getaddrinfo(void *priv, const char *node, const char *servic
                                const struct addrinfo *hints, struct addrinfo **res) {
     ocb_session *s = priv;
     *res = NULL;
-    if (dns_stopped(s)) return OC_GAI_CANCELLED;
+    if (dns_stopped(s) || dns_superseded(s)) return OC_GAI_CANCELLED;
     uint64_t network;
     if (!current_network(&network)) return EAI_AGAIN;
 
@@ -116,7 +124,9 @@ static int physical_getaddrinfo(void *priv, const char *node, const char *servic
         free_query(q);
         return lookup_inline(s, network, node, service, hints, res);
     }
-    while (!q->done && !dns_stopped(s))
+    // Make way for a reconnect only if its own lookup can have a worker. With all four
+    // stuck, wait for the first to end: never later than waiting for this one.
+    while (!q->done && !dns_stopped(s) && !(dns_superseded(s) && dns_workers < DNS_WORKER_LIMIT))
         pthread_cond_wait(&dns_changed, &dns_lock);
     if (!q->done) {
         q->abandoned = true; // Only the worker owns q from here on.

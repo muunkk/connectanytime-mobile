@@ -136,7 +136,7 @@ static int login_and_connect(ocb_session *s, char *err, size_t errlen) {
 static void send_command(ocb_session *s, char command) {
     if (!s || s->cmd_fd < 0) return;
     while (write(s->cmd_fd, &command, 1) < 0 && errno == EINTR) {}
-    if (command == OC_CMD_CANCEL || command == OC_CMD_DETACH) {
+    if (command == OC_CMD_CANCEL || command == OC_CMD_DETACH || command == OC_CMD_PAUSE) {
         pthread_mutex_lock(&dns_lock);
         pthread_cond_broadcast(&dns_changed);
         pthread_mutex_unlock(&dns_lock);
@@ -144,7 +144,23 @@ static void send_command(ocb_session *s, char command) {
 }
 
 void ocb_reconnect(ocb_session *s) {
+    // Count it before sending it: a lookup dropped for it always finds the command.
+    if (s) __atomic_add_fetch(&s->reconnects, 1, __ATOMIC_SEQ_CST);
     send_command(s, OC_CMD_PAUSE);
+}
+
+// Only a pause makes the mainloop return 0 (it closes its connections first).
+// Calling it again reconnects with the session cookie: no new login or Duo push.
+static int run_mainloop(ocb_session *s, int reconnect_timeout) {
+    int ret;
+    s->running = true;
+    do {
+        // Lookups from here on start after these requests, so only a newer one drops them.
+        s->reconnects_seen = __atomic_load_n(&s->reconnects, __ATOMIC_SEQ_CST);
+        ret = openconnect_mainloop(s->vpn, reconnect_timeout, RECONNECT_INTERVAL_MIN);
+    } while (ret == 0);
+    s->running = false;
+    return ret;
 }
 
 // A stop can also come between the password and a separate Duo form.
