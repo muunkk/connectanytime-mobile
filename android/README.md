@@ -188,9 +188,12 @@ During an established session:
 - When the network in use goes from not working to working (Android's VALIDATED), as after
   you sign in to a Wi-Fi network, the VPN tries again at once instead of finishing its
   retry wait (`EarlyRetry.kt`). Only while it's down, and only by rejoining: never a login.
-  An attempt that has reached the server is left to finish. A DNS lookup on another thread
-  must answer first, and the attempt that was scheduled is still made if the early one gets
-  nowhere. At most five early attempts per outage, 30 seconds apart.
+  A DNS lookup on another thread must answer first. While OpenConnect is retrying, the early
+  rejoin runs beside it and ends OpenConnect's run only once the server has shown its
+  certificate and before sending anything of the session, so a server that says nothing
+  changes nothing. An attempt that has reached the server is left to finish. The attempt that
+  was scheduled is still made if the early one gets nowhere, and later ones keep the same
+  waits. At most five early attempts per outage, 30 seconds apart.
 - The existing interface stays open while reconnecting: traffic waits in the VPN.
   No bypass is allowed. Thirty minutes unreachable on a working network stops the
   tunnel but retains its session. Offline and deep-sleep time do not count.

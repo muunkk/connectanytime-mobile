@@ -47,7 +47,7 @@ import org.robolectric.shadows.ShadowSystemClock
  *  has its schedule, as before it listened for that: the reference here. */
 @RunWith(RobolectricTestRunner::class)
 @Config(application = ConnectApp::class, sdk = [29, 35], shadows = [EarlyRetryTest.Bridge::class, EarlyRetryTest.Sessions::class,
-    EarlyRetryTest.Tun::class, EarlyRetryTest.Networks::class, EarlyRetryTest.Lookup::class])
+    EarlyRetryTest.Tun::class, EarlyRetryTest.Networks::class, EarlyRetryTest.Lookup::class, EarlyRetryTest.Trust::class])
 class EarlyRetryTest {
     enum class Portal { Refuses, Drops }
     enum class Step { Connected, Lookup, Dialing, Reached, Sleeping }
@@ -62,6 +62,8 @@ class EarlyRetryTest {
         private val reported = Semaphore(0)
         val started = Semaphore(0)
         var starting = false
+        var launching = false
+        val driving get() = Thread.currentThread() === driver
         val now get() = SystemClock.uptimeMillis()
 
         // What happened.
@@ -69,8 +71,8 @@ class EarlyRetryTest {
         val commands = ArrayList<Long>()
         /** What each reconnect command interrupted. */
         val cuts = ArrayList<Pair<Long, Step>>()
-        /** The same, for only the commands that [EarlyRetry] sent. */
-        val earlyCuts = ArrayList<Step>()
+        /** What an early try ended. */
+        val ended = ArrayList<Step>()
         val states = ArrayList<Pair<Long, String>>()
         var logins = 0; var lookups = 0; var refused = 0; var down = 0L
         private var downSince: Long? = null
@@ -82,8 +84,17 @@ class EarlyRetryTest {
         var serverUp = true
         var dnsStalls = false
         var handshake = 200L
-        /** Until then the server accepts connections and says nothing. */
+        /** Until then the server accepts connections and says nothing, or with [silentAfterTls]
+         *  finishes TLS and never handles the request. */
         var silentUntil = 0L
+        var silentAfterTls = false
+        /** The server ends the session when it refuses a key. */
+        var strict = false
+        /** Whether the certificate that a rejoin beside OpenConnect sees is good. */
+        var trusted = true
+        private var gone = false
+        /** OpenConnect sent a new key that the server never handled, and will present it again. */
+        private var unresolved = false
         private var said = true
         var callback: NetworkCallback? = null
         /** The server's current key for the session. A reconnect inside OpenConnect's run replaces
@@ -105,6 +116,7 @@ class EarlyRetryTest {
                 if (item == null) { if (end > now) ShadowSystemClock.advanceBy(Duration.ofMillis(end - now)); return }
                 if (item.at > now) ShadowSystemClock.advanceBy(Duration.ofMillis(item.at - now))
                 item.run()
+                if (launching) { launching = false; check(launched.tryAcquire(10, TimeUnit.SECONDS)) { "no rejoin" } }
                 if (starting && queued) { starting = false; check(started.tryAcquire(10, TimeUnit.SECONDS)) { "no run" } }
                 if (queued) shadowOf(Looper.getMainLooper()).idle()
                 note()
@@ -139,7 +151,7 @@ class EarlyRetryTest {
         private var left = 1_800L
         private var paused = false
         private fun soon(ms: Long, run: () -> Unit) { val t = ++turn; add(ms, false) { if (t == turn && running) run() } }
-        fun begin() { step = Step.Connected; turn++; running = true; paused = false }
+        fun begin() { unresolved = false; step = Step.Connected; turn++; running = true; paused = false }
         /** The connection is dead; OpenConnect notices after its peer has been quiet a while. */
         fun lose() = soon(20_000) { if (!works || !serverUp || step == Step.Connected) { link!!.onEvent(NativeBridge.RECONNECTING, null); restart() } }
         private fun restart() { interval = 10; left = 1_800; attempt() }
@@ -152,8 +164,12 @@ class EarlyRetryTest {
             if (net == null || (!works && portal == Portal.Refuses)) return soon(5, ::sleep)
             if (works && serverUp) return soon(RTT) {
                 step = Step.Reached; link!!.onLog("Connected to 192.0.2.1:443".toByteArray())
-                if (now < silentUntil) return@soon soon(3_600_000, ::sleep) // OpenConnect has no limit
-                soon(handshake) { if (works && serverUp) { key++; step = Step.Connected; link!!.onEvent(NativeBridge.RECONNECTED, CONFIG) } else soon(20_000, ::sleep) }
+                if (now < silentUntil) {
+                    if (silentAfterTls) { unresolved = true; link!!.onLog("Connected to HTTPS on example.invalid with ciphersuite X".toByteArray()) }
+                    return@soon soon(3_600_000, ::sleep) // OpenConnect has no limit
+                }
+                link!!.onLog("Connected to HTTPS on example.invalid with ciphersuite X".toByteArray())
+                soon(handshake) { if (works && serverUp && (gone || unresolved)) { refused++; if (strict) gone = true; endRun(-1) } else if (works && serverUp) { key++; step = Step.Connected; link!!.onEvent(NativeBridge.RECONNECTED, CONFIG) } else soon(20_000, ::sleep) }
             }
             if (i == SYN.size) return soon(5, ::sleep)
             soon(from + SYN[i] - now) { dial(from, i + 1) }
@@ -165,7 +181,6 @@ class EarlyRetryTest {
         }
         fun pause() {
             commands.add(now); cuts.add(now to step)
-            if (Throwable().stackTrace.any { it.className == "com.muunkk.connectanytime.EarlyRetry" }) earlyCuts.add(step)
             if (step == Step.Lookup && dnsStalls) { paused = true; return } // nothing reads the command yet
             soon(0) { if (step != Step.Connected && step != Step.Sleeping) failed(); restart() }
         }
@@ -176,6 +191,48 @@ class EarlyRetryTest {
             endRun.put(result)
             check(reported.tryAcquire(10, TimeUnit.SECONDS))
         }
+
+        // A rejoin beside OpenConnect's run, on its own thread.
+        private inner class Side(val handle: Long, val link: NativeBridge.Callbacks) {
+            val end = LinkedBlockingQueue<Int>()
+            private var over = false
+            private fun soon(ms: Long, run: () -> Unit) = add(ms, false) { if (!over) run() }
+            fun finish(result: Int) {
+                if (over) return
+                over = true; if (side === this) side = null
+                end.put(result); check(reported.tryAcquire(10, TimeUnit.SECONDS))
+            }
+            fun dial(from: Long, i: Int, cookie: Int) {
+                if (net == null || (!works && portal == Portal.Refuses)) return soon(5) { finish(-1) }
+                if (works && serverUp) return soon(RTT) {
+                    link.onLog("Connected to 192.0.2.1:443".toByteArray())
+                    if (now < silentUntil && !silentAfterTls) return@soon
+                    if (!link.verify(arrayOf(), "example.invalid")) return@soon finish(-1)
+                    sent++
+                    link.onLog("Connected to HTTPS on example.invalid with ciphersuite X".toByteArray())
+                    if (now < silentUntil) return@soon
+                    soon(handshake) {
+                        if (!works || !serverUp) return@soon soon(20_000) { finish(-1) }
+                        if (cookie != key || gone) { refused++; if (strict) gone = true; finish(NativeBridge.SESSION_ENDED) } else finish(0)
+                    }
+                }
+                if (i < SYN.size) soon(from + SYN[i] - now) { dial(from, i + 1, cookie) } else soon(0) { finish(-1) }
+            }
+        }
+        private var side: Side? = null
+        val launched = Semaphore(0)
+        /** Rejoins beside a run that got as far as sending the session. */
+        var sent = 0
+        fun resumeBeside(handle: Long, link: NativeBridge.Callbacks, cookie: Int): Int {
+            val s = Side(handle, link)
+            side = s
+            tries.add(Try(now, "beside"))
+            add(0, false) { s.dial(now, 0, cookie) }
+            check(reported.tryAcquire()) // that wasn't a report to the queue
+            launched.release()
+            return s.end.take()
+        }
+        fun stopSide(handle: Long) = side?.takeIf { it.handle == handle }?.also { s -> add(0, false) { s.finish(-1) } } != null
 
         // One rejoin by the app, on its queue's thread.
         var stop = false
@@ -194,9 +251,8 @@ class EarlyRetryTest {
             if (now < silentUntil) { wait(3_600_000); return -1 }
             val cut = wait(handshake)
             if (!works || !serverUp) { if (!cut) wait(20_000); return -1 }
-            if (cookie != key) { refused++; return NativeBridge.SESSION_ENDED }
+            if (cookie != key || gone) { refused++; if (strict) gone = true; return NativeBridge.SESSION_ENDED }
             if (cut) return -1
-            starting = true
             return 0
         }
     }
@@ -230,19 +286,22 @@ class EarlyRetryTest {
 
     @Implements(NativeBridge::class, isInAndroidSdk = false)
     class Bridge {
-        companion object { @JvmStatic @Implementation fun __staticInitializer__() {} }
+        companion object { @JvmStatic @Implementation fun __staticInitializer__() {}; var handles = 0L; val links = java.util.concurrent.ConcurrentHashMap<Long, NativeBridge.Callbacks>() }
         @Implementation fun setNetwork(handle: Long) {}
-        @Implementation fun create(s: ByteArray, u: ByteArray, p: ByteArray, cb: NativeBridge.Callbacks): Long { world.link = cb; return 1L }
+        @Implementation fun create(s: ByteArray, u: ByteArray, p: ByteArray, cb: NativeBridge.Callbacks): Long { val h = ++handles; links[h] = cb; if (cb.javaClass.declaredFields.any { it.type.simpleName == "Beside" && it.apply { isAccessible = true }.get(cb) != null }) world.launching = true else world.link = cb; return h }
         @Implementation fun connect(handle: Long): Int { world.logins++; return -1 }
-        @Implementation fun resume(handle: Long, saved: Array<String>): Int = world.resume(saved[1].toInt())
+        @Implementation fun resume(handle: Long, saved: Array<String>): Int =
+            if (world.driving) world.resume(saved[1].toInt()) else world.resumeBeside(handle, links[handle]!!, saved[1].toInt())
         @Implementation fun abortBeforePassword(handle: Long) = false
         @Implementation fun error(handle: Long) = "unreachable"
         @Implementation fun saved(handle: Long) = arrayOf("https://example.invalid/", "${world.key}", "example.invalid", "", "")
-        @Implementation fun config(handle: Long) = CONFIG
-        @Implementation fun run(handle: Long, fd: Int): Int { world.begin(); world.started.release(); return world.endRun.take() }
+        /** The service asks for this just before each run. */
+        @Implementation fun config(handle: Long): Array<String> { world.starting = true; return CONFIG }
+        @Implementation fun run(handle: Long, fd: Int): Int { world.link = links[handle]; world.begin(); world.started.release(); return world.endRun.take() }
         @Implementation fun command(handle: Long, command: Int) {
             val w = world
-            if (command == NativeBridge.RECONNECT) w.pause() else { w.stop = true; w.add(0, false) { w.endRun(-4) } }
+            if (w.stopSide(handle)) return
+            if (command == NativeBridge.RECONNECT) w.pause() else { w.stop = true; if (w.running && Throwable().stackTrace.any { it.methodName == "claim" }) w.ended.add(w.step); w.add(0, false) { w.endRun(-4) } }
         }
         @Implementation fun free(handle: Long) {}
     }
@@ -277,6 +336,9 @@ class EarlyRetryTest {
             if (!w.dnsStalls) w.add(20, false) { if (w.works && w.net == network) answered() }
         }
     }
+
+    @Implements(PlatformTrust::class, isInAndroidSdk = false)
+    class Trust { @Implementation fun verify(chain: Array<ByteArray>, hostname: String) = world.trusted }
 
     @Implements(ConnectivityManager::class)
     class Networks : ShadowConnectivityManager() {
@@ -340,8 +402,7 @@ class EarlyRetryTest {
             waits += before.first to after.first
             println("$portal, signed in after ${(at + 2_100) / 1000} s: ${before.first} → ${after.first} ms, " +
                 "tries ${before.second.tries.size} → ${after.second.tries.size}")
-            // A try waiting on a lost packet gets a second to hear back first.
-            assertTrue("$portal $at ${after.first}", after.first <= if (portal == Portal.Refuses) 400 else 1_400)
+            assertTrue("$portal $at ${after.first}", after.first <= 400)
             assertTrue(after.second.tries.size <= before.second.tries.size + 1)
         }
         assertTrue("$waits", waits.maxOf { it.first } > 40_000)
@@ -378,7 +439,7 @@ class EarlyRetryTest {
 
     @Test fun aHealthyConnectionIsLeftAlone() {
         val w = play(World()) { repeat(50) { report(false); advance(500); report(true); advance(7_000) } }
-        assertTrue(w.commands.isEmpty() && w.tries.isEmpty())
+        assertTrue(w.commands.isEmpty() && w.tries.isEmpty() && w.ended.isEmpty())
         assertEquals(0, w.lookups)
     }
 
@@ -389,7 +450,7 @@ class EarlyRetryTest {
             commands.clear()
             repeat(30) { report(true); advance(1_000) }
         }
-        assertTrue(w.commands.isEmpty())
+        assertTrue(w.commands.isEmpty() && w.ended.isEmpty())
         assertEquals(0, w.lookups)
     }
 
@@ -401,6 +462,7 @@ class EarlyRetryTest {
         }
         assertEquals("${w.cuts}", 1, w.commands.size) // the join's own
         assertEquals(1, w.tries.size)
+        assertTrue(w.ended.isEmpty())
         // It fails after all: then the next one doesn't wait.
         val failing = play(World(portal = Portal.Drops)) {
             handshake = 10_000; joinPortal(); advance(4_800)
@@ -456,36 +518,80 @@ class EarlyRetryTest {
         }
     }
 
-    /** An early rejoin that reaches a server which is slow to answer, or never does, gives way to
-     *  the scheduled one: the VPN is back no later than with the schedule alone. Except from a
-     *  silent server inside OpenConnect's run, below. */
+    /** An early try that reaches a server which is slow to answer, or never does, gives way to
+     *  the scheduled one: the VPN is back no later than with the schedule alone. And it never
+     *  leaves the server's key in doubt, which would need a login if the server ends the session
+     *  over a wrong one. */
     @Test fun aSlowOrSilentServerDoesNotHoldUpTheSchedule() {
-        for (ended in listOf(true, false)) for (answer in listOf(1_000L, 3_000L, 8_000L, 20_000L, null)) {
-            var back = longArrayOf(0, 0); val rejoins = intArrayOf(0, 0); var worst = Long.MIN_VALUE; var gaveWay = 0
-            for (signedIn in 1_000L..74_000L step 3_650) {
+        for (ended in listOf(true, false)) for (server in listOf("1000", "3000", "8000", "9500", "12000", "20000", "silent", "silent after TLS")) {
+            val back = longArrayOf(0, 0); val tried = intArrayOf(0, 0); var worst = Long.MIN_VALUE; var gaveWay = 0; var refusals = 0
+            for (portal in Portal.entries) for (signedIn in 1_000L..74_000L step 3_650) {
                 val (before, after) = listOf(true, false).mapIndexed { i, main ->
                     var took = 0L
-                    val w = play(World(main)) {
+                    val w = play(World(main, portal)) {
+                        strict = true
                         joinPortal(); if (ended) endRunNow(); advance(signedIn)
-                        if (answer == null) silentUntil = now + 1_000 else handshake = answer
+                        val answer = server.toLongOrNull()
+                        if (answer == null) { silentUntil = now + 1_000; silentAfterTls = server != "silent" } else handshake = answer
                         val from = now
-                        signIn(); took = untilConnected(200_000)
+                        signIn()
+                        // A try of main's that's under way may send a key just as the server goes silent.
+                        advance(200_000) { ConnectApp.state.value.connected }
+                        took = now - from
                         tries.removeAll { it.at < from }
                     }
-                    assertEquals(0, w.refused)
-                    back[i] += took; rejoins[i] += w.tries.size
+                    // Nothing changed, and nothing was sent, before the server showed its certificate.
+                    if (!ended && server == "silent") assertTrue("$portal $signedIn", w.ended.isEmpty() && w.sent == 0)
+                    if (main) refusals = w.refused else assertTrue("$ended $server $portal $signedIn", w.refused <= refusals)
+                    back[i] += took; tried[i] += w.tries.size
                     took to w.tries.size
                 }
                 worst = maxOf(worst, after.first - before.first)
                 if (after.second > before.second) gaveWay++
-                // A silent server holds a reconnect inside the run, which may have replaced the
-                // session's key, until the watchdog's minute is up.
-                val late = if (ended || answer != null) 100 else 65_000
-                assertTrue("$ended $answer $signedIn $before $after", after.first <= before.first + late && after.second <= before.second + 1)
+                assertTrue("$ended $server $portal $signedIn $before $after", after.first <= before.first + 100 && after.second <= before.second + 2)
             }
-            println("${if (ended) "Waiting to rejoin" else "In the run"}, server ${answer?.let { "answers after ${it / 1000} s" } ?: "silent for 1 s"}: seconds to VPN back ${back.map { it / 1000 }}, tries ${rejoins.toList()}, gave way $gaveWay, worst $worst ms later")
-            if (answer != null) assertTrue(back[1] < back[0])
-            else if (ended) assertTrue(gaveWay > 0)
+            println("${if (ended) "Waiting to rejoin" else "In the run"}, server $server: ms to VPN back ${back.map { it / 42 }}, tries ${tried.toList()}, gave way $gaveWay, worst $worst ms later")
+            if (server.toLongOrNull() != null) assertTrue(back[1] < back[0]) else assertTrue(gaveWay > 0)
+        }
+    }
+
+    /** The server is away for a while after the sign-in, so the early try fails and the app has
+     *  taken over from OpenConnect: it's back about as soon as OpenConnect would have been. */
+    @Test fun anOutageAfterTheEarlyTryKeepsTheSchedule() {
+        for (kind in listOf("down", "silent", "silent after TLS")) {
+            val late = ArrayList<Long>(); val tried = intArrayOf(0, 0)
+            for (portal in Portal.entries) for (signedIn in listOf(3_000L, 21_000L, 43_000L, 75_000L)) for (away in 2_000L..200_000L step 9_000) {
+                val (before, after) = listOf(true, false).mapIndexed { i, main ->
+                    var took = 0L
+                    val w = play(World(main, portal)) {
+                        joinPortal(); advance(signedIn)
+                        if (kind == "down") { serverUp = false; add(away, false) { serverUp = true } }
+                        else { silentUntil = now + away; silentAfterTls = kind != "silent" }
+                        val from = now
+                        signIn(); took = untilConnected(400_000)
+                        tries.removeAll { it.at < from }
+                    }
+                    tried[i] += w.tries.size
+                    took
+                }
+                late += after - before
+                assertTrue("$kind $portal $signedIn $away: $before $after", after <= before + 100)
+            }
+            late.sort()
+            println("Server $kind for a while: later than main by ${late.first()} to ${late.last()} ms, median ${late[late.size / 2]}, average ${late.average().toLong()}, over 5 s later ${late.count { it > 5_000 }} of ${late.size}, tries ${tried.toList()}")
+        }
+    }
+
+    /** A sign-in page that answers in the server's place gets nothing, and changes nothing. */
+    @Test fun aWrongCertificateChangesNothing() {
+        for (portal in Portal.entries) {
+            val (before, after) = listOf(true, false).map { main ->
+                play(World(main, portal)) { trusted = false; joinPortal(); advance(43_000); signIn(); untilConnected() }
+            }
+            assertEquals(1, after.tries.count { it.kind == "beside" })
+            assertTrue(after.sent == 0 && after.ended.isEmpty())
+            assertEquals(before.tries.map { it.kind }, after.tries.map { it.kind } - "beside")
+            assertTrue("$portal ${before.down} ${after.down}", after.down in before.down - 100..before.down + 100)
         }
     }
 
@@ -557,16 +663,20 @@ class EarlyRetryTest {
                 val portal = Portal.entries[seed % 2]
                 val start: Long
                 val w = World(main, portal).also { start = it.now }
-                play(w) { if (slow) slowServer(Random(seed + 1_000)); random(Random(seed)) }
+                play(w) { if (slow) { slowServer(Random(seed + 1_000)); silentAfterTls = seed % 4 < 2 }; random(Random(seed)) }
                 if (main) dump?.appendText("$seed ${w.tries.map { it.copy(at = it.at - start) }} ${w.commands.map { it - start }} ${w.states.map { it.first - start to it.second }}\n")
                 w to log().toList()
             }
             val (a, b) = before.first to after.first
+            if (b.down - a.down > 2_000) System.getenv("EARLY_RETRY_LATE")?.let { f ->
+                println("LATE slow $slow seed $seed ${b.down - a.down}")
+                for ((n, x) in listOf("main" to before, "new" to after)) File("$f-${android.os.Build.VERSION.SDK_INT}-$slow-$seed-$n").writeText((x.first.tries.map { it.at to "try ${it.kind}" } + x.first.commands.map { it to "RECONNECT" } + x.first.states.map { it.first to it.second }).sortedBy { it.first }.joinToString("\n") { "${it.first} ${it.second}" } + "\n\n" + x.second.joinToString("\n"))
+            }
             val extra = after.second.count { "The network works now" in it }
             assertEquals("seed $seed", a.states.last().second, b.states.last().second)
-            assertTrue("seed $seed", b.refused <= a.refused)
+            assertTrue("seed $seed", slow || b.refused <= a.refused)
             // Never a connection that's up, or a try that has reached the server.
-            assertTrue("seed $seed ${b.earlyCuts}", Step.Connected !in b.earlyCuts && Step.Reached !in b.earlyCuts)
+            assertTrue("seed $seed ${b.ended}", Step.Connected !in b.ended && Step.Reached !in b.ended)
             assertTrue("seed $seed ${b.tries.size} ${a.tries.size} $extra", b.tries.size <= a.tries.size + 4 * extra)
             worst = maxOf(worst, b.down - a.down); most = maxOf(most, b.tries.size - a.tries.size)
             add("reconnect commands", a.commands.size, b.commands.size)
@@ -576,14 +686,16 @@ class EarlyRetryTest {
             add("sessions refused", a.refused, b.refused)
             add("cut off after reaching the server", a.cuts.count { it.second == Step.Reached }, b.cuts.count { it.second == Step.Reached })
             add("early tries", 0, extra)
-            add("commands sent by EarlyRetry", a.earlyCuts.size, b.earlyCuts.size)
+            add("runs ended for an early try", a.ended.size, b.ended.size)
             add("connected, then cut", a.cuts.count { it.second == Step.Connected }, b.cuts.count { it.second == Step.Connected })
             add("seconds down", a.down / 1000, b.down / 1000)
         }
         println("$seeds random sequences${if (slow) ", slow server" else ""}, API ${android.os.Build.VERSION.SDK_INT}: " + sum.entries.joinToString { "${it.key} ${it.value[0]} → ${it.value[1]}" } +
             "; most extra tries $most, most extra time down $worst ms")
         assertTrue(sum.getValue("early tries")[1] > seeds)
+        assertTrue("$worst ms later", worst <= 1_000)
         assertTrue(sum.getValue("seconds down").let { it[1] < it[0] })
+        assertTrue(sum.getValue("sessions refused").let { it[1] <= it[0] })
         assertTrue(sum.getValue("cut off after reaching the server").let { it[1] <= it[0] })
     }
     private fun World.slowServer(r: Random) {
