@@ -56,6 +56,8 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onEach
 
 // The app and each drawing session debounce independently. A session can start on a
@@ -78,6 +80,36 @@ internal class WidgetRefreshes {
             lastSuccess = if (refresh()) model else null
         }
     }
+}
+
+/**
+ * Whether [next] is what a tap just did to the widget showing [this], and is ready to draw:
+ * the VPN started or stopped, or a share switch moved and nothing else did. While the VPN is
+ * up, a share just turned on reads "Starts" or "Problem" until TetherProxy has looked at it,
+ * so those wait like any other change instead of flashing by.
+ */
+internal fun WidgetModel.tappedInto(next: WidgetModel): Boolean {
+    if (next.phase != phase) return next.phase == Phase.Connecting || next.phase == Phase.Idle
+    if (next.usbOn == usbOn && next.hotspotOn == hotspotOn) return false
+    val restUnchanged = next == copy(usbOn = next.usbOn, usb = next.usb, usbDevices = next.usbDevices,
+        hotspotOn = next.hotspotOn, hotspot = next.hotspot, hotspotDevices = next.hotspotDevices)
+    val vpnUp = next.phase == Phase.Connected || next.phase == Phase.Reconnecting
+    fun pending(moved: Boolean, link: WidgetLink) = moved && vpnUp && (link == WidgetLink.Starts || link == WidgetLink.Problem)
+    return restUnchanged && !pending(next.usbOn != usbOn, next.usb) && !pending(next.hotspotOn != hotspotOn, next.hotspot)
+}
+
+/**
+ * Waits for changes to settle for 300 ms, so brief reconnects and status bursts don't redraw,
+ * but passes on at once what a tap did ([tappedInto]). [drawn] is what the widget already
+ * shows; without it, changes are compared with the first model seen.
+ */
+@OptIn(FlowPreview::class)
+internal fun Flow<WidgetModel>.settled(drawn: WidgetModel? = null): Flow<WidgetModel> = flow {
+    var shown = drawn
+    emitAll(debounce { next ->
+        val from = shown ?: next.also { shown = it }
+        if (from.tappedInto(next)) 0L else 300L
+    }.onEach { shown = it })
 }
 
 /** One link as the widget shows it. */
@@ -139,7 +171,7 @@ class ConnectWidget : GlanceAppWidget() {
         provideContent {
             // Followed while this drawing session lasts: Glance doesn't rerun provideGlance for an
             // update during a session, so a value read once above would go stale.
-            val model by remember { changes(app).onEach(app.widgetRefreshes::drawing) }.collectAsState(initial)
+            val model by remember { changes(app, initial).onEach(app.widgetRefreshes::drawing) }.collectAsState(initial)
             // Android 12+ follows the wallpaper like the app does; older versions get the app's brand colors.
             GlanceTheme(colors = if (Build.VERSION.SDK_INT >= 31) GlanceTheme.colors else BrandColors) { Content(model) }
         }
@@ -159,13 +191,12 @@ class ConnectWidget : GlanceAppWidget() {
         }
 
         /** What the widget shows, as one value. Byte counts don't reach it, so traffic doesn't redraw. */
-        @OptIn(FlowPreview::class)
-        internal fun changes(app: ConnectApp): Flow<WidgetModel> =
+        internal fun changes(app: ConnectApp, drawn: WidgetModel? = null): Flow<WidgetModel> =
             // combine takes five typed flows, so the switches and Android's hotspot come as one.
             combine(ConnectApp.state, ConnectApp.tetherShare, ConnectApp.tetherUsage, ConnectApp.uplink,
                 combine(sharePrefs(app.store), ConnectApp.androidHotspot, ::Pair)) { state, share, usage, uplink, (prefs, hotspot) ->
                 widgetModel(state, share, usage, prefs.first, prefs.second, uplink, hotspot)
-            }.distinctUntilChanged().debounce(300)
+            }.distinctUntilChanged().settled(drawn)
 
         private fun sharePrefs(store: Store): Flow<Pair<Boolean, Boolean>> = callbackFlow {
             fun send() = trySend(store.shareWithTether to store.shareOverHotspot)
