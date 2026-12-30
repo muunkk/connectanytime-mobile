@@ -554,8 +554,9 @@ On Automatic, new connections wait up to 5 seconds while the VPN reconnects, and
 it comes back. Without that wait, Chrome skips the proxy for 5 minutes after even a
 one-second reconnect. After 5 seconds the proxy stops listening, so that `DIRECT` takes
 over, and starts again once the VPN is connected. Whoever was waiting is made to ask again
-and so goes direct too: HTTPS connections are reset, and plain HTTP requests are redirected
-to their own address. Nothing is sent for them before that. When you disconnect or turn
+and so goes direct too: HTTPS connections are reset. Plain HTTP requests are reset,
+redirected to their own address or answered with a 421, depending on which of these makes
+that browser or app try again. Nothing is sent for them before that. When you disconnect or turn
 sharing off, nobody waits. Connections that are already open keep going. iOS falls back to
 `DIRECT` only when it can't connect to the proxy at all, not when the proxy accepts and then
 answers with an error. On Manual nothing changes: during a

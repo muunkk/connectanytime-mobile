@@ -171,11 +171,11 @@ class TetherReconnectTest {
         val body = "x".repeat(3_000_000) // More than the socket buffers hold.
         val get = ask(GET); val post = ask(POST); val connect = ask(CONNECT)
         val socks = ask("\u0005\u0001\u0000"); val pac = ask("GET /proxy.pac HTTP/1.1\r\n\r\n"); val silent = ask("")
-        val upload = ask("PUT http://sample.invalid/big HTTP/1.1\r\nContent-Length: ${body.length}\r\n\r\n$body")
-        val chunked = ask("POST http://sample.invalid/c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
-        val expects = ask("POST http://sample.invalid/e HTTP/1.1\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n")
-        val crossOrigin = ask("GET http://sample.invalid/x?a=1&b=%7C HTTP/1.1\r\nOrigin: http://other.invalid\r\n\r\n")
-        val check = ask("OPTIONS http://sample.invalid/x HTTP/1.1\r\nOrigin: http://other.invalid\r\n\r\n")
+        val upload = ask("PUT http://sample.invalid/big HTTP/1.1\r\nUser-Agent: $FIREFOX\r\nContent-Length: ${body.length}\r\n\r\n$body")
+        val chunked = ask("POST http://sample.invalid/c HTTP/1.1\r\nUser-Agent: $FIREFOX\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+        val expects = ask("POST http://sample.invalid/e HTTP/1.1\r\nUser-Agent: $FIREFOX\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n")
+        val crossOrigin = ask("GET http://sample.invalid/x?a=1&b=%7C HTTP/1.1\r\nUser-Agent: $FIREFOX\r\nOrigin: http://other.invalid\r\n\r\n")
+        val check = ask("OPTIONS http://sample.invalid/x HTTP/1.1\r\nUser-Agent: $FIREFOX\r\nOrigin: http://other.invalid\r\nAccess-Control-Request-Method: PUT\r\n\r\n")
         assertFalse(get.isSentBackTo("http://sample.invalid/page").contains("Access-Control"))
         post.isSentBackTo("http://post.invalid/form")
         upload.isSentBackTo("http://sample.invalid/big")
@@ -189,6 +189,32 @@ class TetherReconnectTest {
         back()
         until("serving again") { probe() == Probe.Served }
         assertTrue(ask(GET).reply().endsWith("GET /page HTTP/1.1 "))
+    }
+    @Test fun eachClientIsAskedAgainInTheWayItUnderstands() {
+        connected(waitMs = 1_500)
+        drop()
+        fun ask(agent: String?, method: String, check: Boolean = false) = ask("$method http://sample.invalid/x HTTP/1.1\r\n" +
+            (if (agent == null) "" else "User-Agent: $agent\r\n") + (if (check) "Origin: http://other.invalid\r\nAccess-Control-Request-Method: PUT\r\n" else "") +
+            (if (method == "POST") "Content-Length: 4\r\n\r\nbody" else "\r\n"))
+        val retried = listOf(ask(CHROME, "GET"), ask(CHROME, "POST"), ask(CHROME, "OPTIONS", check = true), ask(FIREFOX, "OPTIONS", check = true))
+        val redirected = listOf(ask(SAFARI, "POST"), ask("App/1 CFNetwork/1.0 Darwin/1.0", "OPTIONS"), ask("App/1", "GET"), ask("App/1", "OPTIONS"))
+        val reset = listOf(ask(SAFARI, "GET"), ask(SAFARI, "OPTIONS", check = true), ask("App/1 CFNetwork/1.0 Darwin/1.0", "HEAD"),
+            ask("curl/8.7.1", "GET"), ask("curl/8.7.1", "POST"), ask(null, "GET"))
+        for (request in retried) assertTrue(request.reply().startsWith("HTTP/1.1 421 "))
+        for (request in redirected) request.isSentBackTo("http://sample.invalid/x")
+        for (request in reset) request.isReset()
+        assertEquals(emptyList<String>(), Vpn.asked)
+    }
+    @Test fun anUploadMayTakeItsTime() {
+        connected(waitMs = 1_000)
+        drop()
+        val upload = pool.submit(Callable {
+            open("POST http://sample.invalid/slow HTTP/1.1\r\nUser-Agent: $FIREFOX\r\nContent-Length: 70\r\n\r\n").use { s ->
+                repeat(70) { s.getOutputStream().write('x'.code); Thread.sleep(100) } // Longer than a request's head may take.
+                s.getInputStream().readBytes().decodeToString()
+            }
+        })
+        upload.isSentBackTo("http://sample.invalid/slow")
     }
     @Test fun waitingClientsUseNoSlotsOrThreadsHoweverMany() {
         connected(waitMs = 15_000)
@@ -312,8 +338,11 @@ class TetherReconnectTest {
     }
 
     private companion object {
-        const val GET = "GET http://sample.invalid/page HTTP/1.1\r\nHost: sample.invalid\r\n\r\n"
-        const val POST = "POST http://post.invalid/form HTTP/1.1\r\nHost: post.invalid\r\nContent-Length: 10\r\n\r\nname=value"
+        const val FIREFOX = "Mozilla/5.0 (X11; Linux x86_64; rv:1.0) Gecko/20100101 Firefox/1.0"
+        const val CHROME = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/1.0.0.0 Safari/537.36"
+        const val SAFARI = "Mozilla/5.0 (iPhone; CPU iPhone OS 1_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/1.0 Mobile/15E148 Safari/604.1"
+        const val GET = "GET http://sample.invalid/page HTTP/1.1\r\nHost: sample.invalid\r\nUser-Agent: $FIREFOX\r\n\r\n"
+        const val POST = "POST http://post.invalid/form HTTP/1.1\r\nHost: post.invalid\r\nUser-Agent: $FIREFOX\r\nContent-Length: 10\r\n\r\nname=value"
         const val CONNECT = "CONNECT tls.invalid:443 HTTP/1.1\r\nHost: tls.invalid:443\r\n\r\n"
     }
 }

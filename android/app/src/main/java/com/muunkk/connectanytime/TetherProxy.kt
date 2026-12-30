@@ -55,8 +55,10 @@ sealed interface TetherShare {
 private const val RECONNECT_WAIT_MS = 5_000L
 /** Room for everyone who waits for a reconnect. They stay in here, unaccepted. */
 private const val BACKLOG = 128
-/** How long turning everyone away may take in all. Whoever is slower is cut off. */
+/** Whoever hasn't sent the head of their request this long after the wait is cut off. */
 private const val TURN_AWAY_MS = 5_000L
+/** An upload may pause this long, as in a session. */
+private const val UPLOAD_IDLE_MS = 300_000
 
 /** One controller per service, serialized reconciliation; accepted sockets belong to a binding. */
 internal class TetherProxy(private val service: ConnectVpnService, private val app: ConnectApp, private val port: Int = 1080,
@@ -288,13 +290,14 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             runCatching { phoneOwnsAddress(client.inetAddress) }.getOrDefault(true))
         /**
          * Makes clients that waited in vain ask again, now that the port is closed: refused, they go DIRECT.
-         * Their requests went nowhere, so asking again is safe. A reset does it for CONNECT. For plain HTTP
-         * browsers report that as an error, so they're redirected to the same address.
+         * Their requests went nowhere, so asking again is safe. A reset does it for CONNECT. Plain HTTP
+         * depends on the client (ProxyProtocol.askAgain).
          */
         private fun turnAway(clients: List<Socket>) {
             if (clients.isEmpty()) return
-            // One deadline for all, however slowly they send or how many are ahead of them.
-            try { timer.schedule({ clients.forEach { runCatching { it.close() } } }, TURN_AWAY_MS, TimeUnit.MILLISECONDS) }
+            // One deadline for all requests to be in, however slowly they send or how many are ahead of them.
+            val unread = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>().apply { addAll(clients) }
+            try { timer.schedule({ unread.forEach { runCatching { it.close() } } }, TURN_AWAY_MS, TimeUnit.MILLISECONDS) }
             catch (_: Exception) { return clients.forEach { it.close() } }
             for (client in clients) turningAway.execute { client.use {
                 if (!allowed(client)) return@use
@@ -302,10 +305,13 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                     client.soTimeout = 250 // Sent long ago, unless it only connected in advance.
                     val input = client.getInputStream().buffered()
                     val head = ProxyProtocol.head(input)
-                    if (head.first.matches(Regex("[A-Z]+ http://[^ ]+ HTTP/1\\.[01]"))) {
-                        client.soTimeout = 1000
+                    val how = if (head.first.matches(Regex("[A-Z]+ http://[^ ]+ HTTP/1\\.[01]"))) ProxyProtocol.askAgain(head) else ProxyProtocol.AskAgain.Reset
+                    if (how != ProxyProtocol.AskAgain.Reset) {
+                        unread.remove(client)
+                        // An upload may take its time, as it may in a session.
+                        client.soTimeout = if (head.values("expect").isEmpty()) UPLOAD_IDLE_MS else 1000
                         ProxyProtocol.discardBody(input, head)
-                        return@use ProxyProtocol.askAgain(client.getOutputStream(), head)
+                        return@use ProxyProtocol.writeAskAgain(client.getOutputStream(), head, how)
                     }
                 } catch (_: Exception) {}
                 runCatching { client.setSoLinger(true, 0) }
@@ -435,7 +441,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         runCatching { service.unregisterReceiver(tetherReceiver) }
         // reconcile uses this same monitor; a timed executor wait alone cannot protect the map.
         listeners.values.toList().forEach { runCatching { it.close() } }; listeners.clear()
-        // Both still finish with whoever was turned away, within TURN_AWAY_MS.
+        // Both still finish with whoever was turned away.
         timer.shutdown(); turningAway.shutdown()
         synchronized(sessions) { sessions.toList().forEach { it.close() } }
         workers.shutdownNow(); workers.awaitTermination(3, TimeUnit.SECONDS)

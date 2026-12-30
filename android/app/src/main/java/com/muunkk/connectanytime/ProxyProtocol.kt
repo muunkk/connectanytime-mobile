@@ -185,15 +185,31 @@ internal object ProxyProtocol {
         // A client that waits for "100 Continue" never sends one.
         try { if (head.chunked() || head.length() != null) body(input, nowhere, head) } catch (_: java.net.SocketTimeoutException) {}
     }
+    enum class AskAgain { Reset, Redirect, Retry }
     /**
-     * Has a client send its plain HTTP request again on a new connection, method and body included. Browsers
-     * don't follow a redirect for a cross-origin check (OPTIONS), but Chrome retries that one on a 421.
+     * What makes a client send its plain HTTP request again on a new connection, method and body included.
+     * No single answer works for all of them, so this goes by what each was measured to do.
      */
-    fun askAgain(output: OutputStream, request: Head) {
-        val (method, url) = request.first.split(' ')
+    fun askAgain(request: Head): AskAgain {
+        val agent = request.values("user-agent").joinToString()
+        val method = request.first.substringBefore(' ')
+        // Browsers don't follow a redirect for a cross-origin check.
+        val check = method == "OPTIONS" && request.values("access-control-request-method").isNotEmpty()
+        return when {
+            // Repeats anything on a 421, also where the page doesn't allow redirects.
+            "Chrome/" in agent -> AskAgain.Retry
+            // Safari and Apple's own networking repeat these on a reset, but nothing with a body.
+            "AppleWebKit/" in agent || "CFNetwork/" in agent -> if (method == "GET" || method == "HEAD" || check) AskAgain.Reset else AskAgain.Redirect
+            // Can't go DIRECT by itself. Let it fail as when refused, not with an empty reply that looks fine.
+            agent.isEmpty() || agent.startsWith("curl/") -> AskAgain.Reset
+            else -> if (check) AskAgain.Retry else AskAgain.Redirect
+        }
+    }
+    /** The reply for [AskAgain.Redirect] or [AskAgain.Retry]. */
+    fun writeAskAgain(output: OutputStream, request: Head, how: AskAgain) {
         val origin = request.values("origin").singleOrNull()
-        output.write((if (method == "OPTIONS") "HTTP/1.1 421 Misdirected Request\r\n" else
-            "HTTP/1.1 307 Temporary Redirect\r\nLocation: $url\r\n" +
+        output.write((if (how == AskAgain.Retry) "HTTP/1.1 421 Misdirected Request\r\n" else
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: ${request.first.split(' ')[1]}\r\n" +
                 // Lets a cross-origin request follow it. The site still decides about the answer.
                 (if (origin == null) "" else "Access-Control-Allow-Origin: $origin\r\nAccess-Control-Allow-Credentials: true\r\n"))
             .plus("Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1))
