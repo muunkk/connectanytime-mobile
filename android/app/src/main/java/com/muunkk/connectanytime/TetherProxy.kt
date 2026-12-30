@@ -61,6 +61,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
     private val lastRefusal = java.util.concurrent.atomic.AtomicLong(0)
     /** Who is using each link, for the status card (ConnectApp.tetherUsage). */
     private val meter = UsageMeter()
+    private val stagger = ConnectStagger(timer)
     @Volatile private var sharingLinks = emptySet<TetherLink>()
     private val usagePending = AtomicBoolean()
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -312,7 +313,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                         port, Ipv4Range.from(binding.address, binding.prefix)!!, app.store.directRanges))
                     return
                 }
-                val remote = connectViaVpn(vpn(binding.link), target, ::register)
+                val remote = connectViaVpn(vpn(binding.link), target, stagger, ::register)
                 ready = true
                 count()
                 tunnel = socks || http!!.connect
@@ -368,6 +369,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         listeners.values.toList().forEach { runCatching { it.close() } }; listeners.clear()
         synchronized(sessions) { sessions.toList().forEach { it.close() } }
         workers.shutdownNow(); workers.awaitTermination(3, TimeUnit.SECONDS)
+        stagger.close()
         ConnectApp.mutableTetherShare.value = if (app.store.sharing) TetherShare.VpnNotConnected else TetherShare.Off
         ConnectApp.mutableTetherUsage.value = TetherUsage()
     }
