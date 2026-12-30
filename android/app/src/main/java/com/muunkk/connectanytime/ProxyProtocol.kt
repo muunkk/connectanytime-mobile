@@ -19,19 +19,16 @@ internal interface ProxyNetwork {
     fun connect(address: InetAddress, port: Int, register: (Socket) -> Unit): Socket
 }
 /** No default network, default resolver, or unbound connect exists on this path. */
-internal fun connectViaVpn(network: ProxyNetwork?, target: ProxyTarget, register: (Socket) -> Unit): Socket {
+internal fun connectViaVpn(network: ProxyNetwork?, target: ProxyTarget, stagger: ConnectStagger? = null, register: (Socket) -> Unit): Socket {
     val vpn = network ?: throw ProxyFailure()
     val addresses = try { vpn.resolve(target.host) } catch (e: UnknownHostException) { throw ProxyFailure(4) }
     if (addresses.isEmpty()) throw ProxyFailure(4)
-    var failure: IOException = ProxyFailure()
-    for (address in addresses) {
-        if (!allowedDestination(address, phoneOwnsAddress(address))) throw ProxyFailure(2)
-        try { return vpn.connect(address, target.port, register) } catch (e: IOException) { failure = e }
-    }
-    throw when (failure) {
-        is ProxyFailure -> failure
-        is ConnectException -> ProxyFailure(if (failure.message.orEmpty().contains("refused", ignoreCase = true)) 5 else 1)
-        else -> ProxyFailure()
+    try { return ConnectRace(vpn, target.port, addresses, stagger, register).connect() } catch (failure: IOException) {
+        throw when (failure) {
+            is ProxyFailure -> failure
+            is ConnectException -> ProxyFailure(if (failure.message.orEmpty().contains("refused", ignoreCase = true)) 5 else 1)
+            else -> ProxyFailure()
+        }
     }
 }
 /** Pure policy: assignment is supplied by the caller, never discovered inside the predicate. */
