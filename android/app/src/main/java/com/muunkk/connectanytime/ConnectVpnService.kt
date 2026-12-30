@@ -163,13 +163,22 @@ class ConnectVpnService : VpnService() {
             if (saved != null) {
                 for (attempt in 1..4) {
                     refreshNetwork()
-                    val result = resume(checkNotNull(saved))
+                    val wait = attempt * 5_000L
+                    // With no handle even pinned DNS returns EAI_AGAIN. Save this
+                    // otherwise wasted attempt for a return during the wait. An early
+                    // resume ends by the next scheduled attempt and never replaces it.
+                    val retryAt = if (attempt <= 2 && underlying == null && !manual && !manualRequested) {
+                        awaitStartupNetwork(wait) ?: continue
+                    } else null
+                    val result = resume(checkNotNull(saved), retryAt)
                     if (result == 0) break
                     checkNotStopping()
                     if (result == NativeBridge.SESSION_ENDED) { store.clearSession(); saved = null; refused = true; break }
-                    if (manual || manualRequested) break
+                    // Connect tapped during an early resume: still try the scheduled one
+                    // before a password and Duo.
+                    if (retryAt == null && (manual || manualRequested)) break
                     if (attempt == 4) error(getString(R.string.unreachable))
-                    pause(attempt * 5_000L)
+                    pause(retryAt?.let(stopSignal::remaining) ?: wait)
                 }
             }
             if (session == 0L) {
@@ -291,27 +300,61 @@ class ConnectVpnService : VpnService() {
         stopSignal.await(ms)
         checkNotStopping()
     }
-    private fun resume(saved: SavedSession): Int {
-        var (result, error) = resumeWith(saved.native())
+    private fun awaitStartupNetwork(ms: Long): Long? {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        fun validatedNetwork(): Network? = try {
+            physicalNetwork(cm)?.takeIf { cm.getNetworkCapabilities(it)?.validatedPhysical() == true }
+        } catch (_: RuntimeException) { null }
+        // Stale or secondary network hints must not consume the only early attempt.
+        val retryAt = stopSignal.awaitNetwork(ms, { validatedNetwork() != null }) { wake ->
+            onStartupNetwork(cm, wake)
+        }
+        checkNotStopping()
+        if (retryAt == null) return null
+        // Unregistering can block through a handoff or loss of validation.
+        // Recheck once, then fall back to the timer without rearming on flaps.
+        val network = validatedNetwork()
+        // In the last 100 ms a fast failure could put two resumes almost back
+        // to back. Keep just the scheduled attempt at its original deadline.
+        val remaining = stopSignal.remaining(retryAt)
+        // An early resume that couldn't be stopped would hold up the scheduled one.
+        if (network == null || manualRequested || remaining <= 100L || !native.lookupCanStop()) {
+            pause(remaining)
+            return null
+        }
+        refreshNetwork(network)
+        return retryAt
+    }
+    private fun resume(saved: SavedSession, deadline: Long? = null): Int {
+        var (result, error) = resumeWith(saved.native(), deadline)
         if (result == NativeBridge.SESSION_ENDED && saved.candidate.isNotEmpty()) {
             // A reconnect sent the server a newer key and never heard back: it may hold
             // that one. One more CONNECT, no password and no Duo.
             log(getString(R.string.rejoin_candidate))
-            resumeWith(saved.candidateNative()).let { result = it.first; error = it.second }
+            resumeWith(saved.candidateNative(), deadline).let { result = it.first; error = it.second }
         }
         if (result != 0) log(getString(R.string.rejoin_error, error))
         return result
     }
-    /** One CONNECT with a saved cookie; on failure, the native error and no session. */
-    private fun resumeWith(values: Array<String>): Pair<Int, String> {
+    /** One CONNECT with a saved cookie; on failure, the native error and no session.
+     *  Detached after 30 s, or at [deadline]: that keeps the server's session. */
+    private fun resumeWith(values: Array<String>, deadline: Long?): Pair<Int, String> {
         val s = newSession("")
         val token = generation
+        var returned = false
+        var detached = false
         val timer = deadlines.scheduleWithFixedDelay({
-            synchronized(sessionLock) { if (session == s && generation == token) native.command(s, NativeBridge.DETACH) }
-        }, 30, 1, TimeUnit.SECONDS)
-        val result = try { native.resume(s, values) } finally { timer.cancel(false) }
+            synchronized(sessionLock) {
+                if (!returned && session == s && generation == token) { detached = true; native.command(s, NativeBridge.DETACH) }
+            }
+        }, deadline?.let(stopSignal::remaining) ?: 30_000L, 1_000L, TimeUnit.MILLISECONDS)
+        var result = try { native.resume(s, values) } finally { timer.cancel(false) }
+        val late = synchronized(sessionLock) { returned = true; detached }
+        // Detached just as it succeeded: the connection would drop as soon as it ran.
+        // The scheduled resume is due now, so leave it to that.
+        if (result == 0 && late && deadline != null) result = NativeBridge.UNREACHABLE
         if (result == 0) return result to ""
-        val error = native.error(s)
+        val error = native.error(s).ifEmpty { "Timed out." }
         freeSession()
         return result to error
     }
@@ -480,8 +523,8 @@ class ConnectVpnService : VpnService() {
     /** The network watch only starts once connected, so each startup attempt picks up
      *  the current physical network itself: one that came back (or went) during the
      *  retry waits would otherwise leave DNS on a stale handle. */
-    private fun refreshNetwork() {
-        underlying = physicalNetwork(getSystemService(ConnectivityManager::class.java))
+    private fun refreshNetwork(network: Network? = physicalNetwork(getSystemService(ConnectivityManager::class.java))) {
+        underlying = network
         native.setNetwork(underlying?.networkHandle ?: 0)
     }
     @Suppress("DEPRECATION")

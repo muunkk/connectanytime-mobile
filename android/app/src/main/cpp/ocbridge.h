@@ -98,6 +98,10 @@ bool ocb_cancel_unless_answered(ocb_session *s);
 /// ocb_resume can rejoin it.
 void ocb_detach(ocb_session *s);
 
+/// Thread-safe: whether a stop could interrupt a lookup started now, with a worker to
+/// spare for the attempt after it. Always false without shared/oc-dns.inc's workers.
+bool ocb_lookup_can_stop(void);
+
 void ocb_free(ocb_session *s);
 
 #endif
