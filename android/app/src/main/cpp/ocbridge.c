@@ -39,6 +39,9 @@ struct ocb_session {
     // openconnect-strap-cookie.patch) and may free the strings it came from.
     pthread_mutex_t saved_lock;
     char *saved[OCB_SAVED_COUNT];
+    bool running; // in ocb_run's mainloop; only touched on its thread
+    unsigned reconnects;      // asked for with ocb_reconnect; accessed atomically
+    unsigned reconnects_seen; // of those, when the mainloop last (re)started; only on its thread
 };
 
 static void reconnected_cb(void *priv);
@@ -294,10 +297,7 @@ int ocb_run(ocb_session *s, int tun_fd, int reconnect_timeout) {
     // set a script: ParcelFileDescriptor owns this borrowed fd (and any that
     // stats_cb switches to) across rejoins.
     if (openconnect_setup_tun_fd(s->vpn, tun_fd)) return -EIO; // not -1: that's -EPERM, a 401
-    int ret;
-    // Only a pause makes the mainloop return 0 (it closes its connections first).
-    // Calling it again reconnects with the session cookie: no new login or Duo push.
-    while ((ret = openconnect_mainloop(s->vpn, reconnect_timeout, RECONNECT_INTERVAL_MIN)) == 0) {}
+    int ret = run_mainloop(s, reconnect_timeout);
     // A reconnect may have got its 200 (so the server holds a new key) and then failed,
     // or sent a new key and heard nothing back: keep both for the caller to save.
     snapshot_saved(s);

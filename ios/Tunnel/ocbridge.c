@@ -42,6 +42,8 @@ struct ocb_session {
     ocb_saved saved;
     ocb_save_fn save;
     bool running; // in ocb_run's mainloop; only touched on its thread
+    unsigned reconnects;      // asked for with ocb_reconnect; accessed atomically
+    unsigned reconnects_seen; // of those, when the mainloop last (re)started; only on its thread
 };
 
 static void reconnected_cb(void *priv);
@@ -344,12 +346,7 @@ void ocb_config_free(ocb_config *c) {
 
 int ocb_run(ocb_session *s, int tun_fd, int reconnect_timeout) {
     if (openconnect_setup_tun_fd(s->vpn, tun_fd)) return -1;
-    int ret;
-    s->running = true; // from here on, session_changed_cb has the session saved
-    // Only a pause makes the mainloop return 0 (it closes its connections first).
-    // Calling it again reconnects with the session cookie: no new login or Duo push.
-    while ((ret = openconnect_mainloop(s->vpn, reconnect_timeout, RECONNECT_INTERVAL_MIN)) == 0) {}
-    s->running = false;
+    int ret = run_mainloop(s, reconnect_timeout); // while it runs, session_changed_cb has the session saved
     // Its last reconnect may have got the server's 200 (so the server holds a new key)
     // and then failed, or sent a new key and heard nothing back: keep both to save.
     // (Already saved as each happened; this is what the caller reads once more.)
