@@ -16,14 +16,13 @@ import androidx.test.core.app.ApplicationProvider
 import java.io.File
 import java.net.InetAddress
 import java.time.Duration
-import java.util.concurrent.AbstractExecutorService
 import java.util.concurrent.Callable
 import java.util.concurrent.Delayed
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
@@ -70,6 +69,8 @@ class EarlyRetryTest {
         val commands = ArrayList<Long>()
         /** What each reconnect command interrupted. */
         val cuts = ArrayList<Pair<Long, Step>>()
+        /** The same, for only the commands that [EarlyRetry] sent. */
+        val earlyCuts = ArrayList<Step>()
         val states = ArrayList<Pair<Long, String>>()
         var logins = 0; var lookups = 0; var refused = 0; var down = 0L
         private var downSince: Long? = null
@@ -160,6 +161,7 @@ class EarlyRetryTest {
         }
         fun pause() {
             commands.add(now); cuts.add(now to step)
+            if (Throwable().stackTrace.any { it.className == "com.muunkk.connectanytime.EarlyRetry" }) earlyCuts.add(step)
             if (step == Step.Lookup && dnsStalls) { paused = true; return } // nothing reads the command yet
             soon(0) { if (step != Step.Connected && step != Step.Sleeping) failed(); restart() }
         }
@@ -196,7 +198,7 @@ class EarlyRetryTest {
     }
 
     /** One of the service's queues, run by [World.advance]. */
-    class VirtualQueue(private val world: World, private val queued: Boolean) : AbstractExecutorService(), ScheduledExecutorService {
+    class VirtualQueue(private val world: World, private val queued: Boolean) : ScheduledThreadPoolExecutor(1) {
         private var shut = false
         inner class Job<T>(call: Callable<T>, var at: Long, val every: Long?) : FutureTask<T>(call), ScheduledFuture<T> {
             fun go() {
@@ -216,7 +218,7 @@ class EarlyRetryTest {
         override fun scheduleAtFixedRate(command: Runnable, initial: Long, period: Long, unit: TimeUnit) =
             scheduleWithFixedDelay(command, initial, period, unit)
         override fun shutdown() { shut = true }
-        override fun shutdownNow() = emptyList<Runnable>().also { shut = true }
+        override fun shutdownNow() = ArrayList<Runnable>().also { shut = true }
         override fun isShutdown() = shut
         override fun isTerminated() = shut
         override fun awaitTermination(timeout: Long, unit: TimeUnit) = shut
@@ -266,9 +268,9 @@ class EarlyRetryTest {
     class Lookup {
         @Implementation fun start(network: Network, name: String, answered: () -> Unit) {
             val w = world
-            assertEquals("example.invalid", name); assertEquals(w.net, network)
+            assertEquals("example.invalid", name)
             w.lookups++
-            if (!w.dnsStalls) w.add(20, false) { if (w.works) answered() }
+            if (!w.dnsStalls) w.add(20, false) { if (w.works && w.net == network) answered() }
         }
     }
 
@@ -436,6 +438,20 @@ class EarlyRetryTest {
         assertTrue(after.any { it.at in before.first().at - 1_000..before.first().at + 100 })
     }
 
+    @Test fun anotherNetworkDoesNotWaitForAnEarlyRejoin() {
+        for (main in listOf(true, false)) play(World(main, Portal.Drops)) {
+            joinPortal(); endRunNow(); advance(77_000)
+            var changed = 0L
+            add(1_000, false) { changed = now; serverUp = true; join(WIFI, works = true) }
+            serverUp = false; signIn(); advance(100) // would hang until the scheduled try, 18 s off
+            val hung = tries.last()
+            untilConnected()
+            assertEquals(!main, hung.at > changed - 1_100)
+            assertTrue("$main ${now - changed}", now - changed in 2_000..2_300)
+            assertEquals(0, refused)
+        }
+    }
+
     /** A rejoin that is through to the server when the scheduled one is due keeps going: cutting
      *  it off then could leave the server with a key that the saved session doesn't have. */
     @Test fun aSlowEarlyRejoinKeepsTheSession() {
@@ -476,7 +492,8 @@ class EarlyRetryTest {
                 } to early()
             }
             println("Flapping every ${every / 1000} s, run ended $ended: tries ${before.first.tries.size} → ${after.first.tries.size}, early ${after.second}")
-            assertTrue("$every ${after.second}", after.second in 1..5)
+            // A network that never works for a whole second earns none if a try is under way.
+            assertTrue("$every ${after.second}", after.second in (if (every > 1_000) 1 else 0)..5)
             assertTrue(after.first.tries.size <= before.first.tries.size + 4 * after.second)
             val (gaveUp, gaveUpAfter) = listOf(before, after).map { (w, _) -> w.states.last { "/null" !in it.second } }
             assertEquals(gaveUp.second, gaveUpAfter.second)
@@ -522,8 +539,8 @@ class EarlyRetryTest {
             val extra = after.second.count { "The network works now" in it }
             assertEquals("seed $seed", a.states.last().second, b.states.last().second)
             assertTrue("seed $seed", b.refused <= a.refused)
-            // Connected again: nothing but a network change may interrupt that.
-            assertEquals("seed $seed", a.cuts.count { it.second == Step.Connected }, b.cuts.count { it.second == Step.Connected })
+            // Never a connection that's up, or a try that has reached the server.
+            assertTrue("seed $seed ${b.earlyCuts}", Step.Connected !in b.earlyCuts && Step.Reached !in b.earlyCuts)
             assertTrue("seed $seed ${b.tries.size} ${a.tries.size} $extra", b.tries.size <= a.tries.size + 4 * extra)
             worst = maxOf(worst, b.down - a.down); most = maxOf(most, b.tries.size - a.tries.size)
             add("reconnect commands", a.commands.size, b.commands.size)
@@ -533,6 +550,8 @@ class EarlyRetryTest {
             add("sessions refused", a.refused, b.refused)
             add("cut off after reaching the server", a.cuts.count { it.second == Step.Reached }, b.cuts.count { it.second == Step.Reached })
             add("early tries", 0, extra)
+            add("commands sent by EarlyRetry", a.earlyCuts.size, b.earlyCuts.size)
+            add("connected, then cut", a.cuts.count { it.second == Step.Connected }, b.cuts.count { it.second == Step.Connected })
             add("seconds down", a.down / 1000, b.down / 1000)
         }
         println("$SEEDS random sequences, API ${android.os.Build.VERSION.SDK_INT}: " + sum.entries.joinToString { "${it.key} ${it.value[0]} → ${it.value[1]}" } +
@@ -541,25 +560,39 @@ class EarlyRetryTest {
         assertTrue(sum.getValue("seconds down").let { it[1] < it[0] })
         assertTrue(sum.getValue("cut off after reaching the server").let { it[1] <= it[0] })
     }
+    /** Each event has its own time, fixed in advance: however long the service is busy, both runs
+     *  live through exactly the same one. */
     private fun World.random(r: Random) {
         var n = 100
+        var at = 0L
+        fun then(after: Long = 0, run: () -> Unit) = add(at + after, false, run)
         repeat(25) {
-            when (r.nextInt(14)) {
-                0, 1 -> join(ShadowNetwork.newInstance(++n), works = false)
-                2 -> { join(ShadowNetwork.newInstance(++n), works = true, valid = false); add(r.nextLong(100, 6_000), false) { report() } }
-                3 -> join(ShadowNetwork.newInstance(++n), works = true)
-                4, 5, 6, 7 -> if (net != null) signIn(r.nextLong(3_000))
-                8 -> { works = false; report() ; if (step == Step.Connected && running) lose() }
-                9 -> repeat(r.nextInt(1, 8)) { report(false); advance(r.nextLong(3_000)); report(true); advance(r.nextLong(20_000)) }
-                10 -> { serverUp = !serverUp; if (!serverUp && step == Step.Connected && running) lose() }
-                11 -> endRun(-110)
-                12 -> join(null, works = false)
-                13 -> { ShadowSystemClock.simulateDeepSleep(Duration.ofMillis(r.nextLong(4 * 3_600_000))); if (r.nextBoolean()) handshake = r.nextLong(100, 6_000) }
+            val kind = r.nextInt(14)
+            val next = ShadowNetwork.newInstance(++n)
+            when (kind) {
+                0, 1 -> then { join(next, works = false) }
+                2 -> { then { join(next, works = true, valid = false) }; then(r.nextLong(100, 6_000)) { if (net == next) report() } }
+                3 -> then { join(next, works = true) }
+                4, 5, 6, 7 -> { then { if (net != null) works = true }; then(r.nextLong(3_000)) { report() } }
+                8 -> then { works = false; report(); if (step == Step.Connected && running) lose() }
+                9 -> repeat(r.nextInt(1, 8)) {
+                    then { report(false) }; at += r.nextLong(3_000)
+                    then { report(true) }; at += r.nextLong(20_000)
+                }
+                10 -> then { serverUp = !serverUp; if (!serverUp && step == Step.Connected && running) lose() }
+                11 -> then { endRun(-110) }
+                12 -> then { join(null, works = false) }
+                13 -> {
+                    val slept = r.nextLong(4 * 3_600_000); val slow = if (r.nextBoolean()) r.nextLong(100, 6_000) else null
+                    then { ShadowSystemClock.simulateDeepSleep(Duration.ofMillis(slept)); slow?.let { handshake = it } }
+                }
             }
-            advance(if (r.nextInt(4) == 0) r.nextLong(400_000) else r.nextLong(40_000))
+            at += if (r.nextInt(4) == 0) r.nextLong(400_000) else r.nextLong(40_000)
         }
-        serverUp = true; handshake = 200
-        join(ShadowNetwork.newInstance(++n), works = true); advance(200_000)
+        val last = ShadowNetwork.newInstance(++n)
+        then { serverUp = true; handshake = 200; join(last, works = true) }
+        val end = now + at + 200_000
+        while (now < end) advance(end - now)
     }
 
     companion object {

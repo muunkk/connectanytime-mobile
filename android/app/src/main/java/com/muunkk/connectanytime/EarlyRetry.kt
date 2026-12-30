@@ -75,8 +75,8 @@ internal class EarlyRetry(private val vpn: Vpn) {
     fun rejoining() = forget()
     /** The VPN is back. */
     fun connected() { ended(); forget(); used = 0 }
-    /** Another network: its own reconnect is on its way. */
-    fun changed() = connected()
+    /** Another network, or a new run: a network change brings its own reconnect. */
+    fun changed() { connected(); last = null }
     /** OpenConnect's run is over. */
     fun ended() { phase = Phase.Idle; owedAt = null; owedTimer?.cancel(false); owedTimer = null }
 
