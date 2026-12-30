@@ -15,17 +15,18 @@
 #include <time.h>
 
 static double awake, slept, set_clock; /* seconds: running, asleep, and the user's changes */
+static double began; /* when this run did: days after the last one, unless a test says so */
 
 time_t time(time_t *out)
 {
-    time_t now = 1000000 + (time_t)(awake + slept + set_clock);
+    time_t now = 1000000 + (time_t)(began + awake + slept + set_clock);
     if (out) *out = now;
     return now;
 }
 
 int clock_gettime(clockid_t clock, struct timespec *now)
 {
-    double t = 5000 + awake + slept;
+    double t = 5000 + began + awake + slept;
 #ifdef CLOCK_BOOTTIME
     if (clock == CLOCK_MONOTONIC) t -= slept; /* Linux's stops while asleep */
 #endif
@@ -44,6 +45,7 @@ static double answer_at[2], dead_at[2], first_wake;
 static int probes[2], dead[2], held[2], probes_asleep[2], idle_loops;
 static int known_rtt;           /* ms, measured before the sleep; 0 = never */
 static int lose;                /* lose this many probes a channel after waking */
+static int connecting;          /* DTLS is, before the sleep; it's up when it answers */
 static int dies;                /* the connection is lost during the first sleep */
 static const char *address;     /* the connection's local address */
 static int measured;            /* the TLS round trip at the end */
@@ -72,6 +74,7 @@ int getsockname(int fd, struct sockaddr *restrict to, socklen_t *restrict len)
 static int listener = -1, taken;        /* and whether OpenConnect took the replacement */
 static struct openconnect_info *vpn;
 static double server_at;
+static int opened; /* replacements */
 static int accepted, handshakes, refuses, hangs_up /* once */, told;
 static SSL_CTX *server_ctx;
 static SSL *server;
@@ -179,6 +182,9 @@ int select(int count, fd_set *restrict r, fd_set *restrict w, fd_set *restrict e
     double timeout = tv->tv_sec * 1000.0 + tv->tv_usec / 1000.0;
     FD_ZERO(r); FD_ZERO(w); FD_ZERO(e);
 #endif
+    static SSL *last;
+    if (vpn && vpn->spare_ssl && vpn->spare_ssl != last) opened++;
+    last = vpn ? vpn->spare_ssl : NULL;
     idle_loops++;
     wait_for(timeout / 1000.0);
     return 0;
@@ -208,6 +214,7 @@ static int channel(struct openconnect_info *v, struct keepalive_info *ka, int i,
         answer_at[i] = 0;
         ka->last_rx = time(NULL);
         ka_answered(ka);
+        if (i) v->dtls_state = DTLS_CONNECTED;
     }
     if (ka_holding(ka)) held[i]++;
     switch (keepalive_action(ka, timeout)) {
@@ -296,6 +303,7 @@ static void listen_for_replacements(void)
     fcntl(listener, F_SETFL, O_NONBLOCK);
 }
 
+static double later = 200000;
 static void run(int dpd, double how_long)
 {
     static const struct vpn_proto proto = { .name = "test", .tcp_mainloop = tls, .udp_mainloop = dtls };
@@ -304,8 +312,9 @@ static void run(int dpd, double how_long)
     assert(v && !pipe(fds));
     vpn = v;
     v->proto = &proto;
-    v->dtls_state = DTLS_CONNECTED;
+    v->dtls_state = connecting ? DTLS_CONNECTING : DTLS_CONNECTED;
     assert(!openconnect_setup_tun_fd(v, fds[0]) && openconnect_setup_cmd_pipe(v) >= 0);
+    began += awake + slept + later;
     awake = slept = set_clock = first_wake = 0;
     memset(answer_at, 0, sizeof answer_at);
     memset(dead_at, 0, sizeof dead_at);
@@ -317,7 +326,7 @@ static void run(int dpd, double how_long)
     v->ssl_times.last_rx = v->dtls_times.last_rx = time(NULL);
     v->ssl_times.rtt = v->dtls_times.rtt = known_rtt;
     if (address) v->ssl_fd = fds[0];
-    accepted = handshakes = taken = told = 0;
+    accepted = handshakes = taken = told = opened = 0;
     if (listener >= 0) {
         v->hostname = strdup("127.0.0.1");
         v->port = ntohs(server_addr.sin_port);
@@ -349,7 +358,7 @@ static void script(int tls_alive, int dtls_alive, double answer, const double *s
     nap_at = 1.5;
     apart = gap;
     change = 0;
-    known_rtt = lose = dies = refuses = hangs_up = 0;
+    known_rtt = lose = dies = connecting = refuses = hangs_up = 0;
     server_at = 0;
     address = NULL;
 }
@@ -489,22 +498,29 @@ int main(void)
     signal(SIGPIPE, SIG_IGN);
     listen_for_replacements();
     nap[0] = 60;
-    for (int limit = 0; limit < 2; limit++) {
-        /* Dead: given up once it's up, with the time to answer known or not, and used. */
-        script(0, 0, 0, nap, 0);
-        known_rtt = limit ? 0 : 40;
-        server_at = 0.08;
-        run(5, 20);
-        assert(dead[0] == 1 && dead_at[0] - first_wake >= 0.08 && dead_at[0] - first_wake < 0.25);
-        assert(accepted == 1 && taken && !told && held[0]);
-        /* Alive: kept, and the replacement is closed having said nothing. */
-        script(1, 1, 0.04, nap, 0);
-        known_rtt = limit ? 0 : 40;
-        server_at = 0.08;
-        run(5, 20);
-        assert(!dead[0] && !dead[1] && !handshakes && !told);
-    }
-    puts("ok   a dead connection is given up once its replacement is up; a live one is kept");
+    /* Dead: once a round trip and 0.1 s pass, one is opened, and used as soon as it's up. */
+    script(0, 0, 0, nap, 0);
+    known_rtt = 40;
+    server_at = 0.3;
+    run(5, 20);
+    assert(dead[0] == 1 && dead_at[0] - first_wake >= 0.3 && dead_at[0] - first_wake < 0.4);
+    assert(accepted == 1 && taken && !told && held[0]);
+    script(0, 0, 0, nap, 0);
+    known_rtt = 40;
+    run(5, 20);
+    assert(dead[0] == 1 && dead_at[0] - first_wake >= 0.14 && dead_at[0] - first_wake < 0.25 && taken);
+    /* Alive: the answer comes first, so none is opened. */
+    script(1, 1, 0.04, nap, 0);
+    known_rtt = 40;
+    run(5, 20);
+    assert(!dead[0] && !dead[1] && !accepted && !opened);
+    /* A slow answer: kept, and the replacement is closed having said nothing. */
+    script(1, 1, 0.25, nap, 0);
+    known_rtt = 40;
+    server_at = 0.3;
+    run(5, 20);
+    assert(!dead[0] && !dead[1] && opened == 1 && !handshakes && !told);
+    puts("ok   a dead connection's replacement is used once it's up; a live one needs none");
 
     /* It isn't up, so giving up sooner would gain nothing: a slow answer still counts. */
     script(1, 0, 1.5, nap, 0);
@@ -522,9 +538,14 @@ int main(void)
     /* DTLS answers: it carries the packets, so TLS gets its full time. */
     script(0, 1, 0.04, nap, 0);
     known_rtt = 40;
-    server_at = 0.08;
     run(5, 20);
-    assert(!dead[1] && dead[0] == 1 && dead_at[0] - first_wake > 2.9 && taken);
+    assert(!dead[1] && dead[0] == 1 && dead_at[0] - first_wake > 2.9 && !opened);
+    /* But one that opens only now says nothing about the old connection. */
+    script(0, 1, 0.04, nap, 0);
+    known_rtt = 40;
+    connecting = 1;
+    run(5, 20);
+    assert(dead[0] == 1 && dead_at[0] - first_wake < 0.25 && taken);
     puts("ok   no hurry while DTLS answers");
 
     /* It fails: back to the time to answer, and a fresh connection then. */
@@ -543,5 +564,36 @@ int main(void)
     assert(dead[0] == 1);
     assert(!taken && accepted == 2);
     puts("ok   a replacement that fails doesn't stand in the way of another");
+
+    /* The device sleeps again with one open: that may be as dead by then, so it's dropped. */
+    static const double twice[] = { 60, 60, 0 };
+    script(0, 0, 0, twice, 0.3);
+    known_rtt = 40;
+    server_at = 0.35; /* so its handshake is under way */
+    run(5, 20);
+    assert(opened == 1 && dead[0] == 1 && dead_at[0] - first_wake < 0.4 && !taken && accepted == 2);
+    puts("ok   a replacement that slept isn't used");
+
+    /* Servers can block an address that leaves connections unfinished: at most three are
+     * left unused, however many naps and sessions, and none after that for a day. Ones that
+     * are used don't count. Without one, the time to answer applies as before. */
+    static const struct { double hours; int unused, opens; } steps[] = {
+        { 100, 0, 1 }, { 0.01, 0, 1 }, { 0.01, 0, 1 }, { 0.01, 0, 1 }, { 0.01, 0, 1 },
+        { 0.01, 1, 1 }, { 12, 1, 1 }, { 0.01, 0, 1 }, { 20, 1, 1 },
+        { 0.01, 1, 0 }, { 0.01, 0, 0 }, { 12, 1, 0 }, { 11.5, 0, 0 },
+        { 2, 0, 1 }, { 0.01, 1, 1 }, { 0.01, 1, 1 }, { 0.01, 1, 1 }, { 0.01, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+        later = steps[i].hours * 3600;
+        script(steps[i].unused, steps[i].unused, 0.25, nap, 0);
+        known_rtt = 40;
+        server_at = steps[i].unused ? 0.3 : 0;
+        run(5, 20);
+        assert(opened == steps[i].opens && dead[0] == !steps[i].unused);
+        assert(taken == (steps[i].opens && !steps[i].unused));
+        if (!steps[i].unused && !steps[i].opens)
+            assert(dead_at[0] - first_wake > 0.4 && dead_at[0] - first_wake < 0.5);
+    }
+    puts("ok   at most three replacements are left unused, then none for a day");
     return 0;
 }

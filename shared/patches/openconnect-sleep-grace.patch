@@ -35,14 +35,16 @@
  #include <string.h>
 +#include <time.h>
  
-@@ -157,2 +158,130 @@
- 
+@@ -155,2 +156,138 @@
+ 	return 0;
++}
++
 +/* After the device slept, how long (in ms) the peer has to answer a probe before it
 + * counts as dead: two round trips and time for a radio to wake or a packet to be resent. */
 +#define KA_CHECK_EXTRA 400
 +#define KA_CHECK_MAX 3000
-+/* ...and once its replacement is ready, for a server that is slow to answer. */
-+#define KA_SPARE_EXTRA 100
++/* ...and how much longer than a round trip before its replacement is opened. */
++#define KA_SPARE_AFTER 100
 +
 +/* Milliseconds on a clock that keeps counting while the device sleeps, unlike the
 + * one poll timeouts use, and that setting the time doesn't move, unlike time(). */
@@ -130,61 +132,78 @@
 +	ka->asked = 0;
 +}
 +
-+/* Race a replacement (see spare_https_open()) against the connection being checked. A live
-+ * peer answers a probe in one round trip and a new TLS connection takes at least two, so
-+ * once that is up, silence means dead, and asking first cost next to no time. Returns
-+ * whether that ended the check. */
++/* If a round trip and a bit pass without an answer, race a replacement (see
++ * spare_https_open()) against the connection being checked. A new TLS connection takes two
++ * more, so once that is up, silence means dead. Returns whether the check changed. */
 +static int check_spare(struct openconnect_info *vpninfo, int *timeout)
 +{
 +	struct keepalive_info *ssl = &vpninfo->ssl_times, *dtls = &vpninfo->dtls_times;
 +	int64_t left;
 +	int ret;
 +
-+	if (!vpninfo->spare_ssl)
++	if (!vpninfo->spare_ssl && !vpninfo->spare_at)
 +		return 0;
-+	if (ssl->check_rx != ssl->last_rx) {
++	if (!ssl->check_until || ssl->check_rx != ssl->last_rx) {
 +		spare_https_close(vpninfo);
 +		return 0;
 +	}
-+	ret = spare_https_step(vpninfo);
-+	if (ret < 0) {
++	/* If DTLS answered, it carries the packets and there's no hurry. */
++	ret = vpninfo->dtls_state >= DTLS_CONNECTED && dtls->check_until &&
++		dtls->check_rx != dtls->last_rx;
++	if (!vpninfo->spare_ssl) {
++		if (ret)
++			return 0;
++		left = vpninfo->spare_at - ka_clock();
++		if (left > 0) {
++			*timeout = MIN(*timeout, left);
++			return 0;
++		}
++		vpninfo->spare_at = 0;
++		if (spare_https_open(vpninfo)) {
++			ssl->check_until = MIN(ssl->check_until, vpninfo->spare_failed_until);
++			return 1;
++		}
++	}
++	left = spare_https_step(vpninfo);
++	if (left < 0) {
 +		ssl->check_until = MIN(ssl->check_until, vpninfo->spare_failed_until);
 +		return 1;
 +	}
-+	/* If DTLS answered, it carries the packets and there's no hurry. */
-+	if (!ret || (vpninfo->dtls_state >= DTLS_CONNECTED && dtls->check_rx != dtls->last_rx))
++	if (!left || ret)
 +		return 0;
-+	if (!vpninfo->spare_up)
-+		vpninfo->spare_up = ka_clock();
-+	left = vpninfo->spare_up + KA_SPARE_EXTRA - ka_clock();
-+	if (left > 0) {
-+		*timeout = MIN(*timeout, left);
-+		return 0;
-+	}
 +	ssl->check_until = dtls->check_until = ka_clock();
 +	return 1;
-+}
-+
- /* Return value:
-@@ -171,2 +300,3 @@
+ }
+@@ -171,2 +308,3 @@
  	int tun_r = 1, udp_r = 1, tcp_r = 1;
 +	int64_t wait_until = 0;
  #ifdef HAVE_VHOST
-@@ -194,2 +324,25 @@
- 
+@@ -193,2 +331,35 @@
+ #endif
++
 +		/* The poll ended long after it should have: the device was asleep. */
 +		if (wait_until && ka_clock() > wait_until + 1000) {
 +			int rtt = MAX(vpninfo->ssl_times.rtt, vpninfo->dtls_times.rtt);
 +
++			/* A replacement that slept too may be as dead, and nothing would tell. */
++			if (vpninfo->spare_ssl) {
++				spare_https_close(vpninfo);
++				vpninfo->ssl_times.check_until = MIN(vpninfo->ssl_times.check_until,
++								     vpninfo->spare_failed_until);
++			}
 +			if (address_gone(vpninfo->ssl_fd)) {
 +				vpninfo->ssl_times.check_until = vpninfo->dtls_times.check_until = 0;
 +			} else {
 +				int started = ka_resume(&vpninfo->ssl_times, rtt, 0);
 +
-+				ka_resume(&vpninfo->dtls_times, rtt, 1);
++				if (vpninfo->dtls_state >= DTLS_CONNECTED)
++					ka_resume(&vpninfo->dtls_times, rtt, 1);
++				else
++					vpninfo->dtls_times.check_until = 0; /* nothing to ask */
 +				/* Giving up before the replacement is up would gain nothing. */
-+				if (started && ka_holding(&vpninfo->ssl_times) &&
-+				    !spare_https_open(vpninfo)) {
++				if (started && rtt && ka_holding(&vpninfo->ssl_times) &&
++				    spare_https_allowed(vpninfo)) {
++					vpninfo->spare_at = ka_clock() + rtt + KA_SPARE_AFTER;
 +					vpninfo->spare_failed_until = vpninfo->ssl_times.check_until;
 +					vpninfo->ssl_times.check_until = ka_clock() + KA_CHECK_MAX;
 +				}
@@ -194,32 +213,31 @@
 +					     _("Checking the connection after sleep\n"));
 +		}
 +		wait_until = 0;
-+
- 		/* If tun is not up, loop more often to detect
-@@ -226,2 +379,3 @@
+ 
+@@ -226,2 +397,3 @@
  		did_work += ret;
 +		did_work += check_spare(vpninfo, &timeout);
  
-@@ -287,2 +441,3 @@
+@@ -287,2 +459,3 @@
  				openconnect_close_https(vpninfo, 0);
 +				spare_https_close(vpninfo);
  				if (vpninfo->dtls_state > DTLS_DISABLED) {
-@@ -307,2 +462,3 @@
+@@ -307,2 +480,3 @@
  			     _("No work to do; sleeping for %d ms...\n"), timeout);
 +		wait_until = ka_clock() + timeout;
  
-@@ -347,2 +503,4 @@
+@@ -347,2 +521,4 @@
  				update_epoll_fd(vpninfo, ssl);
 +				if (vpninfo->spare_ssl)
 +					update_epoll_fd(vpninfo, spare);
  				update_epoll_fd(vpninfo, cmd);
-@@ -446,3 +604,4 @@
+@@ -446,3 +622,4 @@
  	if (ka->dpd &&
 -	    ka_check_deadline(timeout, now, ka->last_rx + (2 * ka->dpd)))
 +	    ka_check_deadline(timeout, now, ka->last_rx + (2 * ka->dpd)) &&
 +	    !ka_checking(ka, timeout))
  		return KA_DPD_DEAD;
-@@ -467,6 +626,13 @@
+@@ -467,6 +644,14 @@
  		time_t overdue = ka->last_rx + (2 * ka->dpd);
 +		int checking = ka_checking(ka, timeout);
  
@@ -228,13 +246,14 @@
 +		if (!checking && (now > overdue || (ka->check_final && ka->check_until &&
 +						    ka->check_rx == ka->last_rx))) {
 +			ka->asked = 0; /* a late answer would seem a long round trip */
++			ka->check_until = 0; /* and a new connection isn't an answer */
  			return KA_DPD_DEAD;
 +		}
 +		/* Slept during this silence: don't let the next probe put that off. */
 +		if (ka->check_until && ka->check_rx == ka->last_rx)
 +			ka_check_deadline(timeout, now, overdue + 1);
  
-@@ -477,2 +643,11 @@
+@@ -477,2 +662,11 @@
  
 +		/* A lost probe mustn't use up the time to answer after a sleep. */
 +		if (checking && now >= ka->last_rx + ka->dpd) {
@@ -246,7 +265,7 @@
 +		}
 +
  		/* We haven't seen a packet from this host for $DPD seconds.
-@@ -480,2 +655,4 @@
+@@ -480,2 +674,4 @@
  		if (ka_check_deadline(timeout, now, due)) {
 +			ka->probed = ka_clock();
 +			ka->asked = ka->last_dpd > ka->last_rx ? 0 : ka->probed;
@@ -276,16 +295,17 @@
 @@ -753,2 +762,5 @@
  	int ssl_fd;
 +	int spare_fd;	/* only while spare_ssl is set */
++	int64_t spare_at;	/* when to open it, or 0 */
 +	int64_t spare_failed_until;	/* the check's end without it */
-+	int64_t spare_up;	/* when its handshake was done, or 0 */
  	int dtls_fd;
-@@ -1482,2 +1494,5 @@
+@@ -1482,2 +1494,6 @@
  int openconnect_open_https(struct openconnect_info *vpninfo);
++int spare_https_allowed(struct openconnect_info *vpninfo);
 +int spare_https_open(struct openconnect_info *vpninfo);
 +int spare_https_step(struct openconnect_info *vpninfo);
 +void spare_https_close(struct openconnect_info *vpninfo);
  void openconnect_close_https(struct openconnect_info *vpninfo, int final);
-@@ -1525,2 +1540,6 @@
+@@ -1525,2 +1541,6 @@
  int keepalive_action(struct keepalive_info *ka, int *timeout);
 +int64_t ka_clock(void);
 +int address_gone(int fd);
@@ -300,11 +320,8 @@
 +#include <netinet/tcp.h>
 +#endif
  
-@@ -1861,4 +1864,83 @@
- 		}
-+	}
-+
-+	return 0;
+@@ -1864,6 +1867,110 @@
+ 	return 0;
 +}
 +
 +static void forget_peer_cert(struct openconnect_info *vpninfo)
@@ -315,10 +332,35 @@
 +	vpninfo->peer_cert_hash = NULL;
 +}
 +
++/* Cisco's servers can block an address that keeps starting connections it doesn't complete:
++ * at the strictest setting, after five, each within 24 hours of the last. Whether a TLS
++ * handshake counts isn't documented, so leave at most three unused, and then none until
++ * well over 24 hours have passed without one. For all sessions, as the server sees it. */
++#define SPARE_UNUSED_MAX 3
++#define SPARE_UNUSED_RESET (25 * 3600 * 1000LL)
++static int spare_unused;
++static int64_t spare_unused_at;
++
++static void count_unused_spare(void)
++{
++	spare_unused_at = ka_clock();
++	spare_unused++;
++}
++
++int spare_https_allowed(struct openconnect_info *vpninfo)
++{
++	if (spare_unused && ka_clock() - spare_unused_at > SPARE_UNUSED_RESET)
++		spare_unused = 0;
++	return spare_unused < SPARE_UNUSED_MAX && !vpninfo->spare_ssl && vpninfo->https_ctx &&
++		vpninfo->peer_addr && !vpninfo->proxy;
+ }
+ 
 +void spare_https_close(struct openconnect_info *vpninfo)
 +{
++	vpninfo->spare_at = 0;
 +	if (!vpninfo->spare_ssl)
 +		return;
++	count_unused_spare();
 +	SSL_free(vpninfo->spare_ssl);
 +	vpninfo->spare_ssl = NULL;
 +	unmonitor_fd(vpninfo, spare);
@@ -332,7 +374,7 @@
 +{
 +	int one = 1, fd;
 +
-+	if (vpninfo->spare_ssl || !vpninfo->https_ctx || !vpninfo->peer_addr || vpninfo->proxy)
++	if (!spare_https_allowed(vpninfo))
 +		return -EINVAL;
 +	fd = socket(vpninfo->peer_addr->sa_family, SOCK_STREAM, IPPROTO_TCP);
 +	if (fd < 0)
@@ -346,7 +388,7 @@
 +	    !(vpninfo->spare_ssl = SSL_new(vpninfo->https_ctx))) {
 +		closesocket(fd);
 +		return -EIO;
- 	}
++	}
 +	SSL_set_fd(vpninfo->spare_ssl, fd);
 +	if (vpninfo->sni)
 +		SSL_set_tlsext_host_name(vpninfo->spare_ssl, vpninfo->sni);
@@ -355,12 +397,11 @@
 +	SSL_set_verify(vpninfo->spare_ssl, SSL_VERIFY_PEER, NULL);
 +	forget_peer_cert(vpninfo);
 +	vpninfo->spare_fd = fd;
-+	vpninfo->spare_up = 0;
 +	monitor_fd_new(vpninfo, spare);
 +	monitor_write_fd(vpninfo, spare);
 +	return 0;
 +}
- 
++
 +/* Returns 1 when its handshake is done, 0 while it isn't, and closes it if that fails. */
 +int spare_https_step(struct openconnect_info *vpninfo)
 +{
@@ -383,12 +424,14 @@
 +		spare_https_close(vpninfo);
 +		return -EIO;
 +	}
- 	return 0;
-@@ -1868,2 +1950,3 @@
++	return 0;
++}
++
+ int openconnect_open_https(struct openconnect_info *vpninfo)
  {
 +	int spare = 0;
  	SSL *https_ssl;
-@@ -1876,8 +1959,15 @@
+@@ -1876,8 +1983,15 @@
  
 -	if (vpninfo->peer_cert) {
 -		X509_free(vpninfo->peer_cert);
@@ -409,18 +452,19 @@
 + fresh:
 +	forget_peer_cert(vpninfo);
  	free(vpninfo->cstp_cipher);
-@@ -2022,2 +2112,3 @@
+@@ -2022,2 +2136,3 @@
  
 + negotiate:
  	vpn_progress(vpninfo, PRG_INFO, _("SSL negotiation with %s\n"),
-@@ -2042,2 +2133,6 @@
+@@ -2042,2 +2157,7 @@
  			closesocket(ssl_sock);
 +			if (spare) {
 +				spare = 0;
++				count_unused_spare();
 +				goto fresh;
 +			}
  			return -EINVAL;
-@@ -2093,2 +2188,3 @@
+@@ -2093,2 +2213,3 @@
  	if (final) {
 +		spare_https_close(vpninfo);
  		if (vpninfo->https_ctx) {
