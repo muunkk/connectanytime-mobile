@@ -34,9 +34,10 @@ Sister project: [ConnectAnytime for macOS](https://github.com/muunkk/connectanyt
   than bypassing the VPN. If the server gives the phone a new VPN address when it
   reconnects, the tunnel switches to it instead of disconnecting.
 - **Checks before reconnecting after sleep.** The server asks for a sign of life every 5 s,
-  so any sleep over about 10 s used to force a reconnect. Now the VPN asks the server first and
-  reconnects only if nothing comes back soon: two round trips plus 0.4 s,
-  at most 3 s.
+  so any sleep over about 10 s used to force a reconnect. Now the VPN asks the server first and,
+  while it waits, opens a replacement connection up to the TLS handshake. If the server
+  answers, the replacement is closed unused; if not, the VPN moves to it, about as fast as
+  if it hadn't asked.
 - **Session** in the app, while connected, shows how long it has been since your Duo
   login (rejoins and reconnects don't reset it) and the latest the server ends it (72 h;
   it can end after 3 h with no traffic). Tap the time to switch to the time left.

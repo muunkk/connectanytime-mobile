@@ -5,6 +5,13 @@
 #include "openconnect-internal.h"
 #include <assert.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <time.h>
 
 static double awake, slept, set_clock; /* seconds: running, asleep, and the user's changes */
@@ -41,16 +48,84 @@ static int dies;                /* the connection is lost during the first sleep
 static const char *address;     /* the connection's local address */
 static int measured;            /* the TLS round trip at the end */
 
+#ifdef __linux__
+#include <sys/syscall.h>
+static int real_getsockname(int fd, struct sockaddr *to, socklen_t *len)
+{
+    return syscall(SYS_getsockname, fd, to, len);
+}
+#else
+extern int real_getsockname(int, struct sockaddr *, socklen_t *) __asm("___getsockname");
+#endif
+
 int getsockname(int fd, struct sockaddr *restrict to, socklen_t *restrict len)
 {
     struct sockaddr_in in = { .sin_family = AF_INET, .sin_port = 443 };
-    assert(address && inet_pton(AF_INET, address, &in.sin_addr) == 1 && *len >= sizeof in);
+    if (!address) return real_getsockname(fd, to, len);
+    assert(inet_pton(AF_INET, address, &in.sin_addr) == 1 && *len >= sizeof in);
     memcpy(to, &in, *len = sizeof in);
     return 0;
 }
 
+/* The server a replacement connection is opened to, real but for its timing: it says
+ * nothing until `server_at` awake seconds after the first wake, or ever if negative. */
+static int listener = -1, taken;        /* and whether OpenConnect took the replacement */
+static struct openconnect_info *vpn;
+static double server_at;
+static int accepted, handshakes, refuses, hangs_up /* once */, told;
+static SSL_CTX *server_ctx;
+static SSL *server;
+static struct sockaddr_in server_addr;
+
+static void serve(void)
+{
+    char data[256];
+    if (listener < 0 || server_at < 0 || !first_wake || awake < first_wake + server_at) return;
+    int fd = accept(listener, NULL, NULL);
+    if (fd >= 0) {
+        accepted++;
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        if (refuses || hangs_up) {
+            hangs_up = 0;
+            close(fd);
+            return;
+        }
+        if (server) SSL_free(server);
+        server = SSL_new(server_ctx);
+        SSL_set_fd(server, fd);
+        BIO_set_close(SSL_get_rbio(server), BIO_CLOSE);
+    }
+    if (!server) return;
+    ERR_clear_error();
+    if (!SSL_is_init_finished(server)) {
+        if (SSL_accept(server) == 1) handshakes++;
+    } else if (SSL_read(server, data, sizeof data) > 0) {
+        told++; /* the server was sent something, so it could tell whose this is */
+    }
+    ERR_clear_error();
+}
+
+static void *serve_now(void *stop)
+{
+    while (!*(volatile int *)stop) {
+        serve();
+        usleep(1000);
+    }
+    return NULL;
+}
+
 static void wait_for(double timeout)
 {
+    /* While the replacement's handshake is under way, let both ends have their turns. */
+    int opening = vpn && vpn->spare_ssl && server_at >= 0 && !handshakes;
+    if (opening && awake >= first_wake + server_at) {
+        serve();
+        usleep(500);
+        awake += 0.0001;
+        return;
+    }
+    if (opening && awake + timeout > first_wake + server_at)
+        timeout = first_wake + server_at - awake;
     double until = awake + timeout, wake = until;
     for (int i = 0; i < 2; i++)
         if (answer_at[i] && answer_at[i] < wake) wake = answer_at[i];
@@ -83,6 +158,23 @@ int select(int count, fd_set *restrict r, fd_set *restrict w, fd_set *restrict e
 #endif
 {
 #ifndef HAVE_EPOLL
+    if (!tv) { /* opening a connection, not waiting in the main loop */
+        struct pollfd fds[FD_SETSIZE];
+        int n = 0, ready = 0;
+        for (int fd = 0; fd < count; fd++) {
+            short want = (r && FD_ISSET(fd, r) ? POLLIN : 0) | (w && FD_ISSET(fd, w) ? POLLOUT : 0);
+            if (want) fds[n++] = (struct pollfd){ fd, want, 0 };
+        }
+        poll(fds, n, -1);
+        if (r) FD_ZERO(r);
+        if (w) FD_ZERO(w);
+        for (int i = 0; i < n; i++) {
+            if (!fds[i].revents) continue;
+            FD_SET(fds[i].fd, fds[i].events & POLLIN ? r : w);
+            ready++;
+        }
+        return ready;
+    }
     if (!w) return 0; /* OpenConnect looking for a command, not waiting */
     double timeout = tv->tv_sec * 1000.0 + tv->tv_usec / 1000.0;
     FD_ZERO(r); FD_ZERO(w); FD_ZERO(e);
@@ -90,6 +182,23 @@ int select(int count, fd_set *restrict r, fd_set *restrict w, fd_set *restrict e
     idle_loops++;
     wait_for(timeout / 1000.0);
     return 0;
+}
+
+/* What OpenConnect's reconnect does first. */
+static void take_replacement(struct openconnect_info *v)
+{
+    pthread_t thread;
+    int stop = 0, before = accepted;
+    SSL *spare = v->spare_ssl;
+    double was = server_at;
+    refuses = server_at = 0;
+    assert(!pthread_create(&thread, NULL, serve_now, &stop));
+    assert(!openconnect_open_https(v) && v->https_ssl && !v->spare_ssl);
+    stop = 1;
+    pthread_join(thread, NULL);
+    server_at = was;
+    taken = spare && v->https_ssl == spare && accepted == before + (before == 0);
+    openconnect_close_https(v, 0);
 }
 
 static double stop_at;
@@ -109,6 +218,7 @@ static int channel(struct openconnect_info *v, struct keepalive_info *ka, int i,
         return 1;
     case KA_DPD_DEAD:
         if (!dead[i]++) dead_at[i] = awake;
+        if (!i && listener >= 0) take_replacement(v);
         ka->last_rx = time(NULL); /* a new connection */
         alive[i] = 1;
         return 1;
@@ -126,13 +236,73 @@ static int dtls(struct openconnect_info *v, int *timeout, int readable)
     return channel(v, &v->dtls_times, 1, timeout);
 }
 static void quiet(void *ctx, int level, const char *fmt, ...) {}
+static int trust(void *ctx, const char *reason) { return 0; }
+
+/* Replacements the server never got to see hold a TLS greeting at most. */
+static void said_nothing(void)
+{
+    unsigned char data[4096];
+    int fd;
+    while (listener >= 0 && (fd = accept(listener, NULL, NULL)) >= 0) {
+        ssize_t got = recv(fd, data, sizeof data, MSG_DONTWAIT);
+        assert(got <= 0 || (data[0] == 22 && got < 3000));
+        close(fd);
+    }
+}
+
+/* The connection from before the sleep, which leaves OpenConnect its TLS settings. */
+static void first_https(struct openconnect_info *v)
+{
+    pthread_t thread;
+    int stop = 0;
+    double was = server_at;
+    int no = refuses, once = hangs_up;
+    refuses = hangs_up = 0;
+    server_at = 0;
+    first_wake = 1;
+    awake = 1;
+    assert(!pthread_create(&thread, NULL, serve_now, &stop));
+    assert(!openconnect_open_https(v));
+    stop = 1;
+    pthread_join(thread, NULL);
+    openconnect_close_https(v, 0);
+    SSL_free(server);
+    server = NULL;
+    server_at = was;
+    refuses = no;
+    hangs_up = once;
+    first_wake = awake = 0;
+}
+
+static void listen_for_replacements(void)
+{
+    socklen_t len = sizeof server_addr;
+    EVP_PKEY *key = EVP_RSA_gen(2048);
+    X509 *cert = X509_new();
+    X509_gmtime_adj(X509_getm_notBefore(cert), -60);
+    X509_gmtime_adj(X509_getm_notAfter(cert), 86400 * 365);
+    X509_set_pubkey(cert, key);
+    assert(X509_sign(cert, key, EVP_sha256()));
+    server_ctx = SSL_CTX_new(TLS_server_method());
+    assert(SSL_CTX_use_certificate(server_ctx, cert) == 1 && SSL_CTX_use_PrivateKey(server_ctx, key) == 1);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    listener = socket(AF_INET, SOCK_STREAM, 0);
+    assert(!bind(listener, (void *)&server_addr, sizeof server_addr) && !listen(listener, 8));
+    address = NULL;
+    assert(!real_getsockname(listener, (void *)&server_addr, &len));
+    fcntl(listener, F_SETFL, O_NONBLOCK);
+}
 
 static void run(int dpd, double how_long)
 {
     static const struct vpn_proto proto = { .name = "test", .tcp_mainloop = tls, .udp_mainloop = dtls };
-    struct openconnect_info *v = openconnect_vpninfo_new(NULL, NULL, NULL, NULL, quiet, NULL);
+    struct openconnect_info *v = openconnect_vpninfo_new(NULL, trust, NULL, NULL, quiet, NULL);
     int fds[2];
     assert(v && !pipe(fds));
+    vpn = v;
     v->proto = &proto;
     v->dtls_state = DTLS_CONNECTED;
     assert(!openconnect_setup_tun_fd(v, fds[0]) && openconnect_setup_cmd_pipe(v) >= 0);
@@ -147,11 +317,24 @@ static void run(int dpd, double how_long)
     v->ssl_times.last_rx = v->dtls_times.last_rx = time(NULL);
     v->ssl_times.rtt = v->dtls_times.rtt = known_rtt;
     if (address) v->ssl_fd = fds[0];
+    accepted = handshakes = taken = told = 0;
+    if (listener >= 0) {
+        v->hostname = strdup("127.0.0.1");
+        v->port = ntohs(server_addr.sin_port);
+        v->peer_addr = malloc(v->peer_addrlen = sizeof server_addr);
+        memcpy(v->peer_addr, &server_addr, sizeof server_addr);
+        assert(!openconnect_init_ssl());
+        first_https(v);
+        accepted = handshakes = 0;
+    }
     stop_at = how_long;
     openconnect_mainloop(v, 60, 10);
     measured = v->ssl_times.rtt;
+    assert(!v->spare_ssl); /* never left open */
     v->ssl_fd = -1;
+    vpn = NULL;
     openconnect_vpninfo_free(v);
+    said_nothing();
     close(fds[0]);
     close(fds[1]);
     assert(idle_loops < 2000);
@@ -166,7 +349,8 @@ static void script(int tls_alive, int dtls_alive, double answer, const double *s
     nap_at = 1.5;
     apart = gap;
     change = 0;
-    known_rtt = lose = dies = 0;
+    known_rtt = lose = dies = refuses = hangs_up = 0;
+    server_at = 0;
     address = NULL;
 }
 
@@ -300,5 +484,64 @@ int main(void)
     run(0, 60);
     assert(!probes[0] && !probes[1] && !dead[0] && !dead[1]);
     puts("ok   dead-peer detection stays off if the server turned it off");
+
+    /* From here on, a replacement can be opened while the connection is checked. */
+    signal(SIGPIPE, SIG_IGN);
+    listen_for_replacements();
+    nap[0] = 60;
+    for (int limit = 0; limit < 2; limit++) {
+        /* Dead: given up once it's up, with the time to answer known or not, and used. */
+        script(0, 0, 0, nap, 0);
+        known_rtt = limit ? 0 : 40;
+        server_at = 0.08;
+        run(5, 20);
+        assert(dead[0] == 1 && dead_at[0] - first_wake >= 0.08 && dead_at[0] - first_wake < 0.25);
+        assert(accepted == 1 && taken && !told && held[0]);
+        /* Alive: kept, and the replacement is closed having said nothing. */
+        script(1, 1, 0.04, nap, 0);
+        known_rtt = limit ? 0 : 40;
+        server_at = 0.08;
+        run(5, 20);
+        assert(!dead[0] && !dead[1] && !handshakes && !told);
+    }
+    puts("ok   a dead connection is given up once its replacement is up; a live one is kept");
+
+    /* It isn't up, so giving up sooner would gain nothing: a slow answer still counts. */
+    script(1, 0, 1.5, nap, 0);
+    known_rtt = 40;
+    server_at = -1;
+    run(5, 20);
+    assert(!dead[0]);
+    script(0, 0, 0, nap, 0);
+    known_rtt = 40;
+    server_at = -1;
+    run(5, 20);
+    assert(dead[0] == 1 && dead_at[0] - first_wake > 2.9 && dead_at[0] - first_wake < 3.02 && taken);
+    puts("ok   until it is up, a slow answer still counts, for up to 3 s");
+
+    /* DTLS answers: it carries the packets, so TLS gets its full time. */
+    script(0, 1, 0.04, nap, 0);
+    known_rtt = 40;
+    server_at = 0.08;
+    run(5, 20);
+    assert(!dead[1] && dead[0] == 1 && dead_at[0] - first_wake > 2.9 && taken);
+    puts("ok   no hurry while DTLS answers");
+
+    /* It fails: back to the time to answer, and a fresh connection then. */
+    script(0, 0, 0, nap, 0);
+    known_rtt = 40;
+    server_at = 0.01;
+    refuses = 1;
+    run(5, 2);
+    assert(dead[0] == 1 && dead_at[0] - first_wake > 0.4 && dead_at[0] - first_wake < 0.5 && !taken);
+    /* ...or the server closes it just before it's needed. */
+    script(0, 0, 0, nap, 0);
+    known_rtt = 40;
+    server_at = -1;
+    hangs_up = 1;
+    run(5, 20);
+    assert(dead[0] == 1);
+    assert(!taken && accepted == 2);
+    puts("ok   a replacement that fails doesn't stand in the way of another");
     return 0;
 }
