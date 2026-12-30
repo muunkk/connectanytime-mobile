@@ -1,5 +1,18 @@
 import Foundation
 
+/// The longest wait before the next try at rejoining the session on a new connection.
+enum RejoinWait {
+    static let longest = 60.0
+
+    /// `failingFor`: how long rejoins have been failing on this network; nil if the last one
+    /// got through and its connection then dropped, since each of those is a new tunnel on
+    /// the server. An eighth of that time, so the wait adds little to any outage and the
+    /// tries stay few: about 30 in the first 10 minutes, then one a minute.
+    static func limit(failingFor: Duration?) -> Double {
+        failingFor.map { min(max(5, $0 / .seconds(8)), longest) } ?? longest
+    }
+}
+
 /// A minute per attempt, 30 minutes for the outage. Both clocks pause during sleep.
 /// Only time with a network counts toward the outage, even if a timer tick is missed.
 struct ReconnectWindow {
