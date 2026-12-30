@@ -206,7 +206,9 @@ During an established session:
   connection; the local credential is still deleted.
 
 The full tunnel includes IPv4 and IPv6. When the server offers no IPv6 address,
-a dummy IPv6 address and default route consume IPv6 instead of letting it leak.
+a dummy IPv6 address and default route consume IPv6 instead of letting it leak,
+and OpenConnect refuses it at once so that apps don't wait for an answer
+(`../shared/patches/openconnect-refuse-ipv6.patch`).
 Server split includes/excludes are supported; API 29–32 computes the route
 complement because excludeRoute is available only from API 33. DNS, search
 domains and MTU come from the server.
