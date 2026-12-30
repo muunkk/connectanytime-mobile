@@ -5,6 +5,8 @@ import os
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let logger = Logger(subsystem: "com.muunkk.connectanytime", category: "tunnel")
     private let queue = DispatchQueue(label: "connectanytime.tunnel")
+    /// Where network changes arrive: a rejoin blocks `queue` (see cutStaleRejoin).
+    private let pathQueue = DispatchQueue(label: "connectanytime.path")
     private var session: OpaquePointer?
     /// Guards freeing `session` against stopTunnel cancelling it. stopTunnel can't
     /// use `queue`: that's blocked while logging in (waiting for Duo).
@@ -12,6 +14,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var _stopping = false
     /// The rejoin under way, so a timer can abort it if it hangs (under sessionLock).
     private var _resumeToken: UUID?
+    /// That rejoin has been told to give up, so its connection is no use even if it's made.
+    private var _resumeCut = false
+    /// When the latest network change arrived (under sessionLock; see watchNetwork).
+    private var _networkSeen: DispatchTime?
     /// Likewise the login under way (see connectWithDeadline), and whether it ran out of time.
     private var _loginToken: UUID?
     private var _loginTimedOut = false
@@ -39,7 +45,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// The next try at rejoining the session on a new connection (see rejoin).
     private var pendingRejoin: DispatchWorkItem?
     private var lastRejoin: ContinuousClock.Instant?
-    private var rejoinTries = 0
+    private var rejoinTries = 0 { didSet { if rejoinTries == 0 { rejoinsFailingSince = nil } } }
+    /// When rejoins on this network began to fail, with none getting through since.
+    private var rejoinsFailingSince: ContinuousClock.Instant?
     private var server = ""
     private var user = ""
     /// iOS's tunnel interface, kept across rejoins. -1 until the tunnel is up.
@@ -364,6 +372,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let self else { return timer.cancel() }
             let stuck = self.sessionLock.withLock {
                 guard self._resumeToken == token, let s = self.session else { return false }
+                self._resumeCut = true
                 ocb_detach(s) // fails the attempt, leaving the server's session open
                 return true
             }
@@ -374,10 +383,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         timer.resume()
         defer { timer.cancel() }
         let result = ocb_resume(s, saved.url, cookie, saved.dnsName, saved.ip, &err, err.count)
-        sessionLock.withLock { _resumeToken = nil }
-        if result == 0 { return (s, 0, false) }
+        // One that got through just as it was told to give up would end at once in ocb_run.
+        let cut = sessionLock.withLock {
+            defer { (_resumeToken, _resumeCut) = (nil, false) }
+            return _resumeCut
+        }
+        if result == 0, !cut { return (s, 0, false) }
         freeSession()
-        return (nil, result, true)
+        return (nil, result == 0 ? -1 : result, true)
     }
 
     /// Logs in on `s` (ocb_connect). Reaching the server has no timeout of its own, and a
@@ -552,7 +565,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func scheduleRejoin() {
         pendingRejoin?.cancel()
         if let lastRejoin, ContinuousClock.now - lastRejoin > .seconds(120) { rejoinTries = 0 }
-        let delay = rejoinTries == 0 ? 0 : min(5 * pow(2, Double(rejoinTries - 1)), 60)
+        // Nothing says when a network that was there all along starts working (a Wi-Fi sign-in
+        // page, a router starting up), so while rejoins fail on one, the waits grow with the
+        // outage rather than doubling. Offline, the network's return ends the wait.
+        let limit = lastNetwork == "offline" ? RejoinWait.longest
+            : RejoinWait.limit(failingFor: rejoinsFailingSince.map { ContinuousClock.now - $0 })
+        let delay = rejoinTries == 0 ? 0 : min(5 * pow(2, Double(rejoinTries - 1)), limit)
         rejoinTries += 1
         if delay > 0 { log("Trying to rejoin again in \(Int(delay)) s") }
         let work = DispatchWorkItem { [weak self] in self?.rejoin() }
@@ -586,9 +604,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 sessionStore.clear()
                 return end("The server has ended your VPN session. Tap Connect to log in again.")
             }
+            if rejoinsFailingSince == nil { rejoinsFailingSince = lastRejoin }
             return scheduleRejoin()
         }
         log("Rejoined the session")
+        rejoinsFailingSince = nil
         var cfg = ocb_config()
         let config = ocb_get_config(s, &cfg) == 0
             ? cfg.key.map { (key: String(cString: $0), settings: Self.networkSettings(cfg, server: server)) } : nil
@@ -612,50 +632,94 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func watchNetwork() {
         guard tunFD >= 0, pathMonitor == nil else { return }
         let monitor = NWPathMonitor(prohibitedInterfaceTypes: [.other, .loopback]) // skip our own tunnel
+        var latest: String?, cut: DispatchWorkItem? // only touched on pathQueue
         monitor.pathUpdateHandler = { [weak self] path in
-            guard let self, self.tunFD >= 0 else { return }
+            guard let self else { return }
             // The first interface is the one in use. Its name alone misses Wi-Fi → Wi-Fi
             // (both en0); the gateway differs.
             let network = path.status != .satisfied ? "offline"
                 : ([path.availableInterfaces.first?.name ?? ""] + path.gateways.map { "\($0)" }.sorted()).joined(separator: ",")
-            defer { self.lastNetwork = network }
-            guard let last = self.lastNetwork else {
-                // The first path may arrive after OpenConnect has already started retrying.
-                self.outage?.networkChanged(online: network != "offline")
-                return
+            let seen = DispatchTime.now()
+            if let latest, latest != network {
+                self.sessionLock.withLock { self._networkSeen = seen }
+                cut?.cancel()
+                cut = network == "offline" ? nil : self.cutStaleRejoin(at: seen + Self.settleTime)
             }
-            guard last != network else { return }
-            self.log(network == "offline" ? "Network lost" : "Network changed (\(Self.describe(path.availableInterfaces.first?.type)))")
-            self.reconnecting()
-            self.pendingReconnect?.cancel()
-            self.outage?.networkChanged(online: network != "offline")
-            guard network != "offline" else { return }
-            // Path updates come in bursts (interface, then gateways); reconnect once,
-            // after they settle. Each reconnect is a new tunnel on the server, so extra
-            // ones only add churn.
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.tunFD >= 0, !self.stopping, !self.givingUp else { return }
-                if let rejoin = self.pendingRejoin {
-                    rejoin.cancel()
-                    self.rejoinTries = 0
-                    self.log("Rejoining the session on the new network")
-                    self.rejoin()
-                } else if self.session != nil {
-                    self.log("Reconnecting with the existing session")
-                    self.kickReconnect()
+            latest = network
+            // `queue` may only get to this after a rejoin has ended.
+            self.queue.async { [weak self] in
+                guard let self, self.tunFD >= 0 else { return }
+                defer { self.lastNetwork = network }
+                guard let last = self.lastNetwork else {
+                    // The first path may arrive after OpenConnect has already started retrying.
+                    self.outage?.networkChanged(online: network != "offline")
+                    return
                 }
+                guard last != network else { return }
+                self.log(network == "offline" ? "Network lost" : "Network changed (\(Self.describe(path.availableInterfaces.first?.type)))")
+                self.reconnecting()
+                self.pendingReconnect?.cancel()
+                self.outage?.networkChanged(online: network != "offline")
+                guard network != "offline" else { return }
+                // Path updates come in bursts (interface, then gateways); reconnect once,
+                // after they settle. Each reconnect is a new tunnel on the server, so extra
+                // ones only add churn.
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.tunFD >= 0, !self.stopping, !self.givingUp else { return }
+                    // A newer change is waiting for `queue`, and will reconnect for both.
+                    guard self.sessionLock.withLock({ self._networkSeen == seen }) else { return }
+                    if let rejoin = self.pendingRejoin {
+                        rejoin.cancel()
+                        self.rejoinTries = 0
+                        self.log("Rejoining the session on the new network")
+                        self.rejoin()
+                    } else if self.session != nil {
+                        self.log("Reconnecting with the existing session")
+                        self.kickReconnect()
+                    }
+                }
+                self.pendingReconnect = work
+                // If a rejoin held `queue` up past that, now, ahead of that rejoin's own retry.
+                self.lastNetwork = network
+                let settled = seen + Self.settleTime
+                if settled <= .now() { work.perform() } else { self.queue.asyncAfter(deadline: settled, execute: work) }
             }
-            self.pendingReconnect = work
-            self.queue.asyncAfter(deadline: .now() + 2, execute: work)
         }
         pathMonitor = monitor
-        monitor.start(queue: queue)
+        monitor.start(queue: pathQueue)
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 10, repeating: 10)
         timer.setEventHandler { [weak self] in self?.checkReconnect() }
         timer.resume()
         watchdog = timer
+    }
+
+    /// How long a new network gets to settle before we reconnect on it.
+    private static let settleTime = 2.0
+
+    /// The network just changed. A rejoin already under way is on the old one, where it can
+    /// hang for its full 30 s, and until it returns `queue` can't start one on the new
+    /// network. So end it once the new one has settled, if it's still going; the reconnect
+    /// waiting on `queue` for the same moment then rejoins. The attempt frees its own client
+    /// before that starts, so there's only ever one. Nothing is lost: a rejoin only
+    /// presents a saved key, never a new one, and ocb_detach leaves the session open.
+    /// Nil if there's none under way: one that starts later is on the new network.
+    private func cutStaleRejoin(at deadline: DispatchTime) -> DispatchWorkItem? {
+        guard let token = sessionLock.withLock({ _resumeToken }) else { return nil }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let cut = self.sessionLock.withLock {
+                // Not after a stop: that has told it already, and may be logging out.
+                guard self._resumeToken == token, !self._stopping, let s = self.session else { return false }
+                self._resumeCut = true
+                ocb_detach(s)
+                return true
+            }
+            if cut { self.log("The network changed; giving up on this attempt") }
+        }
+        pathQueue.asyncAfter(deadline: deadline, execute: work)
+        return work
     }
 
     /// `attempt`: OpenConnect is starting a connection attempt, so the watchdog

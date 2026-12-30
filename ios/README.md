@@ -130,10 +130,19 @@ The unit tests cover logic that needs no VPN or Keychain, and run on the Simulat
 without the app or the libraries above.
 
 ```sh
+scripts/test-stale-rejoin.sh
+```
+
+This one runs on the Mac and needs only Xcode. It runs the extension's own
+`PacketTunnelProvider.swift` with stand-ins for iOS, the network and OpenConnect, and
+checks that a rejoin stuck on a network the phone has left is ended once the new one has
+settled, and how long the extension waits between tries.
+
+```sh
 scripts/test-strap-cookie.sh
 ```
 
-This one runs on the Mac, after `Vendor/build-deps.sh` (it uses the OpenConnect
+This one runs on the Mac too, after `Vendor/build-deps.sh` (it uses the OpenConnect
 download) and with Homebrew's `openssl@3`. It builds the patched OpenConnect for the Mac
 and checks for duplicate writes after a failed login request. It also checks that a
 saved session can be rejoined. `Vendor/tests/strap-cookie-test.c` tests
