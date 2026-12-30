@@ -41,6 +41,7 @@
     <string name="status_setup">Add your NetID and password below, then tap Connect.</string>
     <string name="status_idle">Tap Connect, then approve Duo on your phone if it asks.</string>
     <string name="status_connecting">Approve Duo on your phone if it asks.</string>
+    <string name="status_waiting">Waiting to reach the VPN server. Traffic isn’t using the VPN yet.</string>
     <string name="status_connected">Using %1$s</string>
     <string name="status_reconnecting">Traffic waits in the VPN until it’s back.</string>
     <string name="status_failed">Check the reason below, then tap Connect to try again.</string>
@@ -68,7 +69,6 @@
     <string name="stay_off">Android restarted the VPN, but Stay Connected is off; staying off</string>
     <string name="unclean">The VPN service quit unexpectedly last time</string>
     <string name="enter_account">Open ConnectAnytime and enter your NetID.</string>
-    <string name="unreachable">Couldn\'t reach the VPN server.</string>
     <string name="save_account">Open ConnectAnytime and save your password.</string>
     <string name="login_timeout">The VPN server stopped answering during login. Tap Connect to try again.</string>
     <string name="no_settings">The server didn\'t send tunnel settings.</string>
@@ -91,6 +91,7 @@
     <string name="switch_failed">Couldn\'t set up the new VPN interface (%1$s)</string>
     <string name="ended_for_interface">Ended the connection to set up the VPN interface again; rejoining the session</string>
     <string name="rejoin_candidate">The saved session key was refused; trying the newer one from the last reconnect</string>
+    <string name="session_unreadable">Couldn\'t read the saved session; trying again in %1$d s</string>
     <string name="save_session_failed">Couldn\'t save the session: %1$s</string>
     <string name="disconnected">Disconnected</string>
     <string name="stopped_session">Stopped, keeping the session</string>

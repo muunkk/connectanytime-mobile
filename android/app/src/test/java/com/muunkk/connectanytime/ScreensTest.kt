@@ -91,6 +91,12 @@ class ScreensTest {
         compose.onNodeWithTag("primary").assert(hasText("Disconnect"))
         compose.onNodeWithTag("loading").assertExists()
 
+        // An automatic start waiting for the server: no Duo, and no traffic in the VPN yet.
+        state = VpnState("Connecting… waiting for the server", busy = true)
+        status("Connecting…").assert(hasContentDescription("Traffic isn’t using the VPN yet.", substring = true))
+        compose.onNodeWithTag("primary").assert(hasText("Disconnect"))
+        compose.onNodeWithTag("loading").assertExists()
+
         state = VpnState("Connected", busy = true, connected = true)
         status("Connected").assert(hasContentDescription("Using vpn.shanghai.nyu.edu", substring = true))
         compose.onNodeWithTag("primary").assert(hasText("Disconnect"))
