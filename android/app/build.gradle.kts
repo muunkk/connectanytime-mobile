@@ -81,6 +81,7 @@ dependencies {
     // The home screen widget (ConnectWidget.kt). Glance 1.2.0 is the newest stable release.
     implementation("androidx.glance:glance-appwidget:1.2.0")
     implementation("androidx.glance:glance-material3:1.2.0")
+    implementation("androidx.work:work-runtime:2.7.1")
     testImplementation("androidx.glance:glance-appwidget-testing:1.2.0")
     testImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
