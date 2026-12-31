@@ -52,7 +52,7 @@
 +#endif
  
  #if OPENSSL_VERSION_NUMBER < 0x10100000L
-@@ -1872,3 +1877,243 @@
+@@ -1872,3 +1877,248 @@
  
 +#define REDIAL_MS 8000	/* how long a new TCP connection gets before the next one */
 +
@@ -237,7 +237,12 @@
 +					SSL_set_tlsext_host_name(ssl, vpninfo->hostname);
 +				SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
 +				early_hello(1);
-+				SSL_connect(ssl); /* only sends: there's nothing to read yet */
++				/* Only send: a certificate must not be seen before this one is chosen. */
++				BIO *net = SSL_get_rbio(ssl);
++				BIO_up_ref(net);
++				SSL_set0_rbio(ssl, BIO_new(BIO_s_mem()));
++				SSL_connect(ssl);
++				SSL_set0_rbio(ssl, net);
 +				ERR_clear_error();
 +				p[1].events = POLLIN;
 +			}
@@ -296,7 +301,7 @@
 +
  int openconnect_open_https(struct openconnect_info *vpninfo)
  {
-@@ -2051,5 +2296,10 @@
+@@ -2051,5 +2301,10 @@
  
 -		cmd_fd_set(vpninfo, &rd_set, &maxfd);
 -		select(maxfd + 1, &rd_set, &wr_set, NULL, NULL);

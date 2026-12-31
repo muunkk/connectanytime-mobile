@@ -21,8 +21,10 @@
 #include <sys/wait.h>
 
 /* LATE: answers in the end, but until then its ClientHello counts as lost. RESETS: the same,
- * except that it closes the connection instead. CLOSES: does that before any ClientHello. */
-enum { ANSWERS, NO_SYN, LOST_HELLO, LATE, RESETS, CLOSES, WRONG_CERT };
+ * except that it closes the connection instead. CLOSES: does that before any ClientHello.
+ * LATE_WRONG_CERT: LATE, with the certificate WRONG_CERT has. ONLY_WRONG_CERT: sends no more
+ * than that certificate. */
+enum { ANSWERS, NO_SYN, LOST_HELLO, LATE, RESETS, CLOSES, WRONG_CERT, LATE_WRONG_CERT, ONLY_WRONG_CERT };
 static int plan[16];		/* what happens to each connection in turn */
 static int answer_after[16];	/* ms until its server answers */
 static _Atomic int dials, hellos, protected, checked, ended;
@@ -48,7 +50,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
 
 	(void)addr; (void)len;
 	if (!real) real = dlsym(RTLD_NEXT, "connect");
-	lost_fd[fd] = kind == LOST_HELLO || kind == LATE || kind == RESETS;
+	lost_fd[fd] = kind == LOST_HELLO || kind == LATE || kind == RESETS || kind == LATE_WRONG_CERT;
 	if (kind != NO_SYN)
 		return real(fd, (void *)&a, sizeof(a));
 	assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair) && !set_sock_nonblock(pair[0]));
@@ -125,7 +127,29 @@ static void *serve(void *arg)
 		close(c->fd);
 		return NULL;
 	}
-	ssl = SSL_new(c->kind == WRONG_CERT ? wrong : good);
+	if (c->kind == ONLY_WRONG_CERT) {
+		BIO *out = BIO_new(BIO_s_mem());
+		unsigned char *data;
+		char sink[4096];
+		int len;
+		ssl = SSL_new(wrong);
+		SSL_set_max_proto_version(ssl, TLS1_2_VERSION);
+		SSL_set_fd(ssl, c->fd);
+		SSL_set0_wbio(ssl, out);
+		fcntl(c->fd, F_SETFL, O_NONBLOCK);
+		SSL_accept(ssl);
+		BIO_get_mem_data(out, (char **)&data);
+		len = 5 + data[3] * 256 + data[4];		/* the ServerHello's record */
+		len += 5 + data[len + 3] * 256 + data[len + 4];	/* and the certificate's */
+		assert(write(c->fd, data, len) == len);
+		fcntl(c->fd, F_SETFL, 0);
+		while (read(c->fd, sink, sizeof(sink)) > 0) {}
+		SSL_free(ssl);
+		close(c->fd);
+		ended++;
+		return NULL;
+	}
+	ssl = SSL_new(c->kind == WRONG_CERT || c->kind == LATE_WRONG_CERT ? wrong : good);
 	SSL_set_fd(ssl, c->fd);
 	SSL_accept(ssl);
 	while (SSL_read(ssl, &byte, 1) > 0) {}
@@ -165,7 +189,22 @@ static int check_cert(void *data, const char *reason)
 	return bad ? -EINVAL : 0;
 }
 static void quiet(void *data, int level, const char *fmt, ...) { (void)data; (void)level; (void)fmt; }
-static void protect(void *data, int fd) { (void)data; (void)fd; protected++; }
+
+/* The phone can pause this thread at any time: here, right after the second ClientHello went
+ * out, so the reply is there before SSL_connect() looks for one. */
+static int pauses;
+static void pause_here(const SSL *ssl, int where, int ret)
+{
+	(void)ssl; (void)ret;
+	if (where == SSL_CB_CONNECT_LOOP && pauses && pauses--) usleep(100000);
+}
+static void protect(void *data, int fd)
+{
+	(void)data; (void)fd;
+	protected++;
+	if (pauses && dials) SSL_CTX_set_info_callback(vpn->https_ctx, pause_here);
+}
+
 
 /* Sockets of this process: also those with a lost SYN, unless they were closed. */
 static int open_fds(void)
@@ -282,6 +321,20 @@ static void wrong_certificate(void)
 	plan[0] = LOST_HELLO; plan[1] = WRONG_CERT;
 	WANT(open_https() && took < 5.2 && dials == 2 && checked == 1 && !vpn->https_ssl);
 }
+/* Then the server has nothing more to say until it's asked, but that connection works. */
+static void answers_at_once(void)
+{
+	plan[0] = LOST_HELLO; pauses = 3;
+	SSL_CTX_set_num_tickets(good, 0);
+	WANT(!open_https() && took < 5.6 && dials == 2 && hellos == 2 && checked == 1);
+	only_one_left(1);
+}
+/* OpenConnect takes a certificate it has seen before without checking it again. */
+static void wrong_certificate_at_once(void)
+{
+	plan[0] = LATE_WRONG_CERT; answer_after[0] = 7000; plan[1] = ONLY_WRONG_CERT; pauses = 3;
+	WANT(open_https() && took < 5.6 && dials == 2 && checked == 1 && !vpn->https_ssl);
+}
 static void *stop_later(void *arg)
 {
 	char cmd = OC_CMD_PAUSE;
@@ -344,6 +397,8 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
 	{ "a second connection that's closed at once isn't tried again at once", second_closes_at_once },
 	{ "the second connection still works if the first fails", first_fails },
 	{ "the second connection's certificate is checked too", wrong_certificate },
+	{ "a reply that comes before the second ClientHello's call returns is used", answers_at_once },
+	{ "and its wrong certificate doesn't get the first connection accepted", wrong_certificate_at_once },
 	{ "a network that swallows every ClientHello gets one more, not one per attempt", swallows_all },
 	{ "at most three in ten minutes", at_most_three },
 	{ "a stop closes both while connecting", stop_while_connecting },
