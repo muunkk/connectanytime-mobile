@@ -119,6 +119,7 @@ targets:
     platform: iOS
     sources:
       - Tests
+      - Tunnel/EarlyReconnect.swift
       - Tunnel/ReconnectWindow.swift
       - Tunnel/SplitRoute.swift
       - Tunnel/RefusedStarts.swift

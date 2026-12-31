@@ -152,7 +152,7 @@ index b071174..e5379ce 100644
  #endif
  
  	append_mobile_headers(vpninfo, reqbuf);
-@@ -327,13 +450,21 @@ static int start_cstp_connection(struct openconnect_info *vpninfo, int strap_rek
+@@ -327,13 +450,28 @@ static int start_cstp_connection(struct openconnect_info *vpninfo, int strap_rek
  	if (buf_error(reqbuf)) {
  		vpn_progress(vpninfo, PRG_ERR,
  			     _("Error creating HTTPS CONNECT request\n"));
@@ -165,8 +165,15 @@ index b071174..e5379ce 100644
  
 -	vpninfo->ssl_write(vpninfo, reqbuf->data, reqbuf->pos);
 +	/* About to hand the server a key it may not hold yet: let the client save it first. */
-+	if (new_strap_key && vpninfo->session_changed)
++	if (new_strap_key && vpninfo->session_changed) {
 +		vpninfo->session_changed(vpninfo->cbdata);
++		/* Told to reconnect or stop meanwhile: send nothing, so there's no answer to miss. */
++		poll_cmd_fd(vpninfo, 0);
++		if (vpninfo->got_cancel_cmd || vpninfo->got_pause_cmd) {
++			buf_free(reqbuf);
++			return -EINTR;
++		}
++	}
 +
 +	if (vpninfo->ssl_write(vpninfo, reqbuf->data, reqbuf->pos) < 0)
 +		strap_not_taken(vpninfo); /* the read below fails too */
@@ -175,7 +182,7 @@ index b071174..e5379ce 100644
  	buf_free(reqbuf);
  
  	/* FIXME: Use process_http_response() instead of reimplementing it. It has
-@@ -359,6 +490,8 @@ static int start_cstp_connection(struct openconnect_info *vpninfo, int strap_rek
+@@ -359,6 +497,8 @@ static int start_cstp_connection(struct openconnect_info *vpninfo, int strap_rek
  	}
  
  	if (strncmp(buf, "HTTP/1.1 200 ", 13)) {
@@ -184,7 +191,7 @@ index b071174..e5379ce 100644
  		if (!strncmp(buf, "HTTP/1.1 503 ", 13)) {
  			/* "Service Unavailable. Why? */
  			const char *reason = "<unknown>";
-@@ -382,6 +515,15 @@ static int start_cstp_connection(struct openconnect_info *vpninfo, int strap_rek
+@@ -382,6 +522,15 @@ static int start_cstp_connection(struct openconnect_info *vpninfo, int strap_rek
  	}
  
  	vpn_progress(vpninfo, PRG_INFO, _("Got CONNECT response: %s\n"), buf);

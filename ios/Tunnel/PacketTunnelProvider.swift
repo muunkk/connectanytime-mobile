@@ -36,6 +36,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let epoch: Int // the reconnect that produced them
     }
     private var pendingReconnect: DispatchWorkItem?
+    private let earlyReconnect = EarlyReconnect()
     /// The next try at rejoining the session on a new connection (see rejoin).
     private var pendingRejoin: DispatchWorkItem?
     private var lastRejoin: ContinuousClock.Instant?
@@ -219,6 +220,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         sessionLock.withLock {
             _stopping = true
             if let s = session { logOut ? ocb_cancel(s) : ocb_detach(s) }
+            earlyReconnect.stop()
             RunMarker.clear() // under the lock, so startTunnel can't set it again after
         }
         // Before completing, and for good: a save still under way on another thread (see
@@ -260,7 +262,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         guard let s = ocb_new(server, user, password, AppConfig.duoSecondPassword, { ctx, _, line in
             guard let ctx, let line else { return }
-            Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue().log(String(cString: line))
+            let provider = Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
+            let text = String(cString: line)
+            provider.log(text)
+            guard provider.earlyReconnect.saw(text) else { return }
+            provider.queue.async {
+                guard provider.earlyReconnect.takeRetry(), !provider.stopping, !provider.givingUp else { return }
+                provider.log("Reconnecting with the existing session")
+                provider.kickReconnect()
+            }
         }, { ctx, event, cfg in
             guard let ctx else { return }
             let provider = Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
@@ -280,7 +290,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // OpenConnect's thread, which waits: see saveSession.
         ocb_set_save_handler(s) { ctx, s in
             guard let ctx, let s else { return }
-            Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue().saveSession(s)
+            let provider = Unmanaged<PacketTunnelProvider>.fromOpaque(ctx).takeUnretainedValue()
+            provider.saveSession(s)
+            provider.earlyReconnect.beforeConnect()
         }
         // Checked under the lock stopTunnel takes, so a stop can't slip in between and
         // leave this session running, say waiting for Duo.
@@ -520,6 +532,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Runs the tunnel on `s` until it ends, then rejoins the session on a new one.
     private func run(_ s: OpaquePointer) {
         let fd = tunFD
+        earlyReconnect.newSession()
         Thread {
             let result = ocb_run(s, fd, Self.reconnectTimeout) // blocks until cancelled or the connection ends
             self.queue.async { self.connectionEnded(s, result: result) }
@@ -628,6 +641,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.log(network == "offline" ? "Network lost" : "Network changed (\(Self.describe(path.availableInterfaces.first?.type)))")
             self.reconnecting()
             self.pendingReconnect?.cancel()
+            self.earlyReconnect.networkChanged(online: network != "offline")
             self.outage?.networkChanged(online: network != "offline")
             guard network != "offline" else { return }
             // Path updates come in bursts (interface, then gateways); reconnect once,
@@ -641,12 +655,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.log("Rejoining the session on the new network")
                     self.rejoin()
                 } else if self.session != nil {
-                    self.log("Reconnecting with the existing session")
-                    self.kickReconnect()
+                    self.reconnectSettled()
                 }
             }
             self.pendingReconnect = work
             self.queue.asyncAfter(deadline: .now() + 2, execute: work)
+            guard last == "offline" else { return }
+            self.queue.asyncAfter(deadline: .now() + EarlyReconnect.delay) { [weak self] in
+                guard let self, !work.isCancelled, self.tunFD >= 0, !self.stopping, !self.givingUp,
+                      self.pendingRejoin == nil, self.session != nil, self.earlyReconnect.begin() else { return }
+                self.log("Reconnecting with the existing session")
+                self.kickReconnect(early: true)
+            }
         }
         pathMonitor = monitor
         monitor.start(queue: queue)
@@ -656,6 +676,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         timer.setEventHandler { [weak self] in self?.checkReconnect() }
         timer.resume()
         watchdog = timer
+    }
+
+    /// The network has settled: reconnect, unless the early try has done that or is about to.
+    private func reconnectSettled(again: Bool = false) {
+        guard tunFD >= 0, !stopping, !givingUp, session != nil else { return }
+        switch earlyReconnect.settled(again: again) {
+        case .kick:
+            log("Reconnecting with the existing session")
+            kickReconnect()
+        case .wait(let left):
+            queue.asyncAfter(deadline: .now() + left / .seconds(1)) { [weak self] in self?.reconnectSettled(again: true) }
+        case .none: break
+        }
     }
 
     /// `attempt`: OpenConnect is starting a connection attempt, so the watchdog
@@ -729,11 +762,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// Drop the current connection and reconnect now with the existing session.
-    private func kickReconnect() {
+    private func kickReconnect(early: Bool = false) {
         guard let s = session else { return }
         outage?.lastAttempt = .now
         reconnectEpoch += 1
         ocb_reconnect(s)
+        earlyReconnect.reconnecting(early: early) // after that: see beforeConnect
     }
 
     /// Every 10 s. OpenConnect's retry timeout only counts its sleeps, and a connect or
@@ -751,6 +785,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // Ends the connection without logging out; connectionEnded then stops.
             guard let s = session else { return giveUp() }
             ocb_detach(s)
+            earlyReconnect.stop()
         }
     }
 
