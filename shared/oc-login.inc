@@ -33,6 +33,10 @@ static void progress_cb(void *priv, int level, const char *fmt, ...) {
     else if (s->event && (!strncmp(fmt, "CSTP Dead Peer Detection detected dead peer", 43) ||
                           !strncmp(fmt, "sleep %ds", 9)))
         s->event(s->ctx, OCB_RECONNECTING, NULL);
+    // However the server answers a CONNECT, cstp.c says so in one of these (see rejoin).
+    if (!strncmp(fmt, "Got CONNECT response", 20) || !strncmp(fmt, "VPN service unavailable", 23) ||
+        !strncmp(fmt, "Got inappropriate HTTP CONNECT", 30))
+        s->connect_answered = true;
     if (level > PRG_INFO) return;
     char buf[1024];
     va_list ap;
@@ -216,10 +220,15 @@ static int rejoin(ocb_session *s, const char *dnsname, const char *ip, char *err
     int ret = openconnect_make_cstp_connection(s->vpn);
     if (ret) {
         // The server answers 401 to a session it has ended (EPERM); anything else
-        // is a failure to reach it.
+        // is a failure to reach it. If it never answered at all, the same cookie can be
+        // presented again: a new client's first CONNECT presents the key the cookie
+        // carries, signed by that same key, and never makes a new one (cstp_connect's
+        // strap_rekey is 0), so the server holds what it held whether or not it got it.
         snprintf(err, errlen, ret == -EPERM ? "The VPN session has ended."
                                              : "Couldn't reach the VPN server.");
-        return ret == -EPERM ? OCB_SESSION_ENDED : -1;
+        if (ret == -EPERM) return OCB_SESSION_ENDED;
+        bool stopped = __atomic_load_n(&s->login_state, __ATOMIC_SEQ_CST) == LOGIN_CANCELLED;
+        return stopped || s->connect_answered ? -1 : OCB_UNREACHABLE;
     }
     return 0;
 }

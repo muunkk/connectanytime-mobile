@@ -1,7 +1,7 @@
 // Runs the tunnel's real start (Tunnel/PacketTunnelProvider.swift) on this Mac, with the
 // stand-ins in startup-retry-shims.swift for iOS, the network and the OpenConnect bridge.
 // Checks when it tries to rejoin the saved session while the network is down, comes back,
-// flaps or misbehaves. One case per process, in real time: scripts/test-startup-retry.sh
+// flaps or misbehaves, and that Connect logs in only when rejoining can't work. One case per process, in real time: scripts/test-startup-retry.sh
 // runs them side by side.
 import Foundation
 import NetworkExtension
@@ -257,13 +257,92 @@ let cases: [(String, () -> Void)] = [
         check(l.count == 3 && l[1] > 2.95 && l[1] < 3.3 && l[2] > 8.95 && l[2] < 9.6, "three logins, at 0, 3 and 9 s")
         check(attempts.isEmpty, "nothing to rejoin"); nothingLeft()
     }),
+    // Connect tapped with a saved session. The first login attempt never gets through; the
+    // next are due 3 and 9 s in.
     ("manual-with-session", {
+        SessionClock.loggedIn(at: Date(timeIntervalSince1970: 1000))
         let s = Start(manual: true)
         at(1, back)
-        check(s.wait(11), "ended")
-        check(attempts.count == 1 && logins.count == 3, "one rejoin, then the three logins")
+        check(s.wait(11) && s.error == nil, "connected")
+        check(attempts.last?.result == 0 && logins.count == 1, "rejoined before the second login (\(times))")
+        check(SessionClock.loginAt == Date(timeIntervalSince1970: 1000), "it's still the old login's session")
+        s.stop(); nothingLeft()
+    }),
+    ("manual-back-during-the-second-wait", {
+        let s = Start(manual: true)
+        at(5, back)
+        check(s.wait(11) && s.error == nil, "connected")
+        check(attempts.last?.result == 0 && logins.count == 2, "rejoined before the third login (\(times))")
+        s.stop(); nothingLeft()
+    }),
+    ("manual-never-reached", {
+        let s = Start(manual: true)
+        check(s.wait(12) && s.error != nil, "failed")
+        loginsOnTime(3)
+        check(attempts.count > 3 && attempts.count <= 10, "at most nine more rejoins (\(times))")
+        check(KeychainItem.read(SavedSessionItem.account) != nil, "the saved session is kept"); nothingLeft()
+    }),
+    ("manual-retry-hangs", {
+        // Each retry connects to something that never answers: the logins don't wait for it.
+        Bridge.onResume = { $0 == 0 ? .unreachable : .hangs }
+        let s = Start(manual: true)
+        check(s.wait(12), "ended")
+        loginsOnTime(3)
+        check(attempts.count == 3 && attempts.dropFirst().allSatisfy { $0.stop == "detach" }, "one in each wait, detached, not logged out (\(times))")
         nothingLeft()
     }),
+    ("manual-retry-stuck-in-dns", {
+        Bridge.onResume = { $0 == 0 ? .unreachable : .hangsInDNS(12) }
+        let s = Start(manual: true)
+        check(s.wait(12), "ended")
+        loginsOnTime(3)
+        check(attempts.count == 2, "no more while that lookup is stuck (\(times))")
+        Thread.sleep(forTimeInterval: 4); nothingLeft()
+    }),
+    ("manual-retry-succeeds-at-the-deadline", {
+        Bridge.onResume = { $0 == 0 ? .unreachable : .succeeds(after: 3 - Bridge.time) }
+        Bridge.onLogin = { _ in Bridge.time < 2 ? OCB_UNREACHABLE : 0 }
+        let s = Start(manual: true)
+        check(s.wait(5) && s.error == nil, "connected")
+        Thread.sleep(forTimeInterval: 0.2)
+        let left = Bridge.lock.withLock { Bridge.alive }.compactMap(Bridge.client)
+        check(left.count == 1 && left.allSatisfy { $0.stopped == nil }, "one connection, not detached")
+        s.stop(); nothingLeft()
+    }),
+    ("manual-ended-while-waiting", {
+        // The server is back, and has ended the session: one login, when it was due.
+        Bridge.onResume = { $0 == 0 ? .unreachable : .refused }
+        Bridge.onLogin = { _ in Bridge.time < 2 ? OCB_UNREACHABLE : 0 }
+        let s = Start(manual: true)
+        check(s.wait(5) && s.error == nil, "connected")
+        loginsOnTime(2)
+        check(attempts.count == 2, "not asked again once it has answered (\(times))")
+        s.stop(); nothingLeft()
+    }),
+    ("manual-answered", { answered(.answered) }),
+    ("manual-ended", { answered(.refused) }),
+    ("manual-candidate", {
+        // The server refuses the saved key, and the answer about the newer one is lost.
+        Bridge.onResume = { [.refused, .unreachable, .refused][min($0, 2)] }
+        let first = Bridge.onResume
+        Bridge.onResume = { $0 < 3 ? first($0) : .succeeds(after: 0.02) }
+        let s = Start(manual: true, candidate: "newer")
+        check(s.wait(3) && s.error == nil, "connected")
+        check(attempts.map(\.cookie) == ["saved", "newer", "saved", "newer"] && logins.count == 1, "both keys again, and no second login")
+        s.stop(); nothingLeft()
+    }),
+    ("manual-login-fails", {
+        // A wrong password, or Duo denied: said at once, with nothing tried after it.
+        Bridge.loginResult = -1
+        let s = Start(manual: true)
+        check(s.wait(2) && s.error != nil, "failed at once")
+        Thread.sleep(forTimeInterval: 4)
+        check(attempts.count == 1 && logins.count == 1, "one login, and no rejoin after it"); nothingLeft()
+    }),
+    ("manual-stop-between-retries", { stops(at: 1.2, during: .unreachable) }),
+    ("manual-stop-during-a-retry", { stops(at: 1.2, during: .hangs) }),
+    ("manual-stop-during-a-lookup", { stops(at: 1.2, during: .hangsInDNS(3)) }),
+    ("manual-stop-in-the-second-wait", { stops(at: 5.2, during: .hangs) }),
     ("interfaces", {
         let s = Start()
         at(0.5, back)
@@ -273,6 +352,35 @@ let cases: [(String, () -> Void)] = [
         s.stop(); nothingLeft()
     }),
 ]
+
+/// `n` logins, when they're due without any rejoin in between. The first follows a rejoin.
+func loginsOnTime(_ n: Int) {
+    let l = logins, due = [0.0, 3, 9]
+    check(l.count == n && zip(l, due).allSatisfy { $0 > $1 - 0.05 && $0 < $1 + 0.6 },
+          "\(n) logins, on time (\(l.map { String(format: "%.2f", $0) }.joined(separator: " ")))")
+}
+
+/// The server answers the first rejoin, so there's nothing more to ask it.
+func answered(_ reply: Reply) {
+    Bridge.onResume = { _ in reply }
+    let s = Start(manual: true)
+    check(s.wait(12), "ended")
+    loginsOnTime(3)
+    check(attempts.count == 1, "one rejoin (\(times))"); nothingLeft()
+}
+
+/// Disconnect while Connect keeps trying the saved session.
+func stops(at t: Double, during reply: Reply) {
+    Bridge.onResume = { $0 == 0 ? .unreachable : reply }
+    let s = Start(manual: true)
+    Thread.sleep(forTimeInterval: t)
+    let (tries, before, now) = (attempts.count, logins.count, Bridge.time)
+    s.stop()
+    check(s.wait(2) && s.error != nil && s.finished! - now < 0.3, "ended at once")
+    Thread.sleep(forTimeInterval: 4)
+    check(attempts.count == tries && logins.count == before && tries > 1, "nothing tried after it (\(times))")
+    check(KeychainItem.read(SavedSessionItem.account) == nil, "logged out"); nothingLeft()
+}
 
 /// An early attempt that gets through just as the scheduled one is due. Whichever wins,
 /// there's one connection, and it's never one that was told to stop.

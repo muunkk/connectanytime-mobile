@@ -149,7 +149,8 @@ scripts/test-startup-retry.sh
 This one also runs on the Mac and needs only Xcode. It runs the extension's own
 `PacketTunnelProvider.swift` with stand-ins for iOS, the network and OpenConnect, and
 checks when an automatic start tries again while the network is down: right away when it
-comes back, and otherwise 5, 10 and 15 seconds apart.
+comes back, and otherwise 5, 10 and 15 seconds apart. It also checks that Connect keeps
+trying the saved session between its login attempts, without delaying any of them.
 
 A VPN can't run in the Simulator, but the whole app builds for it once the libraries
 exist for it too (Apple silicon Macs only):
