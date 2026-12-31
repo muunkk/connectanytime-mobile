@@ -1,0 +1,417 @@
+--- /dev/null
++++ b/dns-retry.c
+@@ -0,0 +1,353 @@
++/* Included by mainloop.c.
++ *
++ * When a DNS packet is lost inside the VPN, only the phone's resolver asks again, after one
++ * to five seconds. So keep a copy of each query to one of the VPN's DNS servers while it
++ * waits, and if the answer takes clearly longer than that server's answers do, send the same
++ * packet to the same server again. Twice at most, and only while the server answers others
++ * in time. The app gets the first answer, untouched, and not the ones to our copies. Another
++ * server is never asked: it may not know the same names, and the phone turns to it itself. */
++#define DNS_SLOTS 256		/* a page can look up 50 names at once, two or three queries each */
++#define DNS_QUERY_SIZE 256	/* longer ones aren't repeated */
++#define DNS_REPEATS 2		/* for each query */
++#define DNS_FIRST_WAIT 400	/* ms, until an answer from the server has been timed */
++#define DNS_MIN_WAIT 120
++#define DNS_MAX_WAIT 3000
++#define DNS_REPEAT_UNTIL 5000	/* ms: Android's resolver has moved on by then */
++#define DNS_KEEP 10000		/* ms, to know a late second answer */
++/* Each server's budget of repeats: this many, and one more for every four answers in time.
++ * One that's down, overloaded or out of reach gets no more until it answers again. */
++#define DNS_BUDGET 16
++#define DNS_ANSWERS_PER_REPEAT 4
++
++struct dns_retry {
++	char config[256];		/* our addresses and the servers, as given */
++	struct dns_server {
++		int addr_len;		/* 4 or 16, or 0 for none */
++		unsigned char addr[16];
++		int srtt, var;		/* ms; srtt is 0 until known */
++		int budget;		/* in answers */
++	} server[3];
++	int used;			/* slots */
++	int64_t next_due;		/* 0 when no query is to be repeated */
++	int64_t next_old;		/* no slot is out of date before then */
++	struct dns_query {
++		int len;		/* of the packet, 0 for an unused slot */
++		int server, port;	/* the port on the phone */
++		int phone_at, dns_at, question; /* offsets in the packet, and a length */
++		int asks, turns, copies, answers; /* turns to repeat it, taken or not */
++		int wait, took;		/* ms */
++		int64_t first_at, asked_at, due; /* due is 0 when it won't be repeated */
++		uint64_t heard;		/* packets that had come through the VPN by the last repeat */
++		unsigned char data[DNS_QUERY_SIZE];
++	} slot[DNS_SLOTS];
++};
++
++struct dns_view {
++	const unsigned char *phone, *server, *dns; /* two addresses, and the message */
++	int addr_len, port, question;
++};
++
++static int64_t dns_now(void)
++{
++	struct timespec ts;
++
++	if (clock_gettime(CLOCK_MONOTONIC, &ts))
++		return 0;
++	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++/* Is this a DNS query with one question, or the answer to one, in a UDP packet that isn't
++ * a fragment? */
++static int dns_parse(const unsigned char *ip, int len, int answer, struct dns_view *v)
++{
++	const unsigned char *addrs, *udp;
++	int hlen, i;
++
++	if (len >= 20 && ip[0] >> 4 == 4) {
++		hlen = (ip[0] & 15) * 4;
++		if (ip[9] != IPPROTO_UDP || hlen < 20 || (load_be16(ip + 6) & 0x3fff) ||
++		    load_be16(ip + 2) != len)
++			return 0;
++		addrs = ip + 12;
++		v->addr_len = 4;
++	} else if (len >= 40 && ip[0] >> 4 == 6) {
++		hlen = 40;
++		if (ip[6] != IPPROTO_UDP || load_be16(ip + 4) != len - hlen)
++			return 0;
++		addrs = ip + 8;
++		v->addr_len = 16;
++	} else {
++		return 0;
++	}
++
++	len -= hlen;
++	udp = ip + hlen;
++	if (len < 8 + 12 + 5 || load_be16(udp + (answer ? 0 : 2)) != 53 || load_be16(udp + 4) != len)
++		return 0;
++	v->dns = udp + 8;
++	len -= 8;
++	if (v->dns[2] >> 3 != (answer ? 16 : 0) || load_be16(v->dns + 4) != 1)
++		return 0;
++	for (i = 12; i < len && v->dns[i]; i += v->dns[i] + 1)
++		if (v->dns[i] > 63)
++			return 0;
++	if (len - i < 5) /* the end of the name, its type and class */
++		return 0;
++	v->question = i + 5 - 12;
++	v->phone = addrs + (answer ? v->addr_len : 0);
++	v->server = addrs + (answer ? 0 : v->addr_len);
++	v->port = load_be16(udp + (answer ? 2 : 0));
++	return 1;
++}
++
++static void dns_drop(struct dns_retry *dns, struct dns_query *q)
++{
++	memset(q, 0, sizeof(*q)); /* not clear_mem(), which leaves 0x5a */
++	dns->used--;
++}
++
++/* No timer is left running for a query that has its answer. */
++static void dns_next_due(struct dns_retry *dns)
++{
++	dns->next_due = 0;
++	for (int i = 0; i < DNS_SLOTS; i++) {
++		int64_t due = dns->slot[i].due;
++
++		if (due && (!dns->next_due || due < dns->next_due))
++			dns->next_due = due;
++	}
++}
++
++void dns_forget(struct openconnect_info *vpninfo)
++{
++	if (vpninfo->dns_retry) {
++		clear_mem(vpninfo->dns_retry, sizeof(*vpninfo->dns_retry));
++		free(vpninfo->dns_retry);
++		vpninfo->dns_retry = NULL;
++	}
++}
++
++/* Forgets everything when the VPN's DNS servers or our addresses have changed. */
++static struct dns_retry *dns_state(struct openconnect_info *vpninfo, int create)
++{
++	const struct oc_ip_info *info = &vpninfo->ip_info;
++	struct dns_retry *dns = vpninfo->dns_retry;
++	char config[sizeof(dns->config)];
++
++	snprintf(config, sizeof(config), "%s|%s|%s|%s|%s|%s", info->addr ? : "",
++		 info->addr6 ? : "", info->netmask6 ? : "", info->dns[0] ? : "",
++		 info->dns[1] ? : "", info->dns[2] ? : "");
++	if (dns && !strcmp(dns->config, config))
++		return dns;
++	dns_forget(vpninfo);
++	if (!create || !(dns = calloc(1, sizeof(*dns))))
++		return NULL;
++	memcpy(dns->config, config, sizeof(config));
++	for (int i = 0; i < 3; i++) {
++		struct dns_server *s = &dns->server[i];
++
++		s->budget = DNS_BUDGET * DNS_ANSWERS_PER_REPEAT;
++		if (info->dns[i] && inet_pton(AF_INET, info->dns[i], s->addr) == 1)
++			s->addr_len = 4;
++		else if (info->dns[i] && inet_pton(AF_INET6, info->dns[i], s->addr) == 1)
++			s->addr_len = 16;
++	}
++	vpninfo->dns_retry = dns;
++	return dns;
++}
++
++/* The slot for this query or answer, or NULL. Sets *server to -1 if it isn't one of ours. */
++static struct dns_query *dns_find(struct dns_retry *dns, const struct dns_view *v, int *server)
++{
++	*server = -1;
++	for (int i = 0; i < 3 && *server < 0; i++)
++		if (dns->server[i].addr_len == v->addr_len &&
++		    !memcmp(dns->server[i].addr, v->server, v->addr_len))
++			*server = i;
++	for (int i = 0; *server >= 0 && i < DNS_SLOTS; i++) {
++		struct dns_query *q = &dns->slot[i];
++
++		if (q->len && q->port == v->port && q->server == *server && q->question == v->question &&
++		    !memcmp(q->data + q->dns_at, v->dns, 2) && /* the ID */
++		    !memcmp(q->data + q->dns_at + 12, v->dns + 12, v->question) &&
++		    !memcmp(q->data + q->phone_at, v->phone, v->addr_len))
++			return q;
++	}
++	return NULL;
++}
++
++static void dns_timed(struct dns_server *s, int ms)
++{
++	if (s->srtt) {
++		s->var += (abs(ms - s->srtt) - s->var) / 4;
++		s->srtt = MAX(1, s->srtt + (ms - s->srtt) / 8);
++	} else {
++		s->srtt = MAX(1, ms);
++		s->var = ms / 4;
++	}
++}
++
++/* For each packet from an app, before it's queued. */
++static void dns_ask(struct openconnect_info *vpninfo, const struct pkt *pkt)
++{
++	struct dns_retry *dns;
++	struct dns_server *s;
++	struct dns_query *q;
++	struct dns_view v;
++	int64_t now;
++	int server;
++
++	if (!dns_parse(pkt->data, pkt->len, 0, &v) || pkt->len > DNS_QUERY_SIZE ||
++	    !(dns = dns_state(vpninfo, 1)) || !(now = dns_now()))
++		return;
++	q = dns_find(dns, &v, &server);
++	if (server < 0)
++		return;
++	if (!q) {
++		q = &dns->slot[0];
++		for (int i = 1; i < DNS_SLOTS && q->len; i++)
++			if (!dns->slot[i].len || dns->slot[i].asked_at < q->asked_at)
++				q = &dns->slot[i];
++		if (q->len)
++			dns_drop(dns, q);
++		dns->used++;
++		q->first_at = now;
++	}
++	if (dns->used == 1)
++		dns->next_old = now + DNS_KEEP;
++
++	/* The phone's resolver may ask again itself. Then start over with its new packet. */
++	memset(q->data, 0, sizeof(q->data));
++	memcpy(q->data, pkt->data, pkt->len);
++	q->len = pkt->len;
++	q->server = server;
++	q->port = v.port;
++	q->phone_at = v.phone - pkt->data;
++	q->dns_at = v.dns - pkt->data;
++	q->question = v.question;
++	q->asks++;
++	q->asked_at = now;
++	s = &dns->server[server];
++	q->wait = s->srtt ? s->srtt + MAX(4 * s->var, s->srtt / 4) : DNS_FIRST_WAIT;
++	q->wait = MIN(DNS_MAX_WAIT, MAX(DNS_MIN_WAIT, q->wait));
++	q->due = q->turns < DNS_REPEATS ? now + (q->wait << q->turns) : 0;
++	dns_next_due(dns);
++}
++
++/* For each packet to an app, before it's written. Returns 1 to drop it: the app has had an
++ * answer each time it asked, so this one is to our copy. Otherwise sets *query for
++ * dns_answered(), or to NULL. */
++static int dns_answer(struct openconnect_info *vpninfo, const struct pkt *pkt,
++		      struct dns_query **query)
++{
++	struct dns_retry *dns = vpninfo->dns_retry;
++	struct dns_query *q;
++	struct dns_view v;
++	int server;
++
++	*query = NULL;
++	if (!dns || !dns->used || !dns_parse(pkt->data, pkt->len, 1, &v) ||
++	    !(q = dns_find(dns, &v, &server)))
++		return 0;
++	if (q->answers < q->asks) {
++		*query = q;
++		return 0;
++	}
++	if (++q->answers == q->asks + q->copies) {
++		/* Nothing was lost, so the first answer was to the first packet: this server is
++		 * slower than we thought. */
++		if (q->asks == 1)
++			dns_timed(&dns->server[server], q->took);
++		dns_drop(dns, q);
++	}
++	return 1;
++}
++
++/* Once the app has its answer. */
++static void dns_answered(struct openconnect_info *vpninfo, struct dns_query *q,
++			 const struct pkt *pkt)
++{
++	struct dns_retry *dns = vpninfo->dns_retry;
++	struct dns_server *s;
++
++	if (!q)
++		return;
++	s = &dns->server[q->server];
++	q->due = 0;
++	if (!q->answers++)
++		q->took = MIN(dns_now() - q->first_at, 60000);
++	if (q->asks == 1 && !q->copies) {
++		int rcode = pkt->data[q->dns_at + 3] & 15;
++
++		dns_timed(s, q->took);
++		if (q->took <= q->wait && (rcode == 0 || rcode == 3) && /* 3: no such name */
++		    s->budget < DNS_BUDGET * DNS_ANSWERS_PER_REPEAT)
++			s->budget++;
++	}
++	if (q->answers == q->asks + q->copies)
++		dns_drop(dns, q);
++	dns_next_due(dns);
++}
++
++static int dns_repeat(struct openconnect_info *vpninfo, struct dns_query *q, int64_t now)
++{
++	struct dns_retry *dns = vpninfo->dns_retry;
++	struct dns_server *s = &dns->server[q->server];
++	struct pkt *pkt;
++
++	if (now >= q->asked_at + DNS_REPEAT_UNTIL) {
++		q->due = 0;
++		return 0;
++	}
++	if (vpninfo->outgoing_queue.count >= vpninfo->max_qlen) {
++		q->due = now + q->wait; /* it would only wait there */
++		return 0;
++	}
++	q->turns++;
++	q->due = q->turns < DNS_REPEATS ? now + (q->wait << q->turns) : 0;
++	/* If nothing at all has come since the first repeat, the VPN itself may be down. */
++	if (s->budget < DNS_ANSWERS_PER_REPEAT ||
++	    (q->copies && q->heard == vpninfo->stats.rx_pkts) ||
++	    !(pkt = alloc_pkt(vpninfo, q->len + vpninfo->pkt_trailer)))
++		return 0;
++	memcpy(pkt->data, q->data, q->len);
++	pkt->len = q->len;
++	queue_packet(&vpninfo->outgoing_queue, pkt);
++	s->budget -= DNS_ANSWERS_PER_REPEAT;
++	q->copies++;
++	q->heard = vpninfo->stats.rx_pkts;
++	return 1;
++}
++
++/* Repeats the queries whose time has come, and sets the timeout for the next. */
++static int dns_again(struct openconnect_info *vpninfo, int *timeout)
++{
++	struct dns_retry *dns = vpninfo->dns_retry;
++	int64_t now;
++	int work_done = 0;
++
++	if (!dns || !dns->used || !(now = dns_now()))
++		return 0;
++	if ((dns->next_due && now >= dns->next_due) || now >= dns->next_old) {
++		if (!dns_state(vpninfo, 0))
++			return 0;
++		dns->next_old = now + DNS_KEEP;
++		for (int i = 0; i < DNS_SLOTS; i++) {
++			struct dns_query *q = &dns->slot[i];
++
++			if (!q->len)
++				continue;
++			if (now >= q->asked_at + DNS_KEEP) {
++				dns_drop(dns, q);
++				continue;
++			}
++			if (q->due && now >= q->due)
++				work_done += dns_repeat(vpninfo, q, now);
++			dns->next_old = MIN(dns->next_old, q->asked_at + DNS_KEEP);
++		}
++		dns_next_due(dns);
++	}
++	if (dns->next_due)
++		*timeout = MIN(*timeout, (int)(dns->next_due - now));
++	return work_done;
++}
+--- a/library.c
++++ b/library.c
+@@ -781,4 +781,5 @@
+ #endif /* HAVE_HPKE_SUPPORT */
+ 
++	dns_forget(vpninfo);
+ 	free(vpninfo->sso_username);
+ 	free(vpninfo->sso_cookie_value);
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -46,4 +46,6 @@
+ }
+ 
++#include "dns-retry.c"
++
+ /* This is here because it's generic and hence can't live in either of the
+    tun*.c files for specific platforms */
+@@ -73,4 +75,5 @@
+ 			vpninfo->stats.tx_bytes += out_pkt->len;
+ 			work_done = 1;
++			dns_ask(vpninfo, out_pkt);
+ 
+ 			if (queue_packet(&vpninfo->outgoing_queue, out_pkt) +
+@@ -89,4 +92,10 @@
+ 	while ((this = dequeue_packet(&vpninfo->incoming_queue))) {
+ 
++		struct dns_query *query;
++		if (dns_answer(vpninfo, this, &query)) {
++			unmonitor_write_fd(vpninfo, tun);
++			free_pkt(vpninfo, this);
++			continue;
++		}
+ 		unmonitor_write_fd(vpninfo, tun);
+ 
+@@ -96,4 +105,5 @@
+ 		}
+ 
++		dns_answered(vpninfo, query, this);
+ 		vpninfo->stats.rx_pkts++;
+ 		vpninfo->stats.rx_bytes += this->len;
+@@ -102,5 +112,5 @@
+ 	}
+ 	/* Work is not done if we just got rid of packets off the queue */
+-	return work_done;
++	return work_done + dns_again(vpninfo, timeout);
+ }
+ 
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -778,4 +778,5 @@
+ 	char cancel_type;
+ 
++	struct dns_retry *dns_retry;		/* See dns-retry.c */
+ 	struct pkt_q free_queue;
+ 	struct pkt_q incoming_queue;
+@@ -1530,4 +1531,5 @@
+ /* mainloop.c */
+ int tun_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable, int did_work);
++void dns_forget(struct openconnect_info *vpninfo);
+ int queue_new_packet(struct openconnect_info *vpninfo,
+ 		     struct pkt_q *q, void *buf, int len);
