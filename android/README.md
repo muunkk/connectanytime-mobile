@@ -125,6 +125,12 @@ your account. Both apps use `../shared/oc-login.inc` and `../shared/patches` to 
 against login retries after failed writes or lost replies. Android keeps its session
 key and tunnel switching patches in `Vendor/patches`.
 
+If a new connection's first packets are lost, Android sends them again ever more rarely. So
+after 8 s without a connection, or 4–8 s without the server confirming the first TLS message,
+OpenConnect tries a second connection beside the first and uses whichever answers first
+(`openconnect-zz-race-redial.patch`). Nothing about the session or login has been sent by
+then. At most three such TLS handshakes start in ten minutes.
+
 Before sending the password, a 20-second deadline aborts an unreachable attempt.
 Only this kind of failure can retry, at most three attempts with 3/6-second waits.
 A compare-and-swap in C makes sending secrets and aborting mutually exclusive.

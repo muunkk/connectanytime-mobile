@@ -1,0 +1,311 @@
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -1425,3 +1425,6 @@
+ int connect_https_socket(struct openconnect_info *vpninfo);
++int dial_again(struct openconnect_info *vpninfo, const struct sockaddr *addr, socklen_t addrlen);
++int wait_connected(struct openconnect_info *vpninfo, int sockfd,
++		   const struct sockaddr *addr, socklen_t addrlen);
+ int __attribute__ ((format(printf, 4, 5)))
+     request_passphrase(struct openconnect_info *vpninfo, const char *label,
+--- a/ssl.c
++++ b/ssl.c
+@@ -77,3 +77,25 @@
+ 
++static int set_tcp_nodelay(struct openconnect_info *vpninfo, int ssl_sock);
++
++/* Starts another TCP connection to the server, next to one that isn't answered, and
++ * returns its socket without waiting for it. */
++int dial_again(struct openconnect_info *vpninfo, const struct sockaddr *addr, socklen_t addrlen)
++{
++	int fd = socket(addr->sa_family, SOCK_STREAM, IPPROTO_TCP);
++
++	if (fd < 0)
++		return -1;
++	set_fd_cloexec(fd);
++	set_tcp_nodelay(vpninfo, fd);
++	if (!set_sock_nonblock(fd)) {
++		if (vpninfo->protect_socket)
++			vpninfo->protect_socket(vpninfo->cbdata, fd);
++		if (!connect(fd, addr, addrlen) || connect_pending())
++			return fd;
++	}
++	closesocket(fd);
++	return -1;
++}
++
+ /* Windows is interminably horrid, and has disjoint errno spaces.
+  * So if we return a positive value, that's a WSA Error and should
+@@ -115,3 +137,5 @@
+ #endif
++		if (wait_connected(vpninfo, sockfd, addr, addrlen))
++			return -EINTR;
+ 		cmd_fd_set(vpninfo, &rd_set, &maxfd);
+ 		while (select(maxfd + 1, &rd_set, &wr_set, &ex_set, NULL) < 0) {
+--- a/openssl.c
++++ b/openssl.c
+@@ -44,3 +44,8 @@
+ #include <ctype.h>
++#include <poll.h>
++#include <pthread.h>
++#ifndef _WIN32
++#include <netinet/tcp.h>
++#endif
+ 
+ #if OPENSSL_VERSION_NUMBER < 0x10100000L
+@@ -1872,3 +1877,243 @@
+ 
++#define REDIAL_MS 8000	/* how long a new TCP connection gets before the next one */
++
++/* Milliseconds, also counting time asleep. */
++static int64_t redial_clock(void)
++{
++#ifdef CLOCK_BOOTTIME
++	const clockid_t clock = CLOCK_BOOTTIME;
++#else
++	const clockid_t clock = CLOCK_MONOTONIC; /* Darwin's includes sleep */
++#endif
++	struct timespec now = { 0 };
++
++	clock_gettime(clock, &now);
++	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++/* Waits for connect() on this socket. The kernel resends an unanswered SYN ever more rarely
++ * (on iPhones 11, 19 and 35 s after the first; on Android after 7, 15 and 31 s), and a network
++ * that is back in between has to wait for that. A new socket starts with quick ones again, so
++ * race one against the first, which stays open and still decides when to give up. If the new
++ * one connects first, it takes the first one's place. */
++int wait_connected(struct openconnect_info *vpninfo, int sockfd,
++		   const struct sockaddr *addr, socklen_t addrlen)
++{
++	struct pollfd p[] = { { sockfd, POLLOUT, 0 }, { -1, POLLOUT, 0 },
++			      { vpninfo->cmd_fd, POLLIN, 0 } };
++	int64_t due = redial_clock() + REDIAL_MS;
++	int ret = 0;
++
++	while (1) {
++		int64_t left = due - redial_clock();
++
++		if (left <= 0) {
++			if (p[1].fd >= 0)
++				closesocket(p[1].fd);
++			p[1].fd = dial_again(vpninfo, addr, addrlen);
++			due = redial_clock() + REDIAL_MS;
++			continue;
++		}
++		if (poll(p, 3, (int)left) < 0) {
++			if (errno == EINTR)
++				continue;
++			break;
++		}
++		if (p[2].revents & POLLIN) {
++			poll_cmd_fd(vpninfo, 0);
++			if (vpninfo->got_cancel_cmd || vpninfo->got_pause_cmd) {
++				vpn_progress(vpninfo, PRG_ERR, _("Socket connect cancelled\n"));
++				ret = -EINTR;
++				break;
++			}
++			continue;
++		}
++		if (p[0].revents || p[2].revents)
++			break;
++		if (p[1].revents) {
++			struct sockaddr_storage peer;
++			socklen_t len = sizeof(peer);
++			int up = !getpeername(p[1].fd, (void *)&peer, &len) &&
++				dup2(p[1].fd, sockfd) >= 0;
++
++			closesocket(p[1].fd);
++			p[1].fd = -1;
++			if (up) {
++				set_fd_cloexec(sockfd);
++				break;
++			}
++		}
++	}
++	if (p[1].fd >= 0)
++		closesocket(p[1].fd);
++	return ret;
++}
++
++/* Some servers can block an address that keeps leaving TLS handshakes unfinished: at most
++ * three early ones in ten minutes, for all sessions, as the server sees it. Returns whether
++ * there may be another. `add` counts so many. */
++#define EARLY_HELLOS 3
++#define EARLY_HELLOS_MS (10 * 60 * 1000)
++static int early_hello(int add)
++{
++	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++	static int64_t sent[EARLY_HELLOS];
++	static int next;
++	int allowed;
++
++	pthread_mutex_lock(&lock);
++#ifdef SPARE_UNUSED_MAX /* one limit for these and for the ones the check after a sleep leaves */
++	static int spares;
++	if (spares > spare_unused)
++		spares = 0;
++	for (; spares < spare_unused; spares++)
++		sent[next++ % EARLY_HELLOS] = spare_unused_at;
++	if (add == 1) {
++		count_unused_spare();
++		spares++;
++	}
++#endif
++	for (; add; add--)
++		sent[next++ % EARLY_HELLOS] = redial_clock();
++	allowed = !sent[next % EARLY_HELLOS] ||
++		redial_clock() - sent[next % EARLY_HELLOS] > EARLY_HELLOS_MS;
++	pthread_mutex_unlock(&lock);
++	return allowed;
++}
++
++/* Whether the other end hasn't acknowledged all we sent it. */
++static int unacknowledged(int fd, int *rtt)
++{
++	int ret = 0;
++
++	*rtt = 0;
++#ifdef TCP_CONNECTION_INFO
++	struct tcp_connection_info info = { 0 };
++	socklen_t len = sizeof(info);
++
++	ret = !getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &len) && info.tcpi_snd_sbbytes;
++	*rtt = info.tcpi_srtt;
++#elif defined(TCP_INFO)
++	struct tcp_info info = { 0 };
++	socklen_t len = sizeof(info);
++
++	ret = !getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) && info.tcpi_unacked;
++	*rtt = info.tcpi_rtt / 1000;
++#endif
++	return ret;
++}
++
++static int has_data(int fd)
++{
++	char byte;
++
++	return recv(fd, &byte, 1, MSG_PEEK) == 1;
++}
++
++/* Waits for the first reply to our ClientHello, or a command. A lost ClientHello is resent
++ * ever more rarely, and on a connection that has died, OpenConnect would wait for good. Until
++ * the server's first byte nothing says whose connection it is, so another costs no login.
++ *
++ * The first one stays open, and whichever answers first is used. The second is only TCP until
++ * that has connected, so the network works, and the server still hasn't acknowledged the first
++ * ClientHello, so that one is lost. If it has, the server is just slow, or the link is, or a
++ * Wi-Fi sign-in page swallows everything, and a second one would only cost time. */
++static void wait_first_reply(struct openconnect_info *vpninfo, SSL **https_ssl, int *ssl_sock)
++{
++	struct pollfd p[] = { { *ssl_sock, POLLIN, 0 }, { -1, 0, 0 }, { vpninfo->cmd_fd, POLLIN, 0 } };
++	SSL *ssl = NULL;
++	int64_t due = 0;	/* when to do the next step, or 0 for never */
++	int connected = 0, rtt, unused;
++
++	if (!vpninfo->proxy && vpninfo->peer_addr && unacknowledged(*ssl_sock, &rtt))
++		due = redial_clock() + MIN(MAX(3 * rtt, 4000), REDIAL_MS);
++
++	while (1) {
++		int64_t left = due - redial_clock();
++
++		if (due && left <= 0) {
++			due = 0;
++			if (ssl) {
++				/* This network treats new connections the same: no more of them. */
++				if (unacknowledged(p[1].fd, &unused))
++					early_hello(EARLY_HELLOS);
++				continue;
++			}
++			if (p[1].fd >= 0 && !connected) {
++				closesocket(p[1].fd);
++				p[1].fd = -1;
++			}
++			if (!unacknowledged(*ssl_sock, &unused) || !early_hello(0))
++				break;
++			if (!connected) {
++				p[1].fd = dial_again(vpninfo, vpninfo->peer_addr, vpninfo->peer_addrlen);
++				p[1].events = POLLOUT;
++			} else if ((ssl = SSL_new(vpninfo->https_ctx))) {
++				vpn_progress(vpninfo, PRG_INFO, _("No answer; trying a second connection\n"));
++				workaround_openssl_certchain_bug(vpninfo, ssl);
++				SSL_set_fd(ssl, p[1].fd);
++				if (vpninfo->sni)
++					SSL_set_tlsext_host_name(ssl, vpninfo->sni);
++				else if (string_is_hostname(vpninfo->hostname))
++					SSL_set_tlsext_host_name(ssl, vpninfo->hostname);
++				SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
++				early_hello(1);
++				SSL_connect(ssl); /* only sends: there's nothing to read yet */
++				ERR_clear_error();
++				p[1].events = POLLIN;
++			}
++			due = redial_clock() + REDIAL_MS;
++			continue;
++		}
++		if (poll(p, 3, due ? (int)left : -1) < 0) {
++			if (errno == EINTR)
++				continue;
++			break;
++		}
++		if (p[2].revents & POLLIN) {
++			poll_cmd_fd(vpninfo, 0);
++			if (vpninfo->got_cancel_cmd || vpninfo->got_pause_cmd)
++				break;
++			continue;
++		}
++		if (p[2].revents || (p[0].revents && (!ssl || has_data(p[0].fd))))
++			break;
++		if (ssl && (p[0].revents || has_data(p[1].fd))) {
++			/* It answered, or the first one failed. */
++			SSL *old = *https_ssl;
++
++			*https_ssl = ssl;
++			*ssl_sock = p[1].fd;
++			ssl = old;
++			p[1].fd = p[0].fd;
++			break;
++		}
++		if (!p[1].revents)
++			continue;
++		if (!ssl && !connected) {
++			struct sockaddr_storage peer;
++			socklen_t len = sizeof(peer);
++
++			if (!getpeername(p[1].fd, (void *)&peer, &len)) {
++				/* The acknowledgement may be right behind. */
++				connected = 1;
++				p[1].events = 0;
++				due = redial_clock() + 500;
++				continue;
++			}
++		}
++		/* It failed. The first may still answer. */
++		due = ssl ? 0 : redial_clock() + REDIAL_MS;
++		SSL_free(ssl);
++		ssl = NULL;
++		closesocket(p[1].fd);
++		p[1].fd = -1;
++		connected = 0;
++	}
++	SSL_free(ssl);
++	if (p[1].fd >= 0)
++		closesocket(p[1].fd);
++}
++
+ int openconnect_open_https(struct openconnect_info *vpninfo)
+ {
+@@ -2051,5 +2296,10 @@
+ 
+-		cmd_fd_set(vpninfo, &rd_set, &maxfd);
+-		select(maxfd + 1, &rd_set, &wr_set, NULL, NULL);
++		if (err == SSL_ERROR_WANT_READ && !BIO_number_read(SSL_get_rbio(https_ssl))) {
++			wait_first_reply(vpninfo, &https_ssl, &ssl_sock);
++			FD_ZERO(&rd_set);
++		} else {
++			cmd_fd_set(vpninfo, &rd_set, &maxfd);
++			select(maxfd + 1, &rd_set, &wr_set, NULL, NULL);
++		}
+ 		if (is_cancel_pending(vpninfo, &rd_set)) {
+ 			vpn_progress(vpninfo, PRG_ERR, _("SSL connection cancelled\n"));
