@@ -32,32 +32,38 @@ func back(_ net: Net = works) { NWPathMonitor.report(.none); wait(0.05); change(
 
 let cases: [(String, () -> Void)] = [
     ("after-no-network", { back(); wait(4); expect("CONNECT", [0.6]); expect("kick", [0.5]) }),
+    // Too far away, or found out too late: as before.
+    ("slow-server", { back(.works(tcp: 0.1, tls: 0.1, answer: 0.1)); wait(4); expect("probe", [0.5]); expect("kick", [2]) }),
+    ("slow-lookup", { back(.slowLookup(0.9)); wait(4); expect("probe", [0.5]); expect("kick", [2]) }),
+    ("changes-just-before", { change(.otherWifi); wait(4); back(); wait(4); expect("probe", []); expect("kick", [2]) }),
     // The old connection may still work, and more changes may follow.
-    ("direct-change", { change(.cellular); wait(4); expect("CONNECT", [2.1]); expect("kick", [2]) }),
+    ("direct-change", { change(.cellular); wait(4); expect("CONNECT", [2.1]); expect("kick", [2]); expect("probe", []) }),
     ("same-network-again", { back(); wait(1); NWPathMonitor.report(.cellular); wait(4); expect("CONNECT", [0.6]) }),
-    // The usual try comes when it always did, not after OpenConnect's 10 s wait.
-    ("refused-at-first", { back(.refuses); wait(1); Record.net = works; wait(4); expect("CONNECT", [2.1]) }),
-    ("silent-at-first", { back(.swallows); wait(1); Record.net = works; wait(4); expect("CONNECT", [2.1]) }),
+    // The network doesn't work yet, so the old connection is left alone until the usual try.
+    ("refused-at-first", { back(.refuses); wait(1); Record.net = works; wait(4); expect("CONNECT", [2.1]); expect("kick", [2]) }),
+    ("silent-at-first", { back(.swallows); wait(1); Record.net = works; wait(4); expect("CONNECT", [2.1]); expect("kick", [2]) }),
+    // The usual try comes when it always did.
+    ("early-one-hangs", { back(.losesNext); wait(1); Record.net = works; wait(4); expect("CONNECT", [2.1]); expect("kick", [0.5, 2]) }),
     // A network that swallows the handshake: the usual try comes when it always did.
     ("handshake-stalls", {
         back(.stallsInTLS(60)); wait(1); Record.net = works; wait(4)
         expect("CONNECT", [2.1]); expect("handshake", [0.5, 2])
-        back(); wait(4) // no more early tries
+        wait(7); back(); wait(4) // no more early tries
         expect("CONNECT", [2.1]); expect("handshake", [2])
     }),
     // Its CONNECT failed after the 2 s, so the usual try is overdue.
     ("connect-fails-late", { back(.dropsConnect(after: 2)); wait(1); Record.net = works; wait(4); expect("CONNECT", [0.5, 2.6]); expect("cut", []) }),
     ("change-while-connecting", {
-        back(.swallows); wait(1); change(.wifi); wait(4)
+        back(.losesNext); wait(1); change(.wifi); wait(4)
         expect("CONNECT", [2.1]); expect("handshake", [2])
     }),
     // Its CONNECT must wait for the reconnect that replaces it, and then never leave.
     ("change-during-handshake", {
-        back(.works(tcp: 0.1, tls: 0.6, answer: 0.1)); wait(0.8); change(.wifi); wait(4)
+        back(.works(tcp: 0.05, tls: 0.6, answer: 0.1)); wait(0.8); change(.wifi); wait(4)
         expect("CONNECT", [2.1])
     }),
     ("stop-while-held", {
-        back(.works(tcp: 0.1, tls: 0.6, answer: 0.1)); wait(0.8); change(.wifi); wait(1)
+        back(.works(tcp: 0.05, tls: 0.6, answer: 0.1)); wait(0.8); change(.wifi); wait(1)
         let done = DispatchSemaphore(value: 0)
         provider.stopTunnel(with: .userInitiated) { done.signal() }
         expect(done.wait(timeout: .now() + 1) == .success, "the stop didn't return")
@@ -69,8 +75,7 @@ let cases: [(String, () -> Void)] = [
     // One wasted key, and never another until the VPN is started again.
     ("change-after-connect", {
         back(); wait(1); change(.wifi); wait(3); expect("CONNECT", [2.1])
-        back(); wait(1); change(.wifi); wait(3); expect("CONNECT", [2.1])
-        back(); wait(3); expect("CONNECT", [2.1])
+        wait(8); back(); wait(3); expect("CONNECT", [2.1])
     }),
 ]
 
@@ -79,7 +84,7 @@ if CommandLine.arguments[1] == "list" { print(cases.map(\.0).joined(separator: "
 let run = cases.first { $0.0 == CommandLine.arguments[1] }!.1
 
 Thread { wait(40); print("FAIL still running after 40 s"); exit(3) }.start()
-Keychain["session"] = Data(#"{"cookie":"a","server":"192.0.2.10","url":"https://192.0.2.10/","user":"demo"}"#.utf8)
+Keychain["session"] = Data(#"{"cookie":"a","server":"192.0.2.10","url":"https://192.0.2.10:8443/","user":"demo"}"#.utf8)
 let started = DispatchSemaphore(value: 0)
 var startError: Error?
 provider.startTunnel(options: nil) { startError = $0; started.signal() }

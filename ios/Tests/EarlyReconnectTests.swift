@@ -4,11 +4,15 @@ final class EarlyReconnectTests: XCTestCase {
     private let early = EarlyReconnect()
     private func reach(_ lines: String...) { for l in lines { _ = early.saw(l) } }
     private let dial = "Reconnecting to the server", tls = "SSL negotiation with vpn.example.edu", answer = "Got CONNECT response: HTTP/1.1 200 OK", sleep = "sleep 10s, remaining timeout 1800s"
-    /// No network, then one, and the early try starts.
-    private func start(at now: ContinuousClock.Instant = .now) {
+    /// No network, then one.
+    private func lose(at now: ContinuousClock.Instant = .now) {
         early.networkChanged(online: false, at: now)
         early.networkChanged(online: true, at: now)
-        XCTAssertTrue(early.begin(at: now))
+    }
+    /// ... and the early try starts.
+    private func start(at now: ContinuousClock.Instant = .now) {
+        lose(at: now)
+        XCTAssertTrue(early.begin())
         early.reconnecting(early: true)
         reach(dial)
     }
@@ -16,13 +20,13 @@ final class EarlyReconnectTests: XCTestCase {
     func testATryThatGotThroughReplacesTheNormalOne() {
         start(); reach(tls); early.beforeConnect(); reach(answer)
         XCTAssertFalse(early.settled())
-        start(at: .now + .seconds(6)); reach(tls); early.beforeConnect(); reach(answer) // and doesn't use up the next
+        start(at: .now + .seconds(20)); reach(tls); early.beforeConnect(); reach(answer) // and doesn't use up the next
         XCTAssertFalse(early.settled())
     }
 
-    func testAfterALongSleepTheNormalOneStillComes() {
+    func testAfterASleepTheNormalOneStillComes() {
         start(); reach(tls); early.beforeConnect(); reach(answer)
-        XCTAssertTrue(early.settled(at: .now + .seconds(600)))
+        XCTAssertTrue(early.settled(at: .now + .seconds(4)))
     }
 
     func testWithoutAnEarlyTryTheNormalOneComesAsBefore() {
@@ -34,7 +38,7 @@ final class EarlyReconnectTests: XCTestCase {
         start()
         XCTAssertTrue(early.settled())
         early.reconnecting(early: false)
-        start(); reach(sleep)
+        start(at: .now + .seconds(20)); reach(sleep)
         XCTAssertFalse(early.takeRetry())
         XCTAssertTrue(early.settled())
     }
@@ -43,8 +47,8 @@ final class EarlyReconnectTests: XCTestCase {
         start(); reach(tls)
         XCTAssertTrue(early.settled())
         early.reconnecting(early: false)
-        early.networkChanged(online: false); early.networkChanged(online: true)
-        XCTAssertFalse(early.begin())
+        lose(at: .now + .seconds(20))
+        XCTAssertFalse(early.isAllowed)
     }
 
     func testAnUnansweredConnectIsNeverCut() {
@@ -71,22 +75,23 @@ final class EarlyReconnectTests: XCTestCase {
         early.networkChanged(online: true)
         XCTAssertTrue(early.settled())
         early.reconnecting(early: false)
-        early.networkChanged(online: false); early.networkChanged(online: true)
-        XCTAssertFalse(early.begin())
+        lose(at: .now + .seconds(20))
+        XCTAssertFalse(early.isAllowed)
         early.newSession() // still the same VPN start
-        XCTAssertFalse(early.begin())
+        XCTAssertFalse(early.isAllowed)
     }
 
-    func testAChangeSoonAfterTheTwoSecondsAlsoEndsThem() {
-        for (after, more) in [(2.2, false), (6, true)] {
-            let early = EarlyReconnect(), now = ContinuousClock.now
-            early.networkChanged(online: false, at: now); early.networkChanged(online: true, at: now)
-            XCTAssertTrue(early.begin(at: now))
-            _ = early.saw(dial); _ = early.saw(tls); early.beforeConnect(); _ = early.saw(answer)
-            XCTAssertFalse(early.settled())
-            early.networkChanged(online: false, at: now + .seconds(after)); early.networkChanged(online: true, at: now + .seconds(after))
-            XCTAssertEqual(early.begin(), more)
-        }
+    func testOnlyWithoutOtherChangesJustBefore() {
+        let now = ContinuousClock.now
+        early.networkChanged(online: true, at: now)
+        XCTAssertFalse(early.isAllowed) // not after no network
+        lose(at: now + .seconds(9))
+        XCTAssertFalse(early.isAllowed)
+        early.networkChanged(online: false, at: now + .seconds(20))
+        early.networkChanged(online: true, at: now + .seconds(60)) // however long it's gone
+        XCTAssertTrue(early.isAllowed)
+        XCTAssertTrue(early.settled())
+        XCTAssertFalse(early.isAllowed) // too late
     }
 
     /// The CONNECT waits from the change until OpenConnect has been told to reconnect or stop.

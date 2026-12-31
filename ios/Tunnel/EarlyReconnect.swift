@@ -4,15 +4,26 @@ import Foundation
 /// 2 s, in case more follow. But here the old connection died with its network, so nothing
 /// works meanwhile, and in the saved logs no other change came within 5 s.
 ///
-/// If one does come, a try that hasn't sent its CONNECT never will: that request hands the
-/// server a new session key. The normal reconnect still comes after the 2 s, unless this try
-/// got through or its CONNECT is unanswered. A try that reached the server for nothing is the
-/// last until the VPN is started again, so at most one key or handshake is wasted.
+/// Only when there were no other changes just before, and the server turns out to be near on
+/// the new network: that's how long another change could lose its answer to a CONNECT. A plain
+/// TCP connection finds that out, so the old connection stays until the new network works.
+///
+/// If another change does come, a try that hasn't sent its CONNECT never will: that request
+/// hands the server a new session key. The normal reconnect still comes after the 2 s, unless
+/// this try got through or its CONNECT is unanswered. A try that reached the server for
+/// nothing is the last until the VPN is started again, so at most one key is wasted.
 ///
 /// Told what OpenConnect does by its log lines and save handler, on its thread. Thread-safe.
 final class EarlyReconnect {
     /// From the network change. Path updates that belong together come sooner than this.
     static let delay = 0.5
+    /// The connection has to be there by then, also from the change.
+    static let latest = 1.2
+    /// ... and take no longer. Another change that loses the answer to a CONNECT costs about
+    /// five round trips more, so 0.3 s.
+    static let roundTrip = 0.06
+    /// Without other changes before the network was lost.
+    static let calm = Duration.seconds(10)
 
     private enum Stage { case dialing, handshake, up }
     private let lock = NSCondition()
@@ -20,28 +31,33 @@ final class EarlyReconnect {
     private var onThisNetwork = false // it got to `stage` since the last network change
     private var unanswered = false    // a CONNECT may have handed the server a new key
     private var trying = false
-    private var began: ContinuousClock.Instant? // the last early try
+    private var lastChange: ContinuousClock.Instant?
+    private var allowed = false       // for the last change, until the normal try
     private var late = false          // still trying after the 2 s
     private var retryDue = false
     private var held = false          // no CONNECT until OpenConnect is told to reconnect or stop
     private var off = false
     private var stopped = false
 
+    /// Whether there may be an early try. Not while the server may hold a key it hasn't confirmed.
+    var isAllowed: Bool { lock.withLock { allowed && !off && !held && !unanswered } }
+
     /// Whether to reconnect now. If OpenConnect has reached the server on this network by
-    /// itself, that's the early try. Not while the server may hold a key it hasn't confirmed.
-    func begin(at now: ContinuousClock.Instant = .now) -> Bool {
+    /// itself, that's the early try.
+    func begin() -> Bool {
         lock.withLock {
-            guard !off, !held, !unanswered else { return false }
-            (trying, began) = (true, now)
+            guard allowed, !off, !held, !unanswered else { return false }
+            trying = true
             return !onThisNetwork || stage == .dialing
         }
     }
 
     func networkChanged(online: Bool, at now: ContinuousClock.Instant = .now) {
         lock.withLock {
-            // Also just after the 2 s, when the normal one wouldn't have reached it yet.
-            let recent = began.map { now - $0 < .seconds(5) } ?? false
-            if trying || recent, unanswered || (onThisNetwork && stage != .dialing) { off = true }
+            // The network that follows a loss is one change with it.
+            if !online || !allowed { allowed = !online && lastChange.map { now - $0 > Self.calm } ?? true }
+            lastChange = now
+            if trying, unanswered || (onThisNetwork && stage != .dialing) { off = true }
             if trying, online {
                 held = !stopped && !unanswered && !(onThisNetwork && stage == .up)
                 trying = false
@@ -52,17 +68,17 @@ final class EarlyReconnect {
 
     /// The usual 2 s are over: whether to reconnect. Not if the early try got through, or its
     /// CONNECT is unanswered: if that fails, `saw` says so. A handshake that isn't done by
-    /// then may never be, on a network that swallows it, so the normal try doesn't wait.
-    ///
-    /// The 2 s don't count sleep: after more than a nap in them, the connection may be dead.
+    /// then may never be, on a network that swallows it, so the normal try doesn't wait. And
+    /// if the phone slept meanwhile, the connection may have been forgotten.
     func settled(at now: ContinuousClock.Instant = .now) -> Bool {
         lock.withLock {
-            guard trying, let began else { return true }
+            allowed = false
+            guard trying else { return true }
             let reached = onThisNetwork ? stage : .dialing
             if unanswered, reached == .handshake { late = true; return false }
             trying = false
             if reached == .handshake { off = true }
-            return reached != .up || now - began > .seconds(30)
+            return reached != .up || lastChange.map { now - $0 > .seconds(3) } ?? false
         }
     }
 

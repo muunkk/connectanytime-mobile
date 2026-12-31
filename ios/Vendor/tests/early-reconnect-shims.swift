@@ -35,6 +35,32 @@ final class NWPathMonitor {
     static func report(_ path: NWPath) { lock.withLock { self.path = path; current?.deliver(path) } }
 }
 
+/// The provider's own connection, to see how far the server is.
+final class NWConnection {
+    enum State { case ready, failed }
+    struct EstablishmentReport { struct Handshake { let handshakeDuration: TimeInterval }; let handshakes: [Handshake] }
+    var stateUpdateHandler: ((State) -> Void)?
+    private var took = 0.01, cancelled = false // on the provider's queue
+    init(host: Network.NWEndpoint.Host, port: Network.NWEndpoint.Port, using: NWParameters) {
+        expect("\(host):\(port)" == "192.0.2.10:8443", "it connected to \(host):\(port)")
+    }
+    func start(queue: DispatchQueue) {
+        Record.add("probe")
+        var lookup = 0.0
+        switch Record.net {
+        case .refuses, .swallows: return
+        case .works(let tcp, _, _): took = tcp
+        case .slowLookup(let s): lookup = s
+        default: break
+        }
+        queue.asyncAfter(deadline: .now() + lookup + took) { if !self.cancelled { self.stateUpdateHandler?(.ready) } }
+    }
+    func requestEstablishmentReport(queue: DispatchQueue, completion: @escaping (EstablishmentReport?) -> Void) {
+        queue.async { completion(.init(handshakes: [.init(handshakeDuration: self.took)])) }
+    }
+    func cancel() { cancelled = true }
+}
+
 // MARK: OpenConnect
 
 /// How far a connection attempt gets on the network the phone is on.
@@ -42,6 +68,8 @@ enum Net {
     case works(tcp: Double, tls: Double, answer: Double)
     case refuses                 // the connection fails at once
     case swallows                // it hangs, as on a network that isn't ready yet
+    case losesNext               // the provider's own connection works, but OpenConnect's hangs
+    case slowLookup(Double)      // only for the provider's own
     case stallsInTLS(Double)     // ... in the TLS handshake, for that long, and then fails
     case dropsConnect(after: Double)
     case neverAnswers            // it gets as far as the CONNECT
@@ -87,7 +115,7 @@ final class Client {
         func fail() -> Bool { log("sleep 10s, remaining timeout 1800s"); _ = wait(10); return false }
         switch net {
         case .refuses: return fail()
-        case .swallows: guard wait(60) else { return false }; return fail()
+        case .swallows, .losesNext: guard wait(60) else { return false }; return fail()
         case .works(let tcp, _, _): guard wait(tcp) else { return false }
         default: break
         }
@@ -126,8 +154,11 @@ func ocb_reconnect(_ s: OpaquePointer) { Record.add("kick"); client(s).tell(stop
 func ocb_cancel(_ s: OpaquePointer) { client(s).tell(stop: true) }
 func ocb_detach(_ s: OpaquePointer) { client(s).tell(stop: true) }
 func ocb_cancel_unless_answered(_ s: OpaquePointer) -> Bool { false }
-func ocb_session_saved(_ s: OpaquePointer, _ out: inout ocb_saved) -> Int32 { -1 } // what's saved stays as it is
-func ocb_saved_free(_ saved: inout ocb_saved) {}
+func ocb_session_saved(_ s: OpaquePointer, _ out: inout ocb_saved) -> Int32 {
+    (out.url, out.cookie, out.dnsname, out.ip) = (strdup("https://192.0.2.10:8443/"), strdup("a"), strdup("192.0.2.10"), strdup("192.0.2.10"))
+    return 0
+}
+func ocb_saved_free(_ saved: inout ocb_saved) { [saved.url, saved.cookie, saved.dnsname, saved.ip].forEach { free($0) } }
 func ocb_get_config(_ s: OpaquePointer, _ out: inout ocb_config) -> Int32 { out.key = strdup("same"); return 0 }
 func ocb_config_free(_ c: inout ocb_config) { free(c.key); c.key = nil }
 func ocb_find_utun_fd() -> Int32 { 5 }

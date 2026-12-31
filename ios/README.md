@@ -29,8 +29,9 @@ Sister project: [ConnectAnytime for macOS](https://github.com/muunkk/connectanyt
   and the VPN reconnects with the session it already has, like Cisco's client. No new
   login, no new Duo push, as long as the server still holds the session. It usually
   reconnects within seconds. After a change it waits 2 s in case more follow, or 0.5 s if
-  there was no network before (`scripts/test-early-reconnect.sh`). It keeps trying through any number of network changes and
-  any time offline, and only stops once the server says the session is over (or it can't
+  there was no network before and the server is near
+  (`scripts/test-early-reconnect.sh`). It keeps trying through any number of network
+  changes and any time offline, and only stops once the server says the session is over (or it can't
   reach the server for 30 awake minutes with a network). Meanwhile traffic waits rather
   than bypassing the VPN. If the server gives the phone a new VPN address when it
   reconnects, the tunnel switches to it instead of disconnecting.

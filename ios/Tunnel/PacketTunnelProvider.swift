@@ -663,12 +663,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.pendingReconnect = work
             self.queue.asyncAfter(deadline: .now() + 2, execute: work)
             guard last == "offline" else { return }
-            self.queue.asyncAfter(deadline: .now() + EarlyReconnect.delay) { [weak self] in
-                guard let self, !work.isCancelled, self.tunFD >= 0, !self.stopping, !self.givingUp,
-                      self.pendingRejoin == nil, self.session != nil, self.earlyReconnect.begin() else { return }
-                self.log("Reconnecting with the existing session")
-                self.kickReconnect(early: true)
-            }
+            self.queue.asyncAfter(deadline: .now() + EarlyReconnect.delay) { [weak self] in self?.reconnectEarly(before: work) }
         }
         pathMonitor = monitor
         monitor.start(queue: queue)
@@ -678,6 +673,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         timer.setEventHandler { [weak self] in self?.checkReconnect() }
         timer.resume()
         watchdog = timer
+    }
+
+    /// Reconnects before `work` does, if the server turns out to be near on this network.
+    private func reconnectEarly(before work: DispatchWorkItem) {
+        guard canReconnectEarly(before: work), let s = session else { return }
+        var saved = ocb_saved()
+        guard ocb_session_saved(s, &saved) == 0 else { return }
+        let url = URL(string: String(cString: saved.url))
+        ocb_saved_free(&saved)
+        guard let host = url?.host, let port = Network.NWEndpoint.Port(rawValue: UInt16(url?.port ?? 443)) else { return }
+        let outside = NWParameters.tcp
+        outside.prohibitedInterfaceTypes = [.other, .loopback] // as in watchNetwork
+        let probe = NWConnection(host: .init(host), port: port, using: outside)
+        probe.stateUpdateHandler = { [weak self, weak probe] state in
+            guard case .ready = state, let self else { return }
+            probe?.requestEstablishmentReport(queue: self.queue) { report in
+                probe?.cancel()
+                guard let took = report?.handshakes.first?.handshakeDuration, took > 0, took <= EarlyReconnect.roundTrip,
+                      self.canReconnectEarly(before: work), self.earlyReconnect.begin() else { return }
+                self.log("Reconnecting with the existing session")
+                self.kickReconnect(early: true)
+            }
+        }
+        probe.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + (EarlyReconnect.latest - EarlyReconnect.delay)) { probe.cancel() }
+    }
+
+    private func canReconnectEarly(before work: DispatchWorkItem) -> Bool {
+        !work.isCancelled && tunFD >= 0 && !stopping && !givingUp && pendingRejoin == nil && session != nil && earlyReconnect.isAllowed
     }
 
     /// `attempt`: OpenConnect is starting a connection attempt, so the watchdog
