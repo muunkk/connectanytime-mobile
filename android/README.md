@@ -535,7 +535,8 @@ browsing uses the VPN.
   - the link's own network;
   - your home network, `192.168.68.0/22` by default. Edit it under **Edit home network**:
     up to 16 IPv4 ranges, separated by commas.
-- **Everything else:** `PROXY <address>:1080; DIRECT`.
+- **Everything else:** `PROXY <address>:1080; DIRECT`. Chrome, and browsers built on it, get
+  `PROXY <address>:1081; PROXY <address>:1080; DIRECT`.
 - **No lookups.** The file only compares literal addresses with these ranges, itself, and
   never calls `isInNet` or `dnsResolve`. On Apple devices `isInNet` looks addresses up even
   when given a literal. Names are matched as written, with any final dot ignored. So a custom
@@ -553,7 +554,19 @@ only while that link is sharing and the VPN is connected.
 On Automatic, so that `DIRECT` takes over when the VPN can't be used, the proxy stops
 listening while the VPN reconnects and starts again once it's connected. Connections that
 are already open keep going. iOS falls back to `DIRECT` only when it can't connect to the
-proxy at all, not when the proxy accepts and then fails. On Manual nothing changes: during a
+proxy at all, not when the proxy accepts and then fails.
+
+Chrome skips a proxy for 5 minutes after one refused connection, so even a one-second
+reconnect would take it off the VPN that long. Port 1081 is for that: it does the same as
+1080, but during a reconnect new connections wait there up to 5 seconds and use the VPN if
+it comes back. If it doesn't, the port closes too, and whoever was waiting is made to ask
+again and goes direct: plain HTTP requests get a 421, everything else a reset. Nothing is
+sent for them before that. When you disconnect or turn sharing off, nobody waits. The phone
+tells browsers apart by the `User-Agent` they load the file with. Apple's system loads it
+for Safari and apps, so those keep 1080 and go direct at once. If another app has port 1081,
+everyone gets 1080.
+
+On Manual nothing changes and only 1080 is open: during a
 reconnect the proxy keeps taking requests, which often go through once the tunnel is back a
 few seconds later. When sharing or the VPN is off, nothing listens in either mode.
 

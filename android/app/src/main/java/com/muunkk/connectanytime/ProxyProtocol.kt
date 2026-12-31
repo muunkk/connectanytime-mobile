@@ -172,8 +172,18 @@ internal object ProxyProtocol {
         require(http.origin)
         val body = file.toByteArray(Charsets.UTF_8)
         output.write(("HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n" +
-            "Content-Length: ${body.size}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+            "Content-Length: ${body.size}\r\nVary: User-Agent\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
         if (!http.head.first.startsWith("HEAD ")) output.write(body)
+        output.flush()
+    }
+    /** Makes Chrome send a plain HTTP request again on a new connection, whatever the method, body or redirect mode. */
+    fun askAgain(input: InputStream, output: OutputStream, request: Head) {
+        // Closing with some of an upload unread would reset the connection before Chrome sees the reply.
+        body(input, object : OutputStream() {
+            override fun write(b: Int) {}
+            override fun write(b: ByteArray, off: Int, len: Int) {}
+        }, request)
+        output.write("HTTP/1.1 421 Misdirected Request\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
         output.flush()
     }
     fun writeHead(output: OutputStream, head: Head, chunked: Boolean = head.chunked()) {

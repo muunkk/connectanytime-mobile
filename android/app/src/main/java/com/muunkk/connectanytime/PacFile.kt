@@ -36,7 +36,16 @@ internal fun parseDirectRanges(text: String): List<Ipv4Range>? {
 internal const val PAC_PATH = "/proxy.pac"
 internal fun pacUrl(address: String, port: Int) = "http://$address:$port$PAC_PATH"
 
-internal fun pacFile(proxyAddress: String, port: Int, link: Ipv4Range, home: List<Ipv4Range>): String {
+/**
+ * Whether whoever asks for the PAC file gets the port that waits for a short reconnect. Chrome and browsers built on
+ * it fetch the file themselves, with their own User-Agent, and skip a proxy for 5 minutes after one refused
+ * connection. For Safari and Apple's apps the system fetches it (CFNetworkAgent), and they don't skip it. Anything
+ * else isn't known to need the wait.
+ */
+internal fun waitsForReconnect(request: ProxyProtocol.Head) = request.values("user-agent").any { "Chrome/" in it }
+
+/** [waitingPort]: tried before [port], for whom it helps. */
+internal fun pacFile(proxyAddress: String, port: Int, link: Ipv4Range, home: List<Ipv4Range>, waitingPort: Int? = null): String {
     require(Ipv4Range.parse("$proxyAddress/32") != null && port in 1..65535)
     val ranges = listOf(Ipv4Range.parse("100.64.0.0/10")!!) + home + link
     // Addresses are compared here as numbers. Not isInNet: Apple's calls dnsResolve even for a
@@ -87,7 +96,7 @@ internal fun pacFile(proxyAddress: String, port: Int, link: Ipv4Range, home: Lis
             if (ip >= 0) {
                 ${ranges.joinToString("\n                ") { "if (inRange(ip, ${it.address.toLong() and 0xFFFFFFFFL}, ${1L shl (32 - it.prefix)})) return \"DIRECT\"; // $it" }}
             }
-            return "PROXY $proxyAddress:$port; DIRECT";
+            return "${if (waitingPort == null) "" else "PROXY $proxyAddress:$waitingPort; "}PROXY $proxyAddress:$port; DIRECT";
         }
     """.trimIndent().replace('§', '$') + "\n"
 }
