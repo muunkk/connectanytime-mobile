@@ -103,7 +103,7 @@ class TetherProxyTest {
         val port = java.net.ServerSocket(0, 1, address).use { it.localPort }
         val binding = TetherProxy.Binding("usb0", TetherLink.Usb, address, 24)
         var present = true
-        val proxy = TetherProxy(service, app, port, waitMs = 0) { if (present) setOf(binding) else emptySet() }
+        val proxy = TetherProxy(service, app, port) { if (present) setOf(binding) else emptySet() }
         val reconcile = TetherProxy::class.java.getDeclaredMethod("reconcile").apply { isAccessible = true }
         fun scan(connected: Boolean, reconnecting: Boolean) {
             proxy.state(connected, reconnecting)
@@ -162,7 +162,7 @@ class TetherProxyTest {
         val address = java.net.InetAddress.getByName("127.0.0.1")
         val port = java.net.ServerSocket(0, 1, address).use { it.localPort }
         val binding = TetherProxy.Binding("usb0", TetherLink.Usb, address, 24)
-        val proxy = TetherProxy(service, app, port, waitMs = 0) { setOf(binding) }
+        val proxy = TetherProxy(service, app, port) { setOf(binding) }
         val reconcile = TetherProxy::class.java.getDeclaredMethod("reconcile").apply { isAccessible = true }
         fun scan(connected: Boolean, reconnecting: Boolean) { proxy.state(connected, reconnecting); reconcile.invoke(proxy) }
         fun accepts() { java.net.Socket().use { it.connect(java.net.InetSocketAddress(address, port), 1000) } }

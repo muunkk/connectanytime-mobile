@@ -147,7 +147,7 @@
     <string name="setup_manual">Manual</string>
     <string name="setup_automatic">Automatic</string>
     <string name="setup_manual_help">Enter the server and port below on the device. Everything that follows the proxy goes through the VPN, including your tailnet and home network, which it can\'t reach that way.</string>
-    <string name="setup_automatic_help">The device loads its rules from this phone. Your tailnet, home network and names like truenas go direct; everything else goes through the VPN. Once the device has the rules, it should go direct while the VPN is off or takes more than a few seconds to reconnect.</string>
+    <string name="setup_automatic_help">The device loads its rules from this phone. Your tailnet, home network and names like truenas go direct; everything else goes through the VPN. Once the device has the rules, it should go direct while the VPN reconnects or is off. Chrome first waits a few seconds for a reconnect.</string>
     <string name="setup_same">Set every device the same way: this choice also decides what this phone does while the VPN reconnects.</string>
     <string name="setup_direct">Direct: Tailscale (100.64.0.0/10, .ts.net), .local and plain names, this connection\'s own network, and home %1$s. Names are matched as written, so a custom domain goes through the VPN even if it points home.</string>
     <string name="setup_direct_no_home">Direct: Tailscale (100.64.0.0/10, .ts.net), .local and plain names, and this connection\'s own network. Names are matched as written, so a custom domain goes through the VPN even if it points home.</string>
