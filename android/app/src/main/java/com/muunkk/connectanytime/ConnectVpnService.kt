@@ -160,6 +160,7 @@ class ConnectVpnService : VpnService() {
             state("Connecting… approve Duo on your phone")
             var saved = savedSession()
             var refused = false
+            var unanswered = false
             if (saved != null) {
                 for (attempt in 1..4) {
                     refreshNetwork()
@@ -173,6 +174,7 @@ class ConnectVpnService : VpnService() {
                     val result = resume(checkNotNull(saved), retryAt)
                     if (result == 0) break
                     checkNotStopping()
+                    unanswered = result == NativeBridge.UNREACHABLE
                     if (result == NativeBridge.SESSION_ENDED) { store.clearSession(); saved = null; refused = true; break }
                     // Connect tapped during an early resume: still try the scheduled one
                     // before a password and Duo.
@@ -217,7 +219,18 @@ class ConnectVpnService : VpnService() {
                     log(getString(R.string.try_again, message))
                     val wait = attempt * 3_000L
                     val offline = saved?.takeIf { underlying == null }
-                    if (offline == null) { pause(wait); continue }
+                    if (offline == null) {
+                        // The network is up but the server can't be reached: keep trying the
+                        // session until the next login is due, unless the server answered.
+                        val retryAt = SystemClock.uptimeMillis() + wait
+                        val again = saved?.takeIf { unanswered }?.let { rejoinBefore(it, retryAt) }
+                        if (again == 0) { rejoined = true; break }
+                        // It answered, so only a login is left. One that gets through replaces
+                        // the stored session; otherwise the next start asks about it again.
+                        if (again != NativeBridge.UNREACHABLE) unanswered = false
+                        pause(stopSignal.remaining(retryAt))
+                        continue
+                    }
                     // With no network, nothing reached the server. Rejoin as soon as a
                     // validated one returns. A password and Duo keep the schedule: a link
                     // that comes and goes mustn't use one up.
@@ -226,6 +239,7 @@ class ConnectVpnService : VpnService() {
                     if (early == 0) { rejoined = true; break }
                     checkNotStopping()
                     if (early == NativeBridge.SESSION_ENDED) { store.clearSession(); saved = null }
+                    unanswered = early == NativeBridge.UNREACHABLE
                     pause(stopSignal.remaining(retryAt))
                 }
                 if (!rejoined) saved = null
@@ -340,6 +354,26 @@ class ConnectVpnService : VpnService() {
         refreshNetwork(network)
         return retryAt
     }
+
+    /** Tries [saved] once a second until the login due at [retryAt], for as long as the server
+     *  doesn't answer: rejoining needs no password or Duo. A try still going by then is
+     *  detached, so the login starts exactly when it would have. One made later could reach the
+     *  server where it otherwise wouldn't have, and send a Duo push nobody expects. */
+    private fun rejoinBefore(saved: SavedSession, retryAt: Long): Int {
+        var next = SystemClock.uptimeMillis() + 500
+        // Under 0.4 s is too little to get through. And as in awaitStartupNetwork, not if
+        // nothing could stop it.
+        while (retryAt - next >= 400) {
+            pause(stopSignal.remaining(next))
+            refreshNetwork()
+            if (!native.lookupCanStop()) break
+            val result = resume(saved, retryAt)
+            if (result != NativeBridge.UNREACHABLE) return result
+            checkNotStopping()
+            next = maxOf(next + 1_000, SystemClock.uptimeMillis())
+        }
+        return NativeBridge.UNREACHABLE
+    }
     private fun resume(saved: SavedSession, deadline: Long? = null): Int {
         var (result, error) = resumeWith(saved.native(), deadline)
         if (result == NativeBridge.SESSION_ENDED && saved.candidate.isNotEmpty()) {
@@ -367,7 +401,8 @@ class ConnectVpnService : VpnService() {
         val late = synchronized(sessionLock) { returned = true; detached }
         // Detached just as it succeeded: the connection would drop as soon as it ran.
         // The scheduled resume is due now, so leave it to that.
-        if (result == 0 && late && deadline != null) result = NativeBridge.UNREACHABLE
+        // Nor is a stop at the deadline an answer from the server.
+        if (late && deadline != null && result != NativeBridge.SESSION_ENDED) result = NativeBridge.UNREACHABLE
         if (result == 0) return result to ""
         val error = native.error(s).ifEmpty { "Timed out." }
         freeSession()
