@@ -70,6 +70,14 @@ final class EarlyReconnectTests: XCTestCase {
         XCTAssertFalse(early.takeRetry())
     }
 
+    func testAnAnswerAfterTheTwoSecondsIsNotAWastedTry() {
+        start(); reach(tls); early.beforeConnect()
+        XCTAssertFalse(early.settled())
+        reach(answer)
+        lose(at: .now + .seconds(20))
+        XCTAssertTrue(early.isAllowed)
+    }
+
     func testAChangeAfterTheConnectEndsEarlyTries() {
         start(); reach(tls); early.beforeConnect(); reach(answer)
         early.networkChanged(online: true)

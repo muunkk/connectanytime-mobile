@@ -92,6 +92,7 @@ final class EarlyReconnect {
                 (stage, onThisNetwork) = (.handshake, true)
             } else if line.hasPrefix("Got CONNECT response") {
                 (stage, onThisNetwork, unanswered) = (.up, true, false)
+                if late { (trying, late) = (false, false) }
             } else if line.hasPrefix("sleep ") {
                 if trying, onThisNetwork, stage == .handshake { off = true }
                 stage = .dialing
