@@ -1,0 +1,121 @@
+--- a/ssl.c
++++ b/ssl.c
+@@ -77,3 +77,112 @@
+ 
++static int set_tcp_nodelay(struct openconnect_info *vpninfo, int ssl_sock);
++
++/* Milliseconds, also counting time asleep. */
++static int64_t connect_clock(void)
++{
++#ifdef CLOCK_BOOTTIME
++	const clockid_t clock = CLOCK_BOOTTIME;
++#else
++	const clockid_t clock = CLOCK_MONOTONIC; /* Darwin's includes sleep */
++#endif
++	struct timespec now = { 0 };
++
++	clock_gettime(clock, &now);
++	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++/* Starts another TCP connection to the same address, without waiting for it. */
++static int dial_again(struct openconnect_info *vpninfo, const struct sockaddr *addr, socklen_t addrlen)
++{
++	int fd = socket(addr->sa_family, SOCK_STREAM, IPPROTO_TCP);
++
++	if (fd < 0)
++		return -1;
++	set_fd_cloexec(fd);
++	set_tcp_nodelay(vpninfo, fd);
++	if (fd < FD_SETSIZE && !set_sock_nonblock(fd)) {
++		if (vpninfo->protect_socket)
++			vpninfo->protect_socket(vpninfo->cbdata, fd);
++		if (!connect(fd, addr, addrlen) || connect_pending())
++			return fd;
++	}
++	closesocket(fd);
++	return -1;
++}
++
++/* Waits for connect() on this socket, or a command. The kernel repeats an unanswered SYN ever
++ * more rarely, and a network that comes back in between has to wait for the next one: iOS sends
++ * them 1, 2, 3, 4, 5, 7, 11, 19 and 35 s after the first, Android after 1, 3, 7, 15 and 31 s. A
++ * new socket starts with a SYN, so try one now and then in the gaps. It's closed before the
++ * kernel repeats its SYN, so each adds just one.
++ *
++ * The first socket stays open and decides when to give up. If another connects before it, that
++ * one takes its place. */
++static int wait_connected(struct openconnect_info *vpninfo, int sockfd,
++			  const struct sockaddr *addr, socklen_t addrlen)
++{
++	static const int again[] = { 6000, 9000, 13000, 17000, 23000, 28000, 45000 };
++	const int tries = sizeof(again) / sizeof(again[0]);
++	int64_t began = connect_clock(), closes = 0;
++	int next = 0, second = -1, ret = 0;
++
++	while (1) {
++		int64_t elapsed = connect_clock() - began, left;
++		struct timespec ts;
++		fd_set rd_set, wr_set;
++		int maxfd;
++
++		if (second >= 0 && elapsed >= closes) {
++			closesocket(second);
++			second = -1;
++		}
++		if (second < 0 && next < tries && elapsed >= again[next]) {
++			second = dial_again(vpninfo, addr, addrlen);
++			closes = elapsed + 900;
++			/* After a sleep, one is enough. */
++			while (next < tries && again[next] <= elapsed)
++				next++;
++		}
++		left = (second >= 0 ? closes : next < tries ? again[next] : elapsed) - elapsed;
++		ts.tv_sec = left / 1000;
++		ts.tv_nsec = left % 1000 * 1000000;
++
++		FD_ZERO(&rd_set);
++		FD_ZERO(&wr_set);
++		FD_SET(sockfd, &wr_set);
++		if (second >= 0)
++			FD_SET(second, &wr_set);
++		maxfd = MAX(sockfd, second);
++		cmd_fd_set(vpninfo, &rd_set, &maxfd);
++		if (pselect(maxfd + 1, &rd_set, &wr_set, NULL, left ? &ts : NULL, NULL) < 0) {
++			if (errno == EINTR)
++				continue;
++			break;
++		}
++		if (is_cancel_pending(vpninfo, &rd_set)) {
++			vpn_progress(vpninfo, PRG_ERR, _("Socket connect cancelled\n"));
++			ret = -EINTR;
++			break;
++		}
++		if (FD_ISSET(sockfd, &wr_set))
++			break;
++		if (second >= 0 && FD_ISSET(second, &wr_set)) {
++			struct sockaddr_storage peer;
++			socklen_t len = sizeof(peer);
++			int up = !getpeername(second, (void *)&peer, &len) && dup2(second, sockfd) >= 0;
++
++			closesocket(second);
++			second = -1;
++			if (up) {
++				set_fd_cloexec(sockfd);
++				break;
++			}
++		}
++	}
++	if (second >= 0)
++		closesocket(second);
++	return ret;
++}
++
+ /* Windows is interminably horrid, and has disjoint errno spaces.
+  * So if we return a positive value, that's a WSA Error and should
+@@ -115,3 +224,5 @@
+ #endif
++		if (wait_connected(vpninfo, sockfd, addr, addrlen))
++			return -EINTR;
+ 		cmd_fd_set(vpninfo, &rd_set, &maxfd);
+ 		while (select(maxfd + 1, &rd_set, &wr_set, &ex_set, NULL) < 0) {

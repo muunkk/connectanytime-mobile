@@ -49,6 +49,11 @@ AnyConnect protocol. It logs in to `vpn.shanghai.nyu.edu` with your NetID, passw
 `push` (Duo). It checks the server's certificate against iOS's trust store, then routes
 traffic through the tunnel.
 
+If a new connection's first packet (its SYN) is lost, the phone sends it again ever more rarely. So
+after 6 s without a connection, the VPN also tries a second one in the gaps between those
+packets, at most seven times in 45 s. The first stays open, and whichever connects first is
+used (`../shared/patches/openconnect-zz-syn-gaps.patch`). TLS starts only after that.
+
 To come back without Duo after iOS stops or restarts the VPN extension, the extension
 saves the session and rejoins it. The session's cookie carries a key (OpenConnect's
 STRAP key), and every reconnect hands the server a new one. OpenConnect 9.21 leaves the
