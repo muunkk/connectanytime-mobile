@@ -44,4 +44,5 @@ run_test() {
 
 build patched "${PATCHES[@]}"
 run_test patched ../../shared/http-retry-test.c -Werror
+run_test patched ../../shared/dns-retry-test.c -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 run_test patched tests/strap-cookie-test.c
