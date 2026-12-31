@@ -15,6 +15,7 @@ import java.net.InetAddress
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 class ConnectVpnService : VpnService() {
     private val queue = Executors.newSingleThreadScheduledExecutor()
@@ -31,6 +32,11 @@ class ConnectVpnService : VpnService() {
     private val app get() = application as ConnectApp
     private val store get() = app.store
     private fun log(s: String) = app.log.add(s)
+    /** The saved session's server name and address, which it keeps, and how many times the
+     *  session has been saved. Under sessionLock. */
+    private var savedAddress = "" to ""
+    private var saves = 0
+    private val boundedSave = BoundedSave()
     /** The VPN interfaces: the one OpenConnect uses, and one it is switching to. */
     private val tuns = TunHandoff<ParcelFileDescriptor> { runCatching { it.close() } }
     /** Settings of the newest established interface. */
@@ -240,13 +246,30 @@ class ConnectVpnService : VpnService() {
         store.clearSession()
         return null
     }
+    /** Saves the new key that the reconnect of run [token] is about to send, beside the
+     *  accepted one. Encrypts outside sessionLock, which the main thread takes to stop: the
+     *  Keystore can be slow. So check again before writing. Disconnect or the end of this
+     *  run may have cleared the session, and a later save has everything this one has. */
+    private fun saveNewKey(token: Int) {
+        fun current() = token == generation && session != 0L && !logout && !store.disconnected
+        val (withNewKey, seen) = synchronized(sessionLock) {
+            if (!current()) return
+            val values = native.saved(session)
+            check(values[0].isNotBlank() && values[1].isNotBlank()) { getString(R.string.no_session) }
+            SavedSession(server, user, values[0], values[1], savedAddress.first, savedAddress.second, values[4]) to saves
+        }
+        val sealed = store.sealSession(withNewKey)
+        synchronized(sessionLock) { if (current() && saves == seen) { store.saveSealedSession(sealed); saves++ } }
+    }
     /** [login]: a new session, saved with its login time. Rejoins and reconnects keep theirs. */
     private fun saveSession(previous: SavedSession?, login: Boolean = false) = synchronized(sessionLock) {
         if (logout || store.disconnected) { store.clearSession(); return@synchronized }
         val values = native.saved(session)
         check(values[0].isNotBlank() && values[1].isNotBlank()) { getString(R.string.no_session) }
-        store.saveSession(SavedSession(server, user, values[0], values[1], previous?.dnsName ?: values[2], previous?.ip ?: values[3], values[4]),
+        savedAddress = (previous?.dnsName ?: values[2]) to (previous?.ip ?: values[3])
+        store.saveSession(SavedSession(server, user, values[0], values[1], savedAddress.first, savedAddress.second, values[4]),
             loginAt = if (login) System.currentTimeMillis() else null)
+        saves++
     }
     private fun newSession(password: String): Long = synchronized(sessionLock) {
         checkNotStopping()
@@ -272,6 +295,16 @@ class ConnectVpnService : VpnService() {
             override fun nextTun(): Int = if (token != generation) -1 else tuns.take()?.fd ?: -1
             override fun verify(chain: Array<ByteArray>, hostname: String) = PlatformTrust.verify(chain, hostname)
             override fun protectSocket(fd: Int) = protect(fd)
+            // OpenConnect's thread. Android may kill the app before the server answers, and by
+            // then the server may hold the new key. If it can't be saved, reconnect anyway:
+            // staying offline is worse than the login that a kill just then would cost.
+            override fun saveNewKey(): Boolean = try {
+                boundedSave.run { saveNewKey(token) }
+                true
+            } catch (e: Exception) {
+                log(getString(R.string.save_session_failed, if (e is TimeoutException) getString(R.string.save_slow) else safeMessage(e)))
+                false
+            }
         }
         val bytes = password.toByteArray(Charsets.UTF_8)
         try {

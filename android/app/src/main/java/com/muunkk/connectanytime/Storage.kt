@@ -134,20 +134,31 @@ class Store(private val context: Context) {
         set(v) { check(prefs.edit().putString("runStamp", v).commit()) }
     val hasSession get() = prefs.contains("session")
     val hasPassword get() = prefs.contains("password")
-    private fun key(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        return (ks.getKey("connectanytime", null) as? SecretKey) ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
+    private fun existingKey(): SecretKey? =
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.getKey("connectanytime", null) as? SecretKey
+    /** Locks only to make a missing key, so two callers can't each make one. */
+    private fun key(): SecretKey = existingKey() ?: synchronized(this) {
+        existingKey() ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
             init(KeyGenParameterSpec.Builder("connectanytime", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setRandomizedEncryptionRequired(true).build())
         }.generateKey()
     }
-    /** [also] goes in the same commit, so it's saved with the value or not at all. */
-    @Synchronized private fun write(name: String, value: String, also: (android.content.SharedPreferences.Editor) -> Unit = {}) {
+    private fun seal(name: String, value: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()); updateAAD(name.toByteArray()) }
         val encrypted = cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-        check(prefs.edit().putString(name, Base64.encodeToString(encrypted, Base64.NO_WRAP)).also(also).commit())
+        return Base64.encodeToString(encrypted, Base64.NO_WRAP)
     }
+    /** [also] goes in the same commit, so it's saved with the value or not at all. */
+    @Synchronized private fun write(name: String, value: String, also: (android.content.SharedPreferences.Editor) -> Unit = {}) {
+        check(prefs.edit().putString(name, seal(name, value)).also(also).commit())
+    }
+    /** A rejoined or reconnected session's [saveSession] in two halves, for a caller that must
+     *  not hold a lock while the Keystore works: this one can be slow, and writes nothing. It
+     *  doesn't hold this Store's either, which stopping takes to look for a saved session. */
+    fun sealSession(s: SavedSession): String = seal("session", s.json())
+    /** The other half. Only writes to disk. */
+    fun saveSealedSession(sealed: String) { check(prefs.edit().putString("session", sealed).commit()) }
     private fun read(name: String): String? {
         val value = prefs.getString(name, null) ?: return null
         val bytes = Base64.decode(value, Base64.NO_WRAP)

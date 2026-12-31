@@ -15,6 +15,9 @@ class NativeBridge {
         fun protectSocket(fd: Int): Boolean
         /** On OpenConnect's thread after [SWITCH_TUN]: the tun fd to switch to, or -1. */
         fun nextTun(): Int
+        /** On OpenConnect's thread: a reconnect is about to send the server the new key in
+         *  [saved]'s candidate, and waits for this. Whether the session is now on disk. */
+        fun saveNewKey(): Boolean
     }
     external fun setNetwork(handle: Long)
     external fun create(server: ByteArray, user: ByteArray, password: ByteArray, callbacks: Callbacks): Long

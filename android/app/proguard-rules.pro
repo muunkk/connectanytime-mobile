@@ -9,6 +9,7 @@
     boolean verify(byte[][], java.lang.String);
     boolean protectSocket(int);
     int nextTun();
+    boolean saveNewKey();
 }
 -keepclassmembers class * implements com.muunkk.connectanytime.NativeBridge$Callbacks {
     void onLog(byte[]);
@@ -16,6 +17,7 @@
     boolean verify(byte[][], java.lang.String);
     boolean protectSocket(int);
     int nextTun();
+    boolean saveNewKey();
 }
 # FindClass only uses java/lang/String and [B (platform types); no GetFieldID,
 # app class lookup or app constructors occur in jni.c. No further keeps needed.
