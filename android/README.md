@@ -182,6 +182,12 @@ During an established session:
   interface and gateways, so Wi-Fi to Wi-Fi changes are detected too.
 - Reconnect uses the existing cookie. A watchdog checks every ten seconds and
   re-kicks an attempt stuck for a minute.
+- After the phone sleeps, OpenConnect sends its usual dead-peer probe. If no answer comes
+  within about a round trip, 0.3 s at most, it opens a replacement connection, up to the TLS
+  handshake, and moves to it once it's ready (`openconnect-sleep-grace.patch`). At most
+  three are left unused before a day's break, as Cisco servers can block an address that
+  leaves connections unfinished; without one it reconnects after 0.3 s. If a round trip
+  takes over 0.2 s, it reconnects at once. Awake, the server's own interval applies.
 - If OpenConnect's connection ends, the service rejoins on a fresh connection.
   Backoff is 0, 5, 10, 20, 40, then 60 seconds, capped there; 120 seconds of quiet
   resets it. A network change brings a pending attempt forward.
