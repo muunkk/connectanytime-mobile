@@ -37,10 +37,14 @@ struct ocb_session {
     // openconnect-strap-cookie.patch) and may free the strings it came from.
     pthread_mutex_t saved_lock;
     char *saved[OCB_SAVED_COUNT];
+    ocb_save_fn save;
+    bool running;         // in ocb_run; this and the next only on its thread
+    bool candidate_saved; // the caller has saved[]'s candidate on disk
 };
 
 static void reconnected_cb(void *priv);
 static void stats_cb(void *priv, const struct oc_stats *stats);
+static void strap_candidate_cb(void *priv);
 static void snapshot_saved(ocb_session *s);
 static void wipe_free(char *p);
 static uint64_t physical_network;
@@ -129,6 +133,7 @@ ocb_session *ocb_new(const char *server, const char *user, const char *password,
     openconnect_set_loglevel(s->vpn, PRG_INFO);
     openconnect_set_reported_os(s->vpn, "android");
     openconnect_set_reconnected_handler(s->vpn, reconnected_cb);
+    openconnect_set_strap_candidate_handler(s->vpn, strap_candidate_cb);
     openconnect_set_stats_handler(s->vpn, stats_cb); // only ocb_switch_tun asks for stats
     s->cmd_fd = openconnect_setup_cmd_pipe(s->vpn);
     if (s->cmd_fd < 0) { ocb_free(s); return NULL; }
@@ -157,7 +162,7 @@ int ocb_resume(ocb_session *s, const char *url, const char *cookie, const char *
 static char *dup_or_empty(const char *v) { return strdup(v ? v : ""); }
 
 // Only on the thread that owns s->vpn: after ocb_connect or ocb_resume, in
-// reconnected_cb, and when ocb_run ends.
+// strap_candidate_cb and reconnected_cb, and when ocb_run ends.
 static void snapshot_saved(ocb_session *s) {
     const char *cookie = openconnect_get_cookie(s->vpn); // the key the server last accepted
     // The key a CONNECT presented without an answer, if it differs: the server may hold it.
@@ -180,6 +185,25 @@ static void snapshot_saved(ocb_session *s) {
     }
     pthread_mutex_unlock(&s->saved_lock);
     for (int i = 0; i < OCB_SAVED_COUNT; i++) wipe_free(next[i]);
+}
+
+void ocb_set_save_handler(ocb_session *s, ocb_save_fn save) { s->save = save; }
+
+// On ocb_run's thread, just before a CONNECT that presents a key the server hasn't
+// accepted (openconnect-strap-cookie.patch). Retries present the same key, so once it's
+// saved they don't wait again.
+static void strap_candidate_cb(void *priv) {
+    struct ocb_session *s = priv;
+    // ocb_connect and ocb_resume leave saving to their caller, once they've returned.
+    if (!s->running || !s->save) return;
+    if (s->candidate_saved) {
+        char *now = openconnect_strap_candidate_cookie(s->vpn);
+        bool same = now && s->saved[4] && !strcmp(now, s->saved[4]); // only this thread writes saved
+        wipe_free(now);
+        if (same) return;
+    }
+    snapshot_saved(s);
+    s->candidate_saved = s->save(s->ctx);
 }
 
 int ocb_session_saved(ocb_session *s, char *out[OCB_SAVED_COUNT]) {
@@ -291,9 +315,11 @@ int ocb_run(ocb_session *s, int tun_fd, int reconnect_timeout) {
     // stats_cb switches to) across rejoins.
     if (openconnect_setup_tun_fd(s->vpn, tun_fd)) return -EIO; // not -1: that's -EPERM, a 401
     int ret;
+    s->running = true;
     // Only a pause makes the mainloop return 0 (it closes its connections first).
     // Calling it again reconnects with the session cookie: no new login or Duo push.
     while ((ret = openconnect_mainloop(s->vpn, reconnect_timeout, RECONNECT_INTERVAL_MIN)) == 0) {}
+    s->running = false;
     // A reconnect may have got its 200 (so the server holds a new key) and then failed,
     // or sent a new key and heard nothing back: keep both for the caller to save.
     snapshot_saved(s);

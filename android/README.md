@@ -151,7 +151,16 @@ that key. Until a 200 settles it, every further CONNECT presents that same key
 rather than a newer one, so the server always holds one of two keys. The saved
 session keeps both, the accepted key and that candidate. A rejoin tries the accepted
 one, and only if it gets 401, the candidate: one more CONNECT at most, never a
-password or a Duo push. `scripts/test-strap-cookie.sh`
+password or a Duo push.
+
+Android can kill the app after the server took the key and before its answer arrived,
+so the candidate is saved before the request that sends it. OpenConnect calls the
+service just before that CONNECT and waits up to a second for the save. A Keystore that
+fails or takes longer doesn't stop the reconnect: only a kill during that one would then
+need a new login. A late save still finishes, but never after Disconnect or over a
+newer session. If a stop or a network change comes during the save, the request isn't
+sent: abandoned, it could still reach the server after a rejoin with the accepted key,
+which drops the candidate, and make that key useless. `scripts/test-strap-cookie.sh`
 tests login writes on the Mac and runs `Vendor/tests/strap-cookie-test.c`,
 which drives the real CONNECT code over an in-memory TLS session to check both cases.
 
@@ -316,7 +325,7 @@ system libraries remain dynamically required. APK and ELF support 16 KB pages.
 ### Release signing
 
 Release builds enable R8 code shrinking, optimization and obfuscation, plus resource
-shrinking. `app/proguard-rules.pro` keeps the native entry points and the four
+shrinking. `app/proguard-rules.pro` keeps the native entry points and the
 callbacks looked up by name in `jni.c`. `versionCode` and `versionName` come from
 `version.xcconfig` at the repository root, shared with iOS (see
 `../docs/releasing.md`, Shared version); the build description is derived from them.

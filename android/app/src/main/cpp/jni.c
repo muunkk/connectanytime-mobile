@@ -11,7 +11,7 @@ static JavaVM *vm;
 typedef struct {
     ocb_session *s;
     jobject callbacks;
-    jmethodID log, event, trust, protect, next_tun;
+    jmethodID log, event, trust, protect, next_tun, save;
     char error[512];
 } bridge;
 
@@ -118,6 +118,12 @@ static int next_tun_cb(void *ctx) {
     jint fd = (*c.env)->CallIntMethod(c.env, b->callbacks, b->next_tun);
     return leave(c) ? fd : -1;
 }
+// OpenConnect's thread, before a request that hands the server a new session key.
+static bool save_cb(void *ctx) {
+    bridge *b = ctx; callback_env c = enter(); if (!c.env) return false;
+    jboolean ok = (*c.env)->CallBooleanMethod(c.env, b->callbacks, b->save);
+    return leave(c) && ok;
+}
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *v, void *unused) {
     (void)unused; vm = v; return JNI_VERSION_1_6;
 }
@@ -135,6 +141,7 @@ JNIEXPORT jlong JNICALL API(create)(JNIEnv *e, jobject self, jbyteArray server, 
     b->trust = (*e)->GetMethodID(e, cls, "verify", "([[BLjava/lang/String;)Z");
     b->protect = (*e)->GetMethodID(e, cls, "protectSocket", "(I)Z");
     b->next_tun = (*e)->GetMethodID(e, cls, "nextTun", "()I");
+    b->save = (*e)->GetMethodID(e, cls, "saveNewKey", "()Z");
     (*e)->DeleteLocalRef(e, cls);
     char *s = from_utf8(e, server);
     char *u = from_utf8(e, user);
@@ -148,6 +155,7 @@ JNIEXPORT jlong JNICALL API(create)(JNIEnv *e, jobject self, jbyteArray server, 
     }
     free(s); free(u); free(p);
     if (!b->s) { (*e)->DeleteGlobalRef(e, b->callbacks); free(b); return 0; }
+    ocb_set_save_handler(b->s, save_cb);
     return (jlong)(intptr_t)b;
 }
 JNIEXPORT jint JNICALL API(connect)(JNIEnv *e, jobject self, jlong handle) {

@@ -70,6 +70,14 @@ int ocb_resume(ocb_session *s, const char *url, const char *cookie, const char *
 int ocb_session_saved(ocb_session *s, char *out[OCB_SAVED_COUNT]);
 void ocb_saved_free(char *saved[OCB_SAVED_COUNT]);
 
+/// During ocb_run, on its thread: a reconnect is about to send the server the new key now
+/// in ocb_session_saved's candidate. The request waits, so save the session (both cookies)
+/// and return true once it's on disk. The app may be killed before the answer comes, and
+/// the server may hold either key. The request goes out whatever this returns. After
+/// false, a retry with the same key asks again. Set it before ocb_run.
+typedef bool (*ocb_save_fn)(void *ctx);
+void ocb_set_save_handler(ocb_session *s, ocb_save_fn save);
+
 int ocb_get_config(ocb_session *s, ocb_config *out);
 void ocb_config_free(ocb_config *c);
 

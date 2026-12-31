@@ -14,6 +14,8 @@ static int failures;
 	if (cond) printf("ok   %s\n", what); \
 	else { printf("FAIL %s (line %d)\n", what, __LINE__); failures++; } } while (0)
 
+static void test_save_before_send(struct openconnect_info *vpninfo); /* below main */
+
 static void quiet(void *priv, int level, const char *fmt, ...) { (void)priv; (void)level; (void)fmt; }
 
 /* The server: replies to send, in order, then a dropped connection. */
@@ -242,6 +244,8 @@ int main(void)
 		free(presented);
 	}
 
+	test_save_before_send(vpninfo);
+
 	/* 6. A cookie without a STRAP key (server without STRAP, or an older format) is
 	 *    left alone. */
 	free(vpninfo->cookie);
@@ -250,4 +254,82 @@ int main(void)
 
 	printf(failures ? "%d FAILED\n" : "all passed\n", failures);
 	return failures ? 1 : 0;
+}
+
+/* The save handler: how often it ran, whether the request had gone out by then, and the
+ * key a client would have saved. */
+static struct openconnect_info *handler_vpninfo;
+static int handled, handled_late;
+static char *handled_key;
+static const char *commands = ""; /* that arrive while it's saving */
+static int command_fd = -1;
+static void on_candidate(void *priv)
+{
+	char *cookie = openconnect_strap_candidate_cookie(handler_vpninfo);
+	(void)priv;
+	handled++;
+	if (sent[0])
+		handled_late++;
+	free(handled_key);
+	handled_key = cookie ? resume_pubkey(cookie, NULL) : NULL;
+	free(cookie);
+	if (*commands && write(command_fd, commands, strlen(commands)) < 0)
+		exit(2);
+}
+
+/* A client killed after the server took a key but before the answer can only rejoin if it
+ * saved that key first: the handler has to run before every CONNECT that presents one. */
+static void test_save_before_send(struct openconnect_info *vpninfo)
+{
+	static const char *const ok_then_truncated[] = { "HTTP/1.1 200 OK" };
+	struct openconnect_info *rejoin = NULL;
+	char *first, *next;
+
+	handler_vpninfo = vpninfo;
+	openconnect_set_strap_candidate_handler(vpninfo, on_candidate);
+	connect_via(vpninfo, NULL, 0);
+	start_cstp_connection(vpninfo, 1);
+	first = sent_pubkey();
+	CHECK(handled == 1 && !handled_late && first && handled_key && !strcmp(handled_key, first),
+	      "the handler can save a new key before the request presents it");
+	connect_via(vpninfo, NULL, 0);
+	start_cstp_connection(vpninfo, 1);
+	CHECK(handled == 2 && !handled_late && handled_key && !strcmp(handled_key, first),
+	      "and again before a retry, in case that save failed");
+	connect_via(vpninfo, ok_then_truncated, 1);
+	start_cstp_connection(vpninfo, 1);
+	connect_via(vpninfo, NULL, 0);
+	start_cstp_connection(vpninfo, 1);
+	next = sent_pubkey();
+	CHECK(handled == 4 && !handled_late && next && strcmp(next, first) && !strcmp(handled_key, next),
+	      "after a 200, the next new key is saved first too");
+
+	/* Stopped while saving: a request sent now would be abandoned at once, and could reach
+	 * the server after a rejoin. The pause comes behind a request for statistics. */
+	command_fd = openconnect_setup_cmd_pipe(vpninfo);
+	for (int pause = 0; pause < 2; pause++) {
+		commands = pause ? (const char[]){ OC_CMD_STATS, OC_CMD_PAUSE, 0 } : (const char[]){ OC_CMD_DETACH, 0 };
+		connect_via(vpninfo, ok_then_truncated, 1);
+		CHECK(start_cstp_connection(vpninfo, 1) == -EINTR && !sent[0] && !strcmp(handled_key, next),
+		      pause ? "nor after a pause" : "nothing is sent after a stop that came while saving");
+		vpninfo->got_cancel_cmd = vpninfo->got_pause_cmd = 0;
+	}
+	commands = (const char[]){ OC_CMD_STATS, 0 };
+	connect_via(vpninfo, NULL, 0);
+	start_cstp_connection(vpninfo, 1);
+	free(first);
+	first = sent_pubkey();
+	CHECK(first && !strcmp(first, next) && !strcmp(handled_key, next),
+	      "the next request presents that same key, and other commands don't stop it");
+	commands = "";
+	handled = 4;
+
+	/* A resume presents the key it was given: nothing new to save. */
+	free(resume_pubkey(vpninfo->cookie, &rejoin));
+	handler_vpninfo = rejoin;
+	openconnect_set_strap_candidate_handler(rejoin, on_candidate);
+	connect_via(rejoin, ok_then_truncated, 1);
+	start_cstp_connection(rejoin, 0);
+	CHECK(handled == 4, "a resume doesn't run the handler");
+	free(first); free(next);
 }
