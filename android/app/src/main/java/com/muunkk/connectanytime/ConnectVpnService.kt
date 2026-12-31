@@ -266,9 +266,10 @@ class ConnectVpnService : VpnService() {
         if (logout || store.disconnected) { store.clearSession(); return@synchronized }
         val values = native.saved(session)
         check(values[0].isNotBlank() && values[1].isNotBlank()) { getString(R.string.no_session) }
-        store.saveSession(SavedSession(server, user, values[0], values[1], previous?.dnsName ?: values[2], previous?.ip ?: values[3], values[4]),
+        savedAddress = (previous?.dnsName ?: values[2]) to (previous?.ip ?: values[3])
+        store.saveSession(SavedSession(server, user, values[0], values[1], savedAddress.first, savedAddress.second, values[4]),
             loginAt = if (login) System.currentTimeMillis() else null)
-        savedAddress = (previous?.dnsName ?: values[2]) to (previous?.ip ?: values[3]); saves++
+        saves++
     }
     private fun newSession(password: String): Long = synchronized(sessionLock) {
         checkNotStopping()

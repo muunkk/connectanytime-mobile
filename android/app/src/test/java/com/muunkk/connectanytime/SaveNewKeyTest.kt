@@ -8,6 +8,7 @@ import androidx.test.core.app.ApplicationProvider
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.lang.reflect.InvocationTargetException
 import java.net.InetAddress
 import java.security.Key
 import java.security.KeyStoreSpi
@@ -208,6 +209,19 @@ class SaveNewKeyTest {
         assertTrue(reconnectWith("key1", "key2").soon().first)
         assertEquals("key1" to "key2", disk())
         assertFalse(app.log.state.value.any { "key1" in it || "key2" in it })
+    }
+
+    /** A start that goes on without its first save still has to leave the right server for a rejoin. */
+    @Test fun aNewKeySavedAfterAFailedSaveKeepsTheServersNameAndAddress() {
+        val rejoined = Store(app).session()!!.copy(dnsName = "gateway2", ip = "192.0.2.2")
+        val save = ConnectVpnService::class.java.getDeclaredMethod("saveSession", SavedSession::class.java, Boolean::class.javaPrimitiveType)
+        save.isAccessible = true
+        Keystore.failing = true
+        val failure = assertThrows(InvocationTargetException::class.java) { save.invoke(service.get(), rejoined, false) }
+        assertTrue("${failure.cause}", failure.cause is ProviderException)
+        Keystore.failing = false
+        assertTrue(reconnectWith("key1", "key2").soon().first)
+        assertEquals(rejoined.copy(candidate = "key2"), Store(app).session())
     }
 
     @Test fun aRunThatHasEndedSavesNothing() {
