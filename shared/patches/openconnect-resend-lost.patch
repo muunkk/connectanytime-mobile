@@ -1,0 +1,391 @@
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -186,6 +186,7 @@
+ struct pkt {
+ 	int alloc_len;
+ 	int len;
++	int resent; /* only set for packets going to the VPN */
+ 	struct pkt *next;
+ 	union {
+ 		struct {
+@@ -404,6 +405,22 @@
+ #if defined(OPENCONNECT_GNUTLS) && defined (HAVE_TSS2)
+ 	struct oc_tpm2_ctx *tpm2;
+ #endif
++};
++
++/* Copies of packets that a connection may have lost. See keep_sent(). */
++#define SENT_PKTS 64
++#define SENT_PKT_SIZE 1500
++struct sent_pkts {
++	uint32_t flow[SENT_PKTS];
++	uint64_t order[SENT_PKTS]; /* zero for an unused slot */
++	struct {
++		const struct keepalive_info *via; /* NULL once that has died */
++		time_t at;
++		int len;
++	} slot[SENT_PKTS];
++	unsigned char (*data)[SENT_PKT_SIZE];
++	uint64_t count;
++	int udp_lost;
+ };
+ 
+ struct pkt_q {
+@@ -783,6 +800,7 @@
+ 	struct pkt_q tcp_control_queue;		/* Control packets to be sent via TCP */
+ 	int max_qlen;
+ 	struct oc_stats stats;
++	struct sent_pkts sent;
+ 	openconnect_stats_vfn stats_handler;
+ 
+ 	socklen_t peer_addrlen;
+@@ -1450,6 +1468,12 @@
+ int udp_sockaddr(struct openconnect_info *vpninfo, int port);
+ int udp_connect(struct openconnect_info *vpninfo);
+ int ssl_reconnect(struct openconnect_info *vpninfo);
++void keep_sent(struct openconnect_info *vpninfo, const struct pkt *pkt,
++	       const struct keepalive_info *via);
++void forget_answered(struct openconnect_info *vpninfo);
++void forget_sent(struct openconnect_info *vpninfo);
++int udp_lost(struct openconnect_info *vpninfo);
++void resend_lost(struct openconnect_info *vpninfo, int udp_only);
+ void openconnect_clear_cookies(struct openconnect_info *vpninfo);
+ int cancellable_gets(struct openconnect_info *vpninfo, int fd,
+ 		     char *buf, size_t len);
+--- a/cstp.c
++++ b/cstp.c
+@@ -1262,12 +1262,15 @@
+ 		}
+ 		/* Don't free the 'special' packets */
+ 		if (vpninfo->current_ssl_pkt == vpninfo->deflate_pkt) {
++			keep_sent(vpninfo, vpninfo->pending_deflated_pkt, &vpninfo->ssl_times);
+ 			free_pkt(vpninfo, vpninfo->pending_deflated_pkt);
+ 			vpninfo->pending_deflated_pkt = NULL;
+ 		} else if (vpninfo->current_ssl_pkt != &dpd_pkt &&
+ 			 vpninfo->current_ssl_pkt != &dpd_resp_pkt &&
+-			 vpninfo->current_ssl_pkt != &keepalive_pkt)
++			 vpninfo->current_ssl_pkt != &keepalive_pkt) {
++			keep_sent(vpninfo, vpninfo->current_ssl_pkt, &vpninfo->ssl_times);
+ 			free_pkt(vpninfo, vpninfo->current_ssl_pkt);
++		}
+ 
+ 		vpninfo->current_ssl_pkt = NULL;
+ 	}
+--- a/dtls.c
++++ b/dtls.c
+@@ -248,6 +248,13 @@
+ 		if (vpninfo->dtls_state != DTLS_CONNECTED) {
+ 			vpninfo->delay_tunnel_reason = "DTLS MTU detection";
+ 			return 0;
++		}
++		/* TLS stayed up, so what the last UDP connection lost is still kept. The
++		 * server may answer over that one until it's done with this handshake.
++		 * So ask first, and send it again when the server is heard here. */
++		if (udp_lost(vpninfo)) {
++			magic_pkt = AC_PKT_DPD_OUT;
++			ssl_nonblock_write(vpninfo, 1, &magic_pkt, 1);
+ 		}
+ 		return 1;
+ 	}
+@@ -295,6 +302,8 @@
+ 			     buf[0], len);
+ 
+ 		vpninfo->dtls_times.last_rx = time(NULL);
++		if (vpninfo->sent.udp_lost)
++			resend_lost(vpninfo, 1);
+ 
+ 		switch (buf[0]) {
+ 		case AC_PKT_DATA:
+@@ -451,6 +460,7 @@
+ 		vpn_progress(vpninfo, PRG_TRACE,
+ 			     _("Sent DTLS packet of %d bytes; DTLS send returned %d\n"),
+ 			     this->len, ret);
++		keep_sent(vpninfo, this, &vpninfo->dtls_times);
+ 		free_pkt(vpninfo, this);
+ 	}
+ 
+--- a/library.c
++++ b/library.c
+@@ -732,6 +732,12 @@
+ 		if (*p == ';' || *p == ',')
+ 			*p = ' ';
+ 	}
++
++	/* What was sent from another address is of no use now. */
++	if (strcmp(ip_info->addr ? : "", vpninfo->ip_info.addr ? : "") ||
++	    strcmp(ip_info->addr6 ? : "", vpninfo->ip_info.addr6 ? : "") ||
++	    strcmp(ip_info->netmask6 ? : "", vpninfo->ip_info.netmask6 ? : ""))
++		forget_sent(vpninfo);
+ 
+ 	/* Free the original options */
+ 	free_split_routes(&vpninfo->ip_info);
+@@ -947,6 +953,8 @@
+ 	while ((pkt = dequeue_packet(&vpninfo->free_queue)))
+ 		free(pkt);
+ 
++	forget_sent(vpninfo);
++	free(vpninfo->sent.data);
+ 	free(vpninfo->bearer_token);
+ 	free(vpninfo);
+ }
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -69,6 +69,7 @@
+ 			if (os_read_tun(vpninfo, out_pkt))
+ 				break;
+ 
++			out_pkt->resent = 0;
+ 			vpninfo->stats.tx_pkts++;
+ 			vpninfo->stats.tx_bytes += out_pkt->len;
+ 			work_done = 1;
+@@ -302,6 +303,8 @@
+ 
+ 		if (did_work)
+ 			continue;
++
++		forget_answered(vpninfo);
+ 
+ 		vpn_progress(vpninfo, PRG_TRACE,
+ 			     _("No work to do; sleeping for %d ms...\n"), timeout);
+@@ -409,6 +412,7 @@
+ #endif
+ 	}
+ 
++	forget_sent(vpninfo);
+ 	if (vpninfo->quit_reason && vpninfo->proto->vpn_close_session)
+ 		vpninfo->proto->vpn_close_session(vpninfo, vpninfo->quit_reason);
+ 
+--- a/ssl.c
++++ b/ssl.c
+@@ -1208,8 +1208,215 @@
+ 	}
+ 
+ 	return fd;
++}
++
++/* Packets sent into a connection that has died are lost, and apps only find out from
++ * their own timers, often seconds after the VPN is back. So keep a copy of the last
++ * packet of each TCP connection and of each DNS query while it may be lost, and send it
++ * once more. One is enough for TCP: the answer shows the sender what else is missing.
++ * Both cope with a packet that arrives twice. Other protocols may not, so they're left
++ * out. */
++#define SENT_MARGIN 1		/* s: sent this long before the last sign of life, it arrived */
++#define SENT_MAX_AGE 30		/* s */
++#define RESEND_MAX_BYTES 32768	/* a quarter of a second at 1 Mbit/s */
++
++/* A number for the TCP connection or DNS query that a packet belongs to, or 0 for
++ * anything else. Sets *final if the packet isn't to be sent again. */
++static uint32_t packet_flow(struct openconnect_info *vpninfo, const struct pkt *pkt, int *final)
++{
++	const unsigned char *ip = pkt->data, *addrs, *l4;
++	int hlen, addrs_len, proto;
++	uint32_t flow;
++
++	*final = 0;
++	if (pkt->len >= 20 && ip[0] >> 4 == 4) {
++		hlen = (ip[0] & 15) * 4;
++		proto = ip[9];
++		addrs = ip + 12;
++		addrs_len = 8;
++		if (hlen < 20 || (load_be16(ip + 6) & 0x3fff)) /* a fragment */
++			return 0;
++	} else if (pkt->len >= 40 && ip[0] >> 4 == 6 &&
++		   (vpninfo->ip_info.addr6 || vpninfo->ip_info.netmask6)) {
++		hlen = 40;
++		proto = ip[6];
++		addrs = ip + 8;
++		addrs_len = 32;
++	} else {
++		return 0;
++	}
++
++	l4 = ip + hlen;
++	if (proto == IPPROTO_TCP && pkt->len >= hlen + 20) {
++		int syn = l4[13] & 2, rst = l4[13] & 4;
++
++		/* Nobody waits after a reset. Data in a SYN (Fast Open) could reach the
++		 * server's application twice. */
++		*final = rst || (syn && pkt->len > hlen + (l4[12] >> 4) * 4);
++		flow = load_be32(l4);
++	} else if (proto == IPPROTO_UDP && pkt->len >= hlen + 20 && load_be16(l4 + 2) == 53) {
++		/* By ID and server: a resolver may ask again from another port. */
++		flow = 53 << 16 | load_be16(l4 + 8);
++		addrs_len /= 2;
++		addrs += addrs_len;
++	} else {
++		return 0;
++	}
++
++	for (int i = 0; i < addrs_len; i += 4) {
++		flow = (flow ^ load_be32(addrs + i)) * 0x9e3779b1;
++		flow ^= flow >> 15;
++	}
++	return flow ? : 1;
+ }
+ 
++/* The slot with this flow's packet, or -1. */
++static int find_sent(const struct sent_pkts *sent, uint32_t flow)
++{
++	for (int i = 0; i < SENT_PKTS; i++)
++		if (sent->flow[i] == flow)
++			return i;
++	return -1;
++}
++
++static void drop_sent(struct sent_pkts *sent, int i)
++{
++	clear_mem(sent->data[i], sent->slot[i].len);
++	sent->flow[i] = 0;
++	sent->order[i] = 0;
++}
++
++/* For each packet, just after it was written to a connection. */
++void keep_sent(struct openconnect_info *vpninfo, const struct pkt *pkt,
++	       const struct keepalive_info *via)
++{
++	struct sent_pkts *sent = &vpninfo->sent;
++	int final, i;
++	uint32_t flow;
++
++	if (pkt->resent || pkt->len > SENT_PKT_SIZE)
++		return;
++	flow = packet_flow(vpninfo, pkt, &final);
++	if (!flow)
++		return;
++	if (!sent->data && !(sent->data = calloc(SENT_PKTS, SENT_PKT_SIZE)))
++		return;
++
++	i = find_sent(sent, flow);
++	if (final) {
++		if (i >= 0)
++			drop_sent(sent, i);
++		return;
++	}
++	if (i < 0) {
++		i = 0;
++		for (int j = 1; j < SENT_PKTS; j++)
++			if (sent->order[j] < sent->order[i])
++				i = j;
++	}
++	memcpy(sent->data[i], pkt->data, pkt->len);
++	if (sent->order[i] && sent->slot[i].len > pkt->len)
++		memset(sent->data[i] + pkt->len, 0, sent->slot[i].len - pkt->len);
++	sent->flow[i] = flow;
++	sent->order[i] = ++sent->count;
++	sent->slot[i].via = via;
++	sent->slot[i].at = via->last_tx;
++	sent->slot[i].len = pkt->len;
++}
++
++static int sent_too_old(const struct sent_pkts *sent, int i, time_t now)
++{
++	return now > sent->slot[i].at + SENT_MAX_AGE || now < sent->slot[i].at;
++}
++
++/* Drops the packets that must have arrived, and those too old to be of use. */
++void forget_answered(struct openconnect_info *vpninfo)
++{
++	struct sent_pkts *sent = &vpninfo->sent;
++	time_t now = time(NULL);
++
++	for (int i = 0; i < SENT_PKTS; i++)
++		if (sent->order[i] &&
++		    ((sent->slot[i].via && sent->slot[i].via->last_rx > sent->slot[i].at + SENT_MARGIN) ||
++		     sent_too_old(sent, i, now)))
++			drop_sent(sent, i);
++}
++
++void forget_sent(struct openconnect_info *vpninfo)
++{
++	for (int i = 0; i < SENT_PKTS; i++)
++		if (vpninfo->sent.order[i])
++			drop_sent(&vpninfo->sent, i);
++}
++
++/* There's a new UDP connection. Is anything left that the last one may have lost? */
++int udp_lost(struct openconnect_info *vpninfo)
++{
++	struct sent_pkts *sent = &vpninfo->sent;
++
++	for (int i = 0; i < SENT_PKTS; i++) {
++		if (!sent->order[i])
++			continue;
++		if (sent->slot[i].via == &vpninfo->dtls_times)
++			sent->slot[i].via = NULL;
++		if (!sent->slot[i].via)
++			sent->udp_lost = 1;
++	}
++	return sent->udp_lost;
++}
++
++/* Queues what dead connections may have lost, ahead of newer packets: all that's kept, or
++ * only what udp_lost() found. For all, call forget_answered() first, before last_rx is
++ * that of a new connection. */
++void resend_lost(struct openconnect_info *vpninfo, int udp_only)
++{
++	struct sent_pkts *sent = &vpninfo->sent;
++	time_t now = time(NULL);
++	int bytes = 0, count = 0;
++
++	sent->udp_lost = 0;
++
++	/* Those that the app has sent again itself meanwhile. */
++	for (struct pkt *pkt = vpninfo->outgoing_queue.head; pkt; pkt = pkt->next) {
++		int final;
++		uint32_t flow = packet_flow(vpninfo, pkt, &final);
++		int i = flow ? find_sent(sent, flow) : -1;
++
++		if (i >= 0)
++			drop_sent(sent, i);
++	}
++
++	/* From the newest back, each to the front, so they go out in their old order. */
++	while (1) {
++		struct pkt *pkt;
++		int i = -1, len;
++
++		for (int j = 0; j < SENT_PKTS; j++)
++			if (sent->order[j] && (!udp_only || !sent->slot[j].via) &&
++			    (i < 0 || sent->order[j] > sent->order[i]))
++				i = j;
++		if (i < 0)
++			break;
++
++		len = sent->slot[i].len;
++		if (!sent_too_old(sent, i, now) && len <= vpninfo->ip_info.mtu &&
++		    bytes + len <= RESEND_MAX_BYTES &&
++		    (pkt = alloc_pkt(vpninfo, len + vpninfo->pkt_trailer))) {
++			memcpy(pkt->data, sent->data[i], len);
++			pkt->len = len;
++			pkt->resent = 1;
++			requeue_packet(&vpninfo->outgoing_queue, pkt);
++			bytes += len;
++			count++;
++		}
++		drop_sent(sent, i);
++	}
++	if (count)
++		vpn_progress(vpninfo, PRG_DEBUG,
++			     _("Sending %d packets again that the old connection may have lost\n"),
++			     count);
++}
++
+ int ssl_reconnect(struct openconnect_info *vpninfo)
+ {
+ 	int ret;
+@@ -1217,6 +1424,7 @@
+ 	int interval;
+ 	int tun_up = tun_is_up(vpninfo);
+ 
++	forget_answered(vpninfo);
+ 	openconnect_close_https(vpninfo, 0);
+ 
+ 
+@@ -1259,6 +1467,7 @@
+ 			interval = RECONNECT_INTERVAL_MAX;
+ 	}
+ 
++	resend_lost(vpninfo, 0);
+ 	if (tun_up) {
+ 		script_config_tun(vpninfo, "reconnect");
+ 		if (vpninfo->reconnected)
