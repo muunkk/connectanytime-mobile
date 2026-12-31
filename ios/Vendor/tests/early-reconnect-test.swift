@@ -38,8 +38,6 @@ let cases: [(String, () -> Void)] = [
     // The usual try comes when it always did, not after OpenConnect's 10 s wait.
     ("refused-at-first", { back(.refuses); wait(1); Record.net = works; wait(4); expect("CONNECT", [2.1]) }),
     ("silent-at-first", { back(.swallows); wait(1); Record.net = works; wait(4); expect("CONNECT", [2.1]) }),
-    // In TLS for a moment when the 2 s are over: it goes on, rather than leave it unfinished.
-    ("slow-handshake", { back(.works(tcp: 1.2, tls: 0.6, answer: 0.1)); wait(6); expect("CONNECT", [2.3]); expect("kick", [0.5]) }),
     // A network that swallows the handshake: the usual try comes when it always did.
     ("handshake-stalls", {
         back(.stallsInTLS(60)); wait(1); Record.net = works; wait(4)
@@ -47,8 +45,8 @@ let cases: [(String, () -> Void)] = [
         back(); wait(4) // no more early tries
         expect("CONNECT", [2.1]); expect("handshake", [2])
     }),
-    // It failed after the 2 s, so the usual try is overdue.
-    ("handshake-fails-late", { back(.slowThenFails(tcp: 1.2, tls: 0.6)); wait(1); Record.net = works; wait(4); expect("CONNECT", [2.4]) }),
+    // Its CONNECT failed after the 2 s, so the usual try is overdue.
+    ("connect-fails-late", { back(.dropsConnect(after: 2)); wait(1); Record.net = works; wait(4); expect("CONNECT", [0.5, 2.6]); expect("cut", []) }),
     ("change-while-connecting", {
         back(.swallows); wait(1); change(.wifi); wait(4)
         expect("CONNECT", [2.1]); expect("handshake", [2])

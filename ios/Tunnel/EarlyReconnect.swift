@@ -6,22 +6,17 @@ import Foundation
 ///
 /// If one does come, a try that hasn't sent its CONNECT never will: that request hands the
 /// server a new session key. The normal reconnect still comes after the 2 s, unless this try
-/// got through or has reached the server by then. A try that reached the server for nothing
-/// is the last until the VPN is started again, so at most one key or handshake is wasted.
+/// got through or its CONNECT is unanswered. A try that reached the server for nothing is the
+/// last until the VPN is started again, so at most one key or handshake is wasted.
 ///
 /// Told what OpenConnect does by its log lines and save handler, on its thread. Thread-safe.
 final class EarlyReconnect {
     /// From the network change. Path updates that belong together come sooner than this.
     static let delay = 0.5
-    /// How long its TLS handshake may take in all, if the usual 2 s end during it: if the
-    /// network swallows it, the normal try mustn't wait.
-    static let handshake = Duration.seconds(1)
-    enum Action: Equatable { case kick, wait(Duration), none }
 
     private enum Stage { case dialing, handshake, up }
     private let lock = NSCondition()
     private var stage = Stage.up
-    private var handshakeBegan = SuspendingClock.now
     private var onThisNetwork = false // it got to `stage` since the last network change
     private var unanswered = false    // a CONNECT may have handed the server a new key
     private var trying = false
@@ -55,34 +50,30 @@ final class EarlyReconnect {
         }
     }
 
-    /// The usual 2 s are over: whether to reconnect, or ask `again` after a wait. Neither if
-    /// the try got through, or its CONNECT is unanswered: if that fails, `saw` says so.
+    /// The usual 2 s are over: whether to reconnect. Not if the early try got through, or its
+    /// CONNECT is unanswered: if that fails, `saw` says so. A handshake that isn't done by
+    /// then may never be, on a network that swallows it, so the normal try doesn't wait.
     ///
     /// The 2 s don't count sleep: after more than a nap in them, the connection may be dead.
-    func settled(again: Bool = false, at now: SuspendingClock.Instant = .now, awake: ContinuousClock.Instant = .now) -> Action {
+    func settled(at now: ContinuousClock.Instant = .now) -> Bool {
         lock.withLock {
-            guard trying else { return again ? .none : .kick }
-            if onThisNetwork, stage == .up { trying = false; return awake - (began ?? awake) > .seconds(30) ? .kick : .none }
-            late = true
-            if unanswered, stage == .handshake { return .none }
-            if onThisNetwork, stage == .handshake {
-                let left = Self.handshake - (now - handshakeBegan)
-                if left > .zero { return .wait(left) }
-                off = true
-            }
-            (trying, late) = (false, false)
-            return .kick
+            guard trying, let began else { return true }
+            let reached = onThisNetwork ? stage : .dialing
+            if unanswered, reached == .handshake { late = true; return false }
+            trying = false
+            if reached == .handshake { off = true }
+            return reached != .up || now - began > .seconds(30)
         }
     }
 
     /// Returns true if the early try failed after the 2 s, so the normal one is due: see
     /// takeRetry. OpenConnect itself would wait 10 s.
-    func saw(_ line: String, at now: SuspendingClock.Instant = .now) -> Bool {
+    func saw(_ line: String) -> Bool {
         lock.withLock {
             if line.hasPrefix("Reconnecting to the server") {
                 stage = .dialing
             } else if line.hasPrefix("SSL negotiation with") {
-                (stage, onThisNetwork, handshakeBegan) = (.handshake, true, now)
+                (stage, onThisNetwork) = (.handshake, true)
             } else if line.hasPrefix("Got CONNECT response") {
                 (stage, onThisNetwork, unanswered) = (.up, true, false)
             } else if line.hasPrefix("sleep ") {

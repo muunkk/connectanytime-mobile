@@ -43,7 +43,7 @@ enum Net {
     case refuses                 // the connection fails at once
     case swallows                // it hangs, as on a network that isn't ready yet
     case stallsInTLS(Double)     // ... in the TLS handshake, for that long, and then fails
-    case slowThenFails(tcp: Double, tls: Double)
+    case dropsConnect(after: Double)
     case neverAnswers            // it gets as far as the CONNECT
 }
 /// What happened, in order.
@@ -88,17 +88,17 @@ final class Client {
         switch net {
         case .refuses: return fail()
         case .swallows: guard wait(60) else { return false }; return fail()
-        case .works(let tcp, _, _), .slowThenFails(let tcp, _): guard wait(tcp) else { return false }
+        case .works(let tcp, _, _): guard wait(tcp) else { return false }
         default: break
         }
         log("SSL negotiation with 192.0.2.10")
         Record.add("handshake")
         if case .stallsInTLS(let s) = net { guard wait(s) else { return false }; return fail() }
-        if case .slowThenFails(_, let tls) = net { guard wait(tls) else { return false }; return fail() }
         if case .works(_, let tls, _) = net { guard wait(tls) else { return false } }
         save()
         guard wait(0) else { return false }
         Record.add("CONNECT")
+        if case .dropsConnect(let s) = net { guard wait(s) else { Record.add("cut"); return false }; return fail() }
         var answer = 60.0
         if case .works(_, _, let s) = net { answer = s }
         guard wait(answer) else { Record.add("cut"); return false } // the server may have the key

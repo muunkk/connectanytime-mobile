@@ -655,7 +655,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.log("Rejoining the session on the new network")
                     self.rejoin()
                 } else if self.session != nil {
-                    self.reconnectSettled()
+                    guard self.earlyReconnect.settled() else { return }
+                    self.log("Reconnecting with the existing session")
+                    self.kickReconnect()
                 }
             }
             self.pendingReconnect = work
@@ -676,19 +678,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         timer.setEventHandler { [weak self] in self?.checkReconnect() }
         timer.resume()
         watchdog = timer
-    }
-
-    /// The network has settled: reconnect, unless the early try has done that or is about to.
-    private func reconnectSettled(again: Bool = false) {
-        guard tunFD >= 0, !stopping, !givingUp, session != nil else { return }
-        switch earlyReconnect.settled(again: again) {
-        case .kick:
-            log("Reconnecting with the existing session")
-            kickReconnect()
-        case .wait(let left):
-            queue.asyncAfter(deadline: .now() + left / .seconds(1)) { [weak self] in self?.reconnectSettled(again: true) }
-        case .none: break
-        }
     }
 
     /// `attempt`: OpenConnect is starting a connection attempt, so the watchdog
