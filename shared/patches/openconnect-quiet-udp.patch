@@ -1,0 +1,279 @@
+--- a/dtls.c
++++ b/dtls.c
+@@ -152,2 +152,32 @@
+ 
++/* Makes this the DTLS connection that everything works on, and returns the one it was. */
++static struct dtls_conn switch_dtls(struct openconnect_info *vpninfo, struct dtls_conn to)
++{
++	struct dtls_conn from = { .ssl = vpninfo->dtls_ssl, .fd = vpninfo->dtls_fd };
++
++#ifdef HAVE_EPOLL
++	if (from.ssl)
++		update_epoll_fd(vpninfo, dtls); /* the main loop only does that for the current one */
++	from.epoll = vpninfo->dtls_epoll;
++	vpninfo->dtls_epoll = to.epoll;
++#endif
++	vpninfo->dtls_ssl = to.ssl;
++	vpninfo->dtls_fd = to.ssl ? to.fd : -1;
++	return from;
++}
++
++static void next_dtls_close(struct openconnect_info *vpninfo)
++{
++	struct dtls_conn current;
++	int state = vpninfo->dtls_state;
++
++	if (!vpninfo->next_dtls.ssl)
++		return;
++	current = switch_dtls(vpninfo, vpninfo->next_dtls);
++	vpninfo->next_dtls.ssl = NULL;
++	dtls_close(vpninfo);
++	switch_dtls(vpninfo, current);
++	vpninfo->dtls_state = state;
++}
++
+ void dtls_close(struct openconnect_info *vpninfo)
+@@ -155,2 +185,3 @@
+ 	if (vpninfo->dtls_ssl) {
++		next_dtls_close(vpninfo);
+ 		dtls_ssl_free(vpninfo);
+@@ -237,2 +268,169 @@
+ 
++/* DPD takes twice the server's interval to notice that DTLS has died, typically 10 s. This
++ * asks sooner, but only while data we sent goes unanswered. If the peer stays silent, TLS
++ * takes over and a new DTLS connection is made, for the same session. That needs no login or
++ * session key. The old one stays open until the new one works, in case it recovers first.
++ * It never decides about TLS: DPD still does, and about DTLS too when this doesn't. */
++#define QUIET_FIRST 250		/* ms: ask after this, or 1.5 round trips if longer... */
++#define QUIET_ASKS 5		/* ...so many times... */
++#define QUIET_GAP 150		/* ...this far apart */
++#define QUIET_FLOOR 1000	/* never give up sooner */
++#define QUIET_RETRY 250		/* then keep asking the old one this often */
++#define QUIET_RTT_MAX 400	/* on slower links, leave it all to DPD */
++#define QUIET_POINTLESS_MAX 3	/* each doubles QUIET_FLOOR */
++#define QUIET_POINTLESS_RESET (5 * 60 * 1000)
++/* Not one handshake more than this. A server may block who starts too many. */
++#define QUIET_BURST 5
++#define QUIET_REFILL (60 * 60 * 1000)	/* one more each hour */
++
++/* Counts while the device sleeps, where poll timeouts may not. */
++static int64_t quiet_clock(void)
++{
++#ifdef CLOCK_BOOTTIME
++	const clockid_t clock = CLOCK_BOOTTIME;
++#else
++	const clockid_t clock = CLOCK_MONOTONIC; /* Darwin's includes sleep */
++#endif
++	struct timespec now;
++
++	clock_gettime(clock, &now);
++	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + 1;
++}
++
++/* Works on the next connection, or starts it. Returns whether it has taken over. */
++static int next_dtls_step(struct openconnect_info *vpninfo, int *timeout, int start)
++{
++	struct dtls_conn old = switch_dtls(vpninfo, vpninfo->next_dtls), next;
++	int state;
++
++	vpninfo->next_dtls.ssl = NULL;
++	vpninfo->dtls_state = DTLS_SLEEPING;
++	if (start) {
++		connect_dtls_socket(vpninfo, timeout);
++	} else {
++		vpninfo->dtls_state = DTLS_CONNECTING;
++		dtls_try_handshake(vpninfo, timeout);
++	}
++	state = vpninfo->dtls_state;
++	next = switch_dtls(vpninfo, old);
++
++	if (state == DTLS_CONNECTED || state == DTLS_DISABLED) {
++		dtls_close(vpninfo);
++		switch_dtls(vpninfo, next);
++		vpninfo->dtls_state = state;
++		return 1;
++	}
++	vpninfo->dtls_state = DTLS_ESTABLISHED;
++	if (state == DTLS_CONNECTING)
++		vpninfo->next_dtls = next;
++	else /* It failed. The old one may still recover, until DPD ends it too. */
++		vpninfo->quiet.since = 0;
++	return 0;
++}
++
++static void quiet_heard(struct openconnect_info *vpninfo, int type)
++{
++	if (type == AC_PKT_DPD_RESP && vpninfo->quiet.asked > 0) {
++		int rtt = MIN(quiet_clock() - vpninfo->quiet.asked, 5000) + 1;
++
++		/* After several requests this may be too long, but then it only costs time. */
++		if (vpninfo->quiet.asks < 2)
++			vpninfo->quiet.rtt = MAX(rtt, (vpninfo->quiet.rtt + rtt) / 2);
++		else
++			vpninfo->quiet.rtt = MAX(rtt, vpninfo->quiet.rtt);
++	}
++	if (type == AC_PKT_DPD_RESP || vpninfo->quiet.asked < 0)
++		vpninfo->quiet.asked = 0;
++
++	/* If nothing ever answers what we send, don't ask so often. */
++	if (type != AC_PKT_DPD_RESP)
++		vpninfo->quiet.one_way = 0;
++	else if (vpninfo->quiet.asks)
++		vpninfo->quiet.one_way = MIN(vpninfo->quiet.one_way + 1, 3);
++
++	if (vpninfo->quiet.replacing) {
++		vpn_progress(vpninfo, PRG_INFO, _("UDP answers again; keeping it\n"));
++		/* Everything was silent until now, and TCP waits ever longer before it tries again.
++		 * So give TLS, which got our packets meanwhile, one more interval to answer. */
++		if (quiet_clock() <= vpninfo->quiet.due + 1000) /* unless the device slept */
++			vpninfo->ssl_times.last_rx = MAX(vpninfo->ssl_times.last_rx,
++							 time(NULL) - vpninfo->ssl_times.dpd);
++		next_dtls_close(vpninfo);
++		vpninfo->quiet.replacing = 0;
++	}
++	vpninfo->quiet.since = vpninfo->quiet.asks = vpninfo->quiet.off = 0;
++}
++
++static void quiet_sent(struct openconnect_info *vpninfo, int *timeout)
++{
++	int dpd = vpninfo->dtls_times.dpd, rtt = vpninfo->quiet.rtt, wait;
++
++	/* If the peer was silent before this, the device slept or DPD is on it already. */
++	if (vpninfo->quiet.since || vpninfo->quiet.off || !rtt || rtt > QUIET_RTT_MAX ||
++	    !dpd || time(NULL) > vpninfo->dtls_times.last_rx + dpd)
++		return;
++	wait = MAX(QUIET_FIRST, rtt * 3 / 2) << vpninfo->quiet.one_way;
++	vpninfo->quiet.since = quiet_clock();
++	vpninfo->quiet.due = vpninfo->quiet.since + wait;
++	*timeout = MIN(*timeout, wait);
++}
++
++/* Returns whether there's a new connection. */
++static int quiet_check(struct openconnect_info *vpninfo, int *timeout)
++{
++	int rtt = vpninfo->quiet.rtt, start = 0;
++	int64_t now;
++
++	/* While the tun takes no more packets, there may be answers that we don't read. */
++	if (!vpninfo->quiet.since || vpninfo->incoming_queue.count >= vpninfo->max_qlen)
++		return 0;
++	now = quiet_clock();
++	if (now - vpninfo->quiet.replaced_at > QUIET_POINTLESS_RESET)
++		vpninfo->quiet.pointless = 0;
++
++	if (now > vpninfo->quiet.due + 1000 ||	/* The device slept, so silence says nothing. */
++	    (now >= vpninfo->quiet.due && vpninfo->quiet.asks >= QUIET_ASKS && !vpninfo->quiet.replacing &&
++	     vpninfo->quiet.spent - now > (QUIET_BURST - 1) * (int64_t)QUIET_REFILL)) {
++		next_dtls_close(vpninfo);
++		vpninfo->quiet.since = vpninfo->quiet.asks = vpninfo->quiet.replacing = 0;
++		vpninfo->quiet.off = 1;
++		return 0;
++	}
++
++	if (now >= vpninfo->quiet.due) {
++		if (vpninfo->quiet.replacing || vpninfo->quiet.asks < QUIET_ASKS) {
++			char ask = AC_PKT_DPD_OUT;
++
++			if (ssl_nonblock_write(vpninfo, 1, &ask, 1) < 0) {
++				dtls_reconnect(vpninfo, timeout); /* as for any other packet */
++				return 1;
++			}
++			time(&vpninfo->dtls_times.last_tx);
++			if (!vpninfo->quiet.asks++)
++				vpninfo->quiet.asked = vpninfo->quiet.asked ? -1 : now;
++			vpninfo->quiet.due = now + (vpninfo->quiet.replacing ? QUIET_RETRY : QUIET_GAP);
++			if (vpninfo->quiet.asks == QUIET_ASKS)
++				vpninfo->quiet.due = MAX(now + rtt * 5 / 4 + 50, vpninfo->quiet.since +
++							 (QUIET_FLOOR << vpninfo->quiet.pointless));
++		} else {
++			vpn_progress(vpninfo, PRG_INFO,
++				     _("UDP doesn't answer; using TLS and making a new UDP connection\n"));
++			vpninfo->quiet.spent = MAX(vpninfo->quiet.spent, now) + QUIET_REFILL;
++			vpninfo->quiet.pointless = MIN(vpninfo->quiet.pointless + 1, QUIET_POINTLESS_MAX);
++			vpninfo->quiet.replaced_at = now;
++			vpninfo->quiet.due = now + QUIET_RETRY;
++			vpninfo->quiet.replacing = start = 1;
++		}
++	}
++	*timeout = MIN(*timeout, vpninfo->quiet.due - now);
++
++	if (vpninfo->quiet.replacing && next_dtls_step(vpninfo, timeout, start)) {
++		/* If it was made at once, the path worked and the old one was dead. */
++		if (now - vpninfo->quiet.replaced_at < 500 + 4 * rtt)
++			vpninfo->quiet.pointless--;
++		return 1;
++	}
++	return 0;
++}
++
+ int dtls_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable)
+@@ -295,2 +493,3 @@
+ 			break;
++		quiet_heard(vpninfo, buf[0]);
+ 
+@@ -398,2 +597,6 @@
+ 
++		/* With more requests on their way, an answer may be to any, so don't time it. */
++		if (!vpninfo->quiet.since)
++			vpninfo->quiet.asked = vpninfo->quiet.asked || probing ? -1 : quiet_clock();
++
+ 		/* last_dpd will just have been set */
+@@ -423,2 +626,9 @@
+ 
++	if (quiet_check(vpninfo, timeout))
++		return 1;
++	if (vpninfo->quiet.replacing) {
++		unmonitor_write_fd(vpninfo, dtls);
++		return work_done;
++	}
++
+ 	if (probing) {
+@@ -472,2 +682,3 @@
+ 		time(&vpninfo->dtls_times.last_tx);
++		quiet_sent(vpninfo, timeout);
+ 		vpn_progress(vpninfo, PRG_TRACE,
+@@ -633,2 +844,5 @@
+ 
++	vpninfo->quiet.since = vpninfo->quiet.asked = 0;
++	vpninfo->quiet.asks = vpninfo->quiet.rtt = vpninfo->quiet.one_way = 0;
++	vpninfo->quiet.off = vpninfo->quiet.replacing = 0;
+ 	vpninfo->mtu_probe.size = 0;
+@@ -641,2 +855,3 @@
+ 	mtu_probe_try(vpninfo, vpninfo->ip_info.mtu);
++	vpninfo->quiet.asked = quiet_clock();
+ 	vpn_progress(vpninfo, PRG_DEBUG,
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -664,2 +664,14 @@
+ #endif
++	/* A second DTLS connection, while a silent one is being replaced. See next_dtls_step(). */
++	struct dtls_conn {
++#if defined(OPENCONNECT_OPENSSL)
++		SSL *ssl;	/* NULL if there is none */
++#elif defined(OPENCONNECT_GNUTLS)
++		gnutls_session_t ssl;
++#endif
++		int fd;
++#ifdef HAVE_EPOLL
++		uint32_t epoll;
++#endif
++	} next_dtls;
+ 	char *cstp_cipher; /* library-dependent description of TLS cipher */
+@@ -684,2 +696,17 @@
+ 	} mtu_probe;
++
++	/* For noticing soon that DTLS has died. See quiet_check(). In quiet_clock() ms: */
++	struct {
++		int64_t since;	/* when we sent data that nothing has answered yet, or 0 */
++		int64_t due;	/* when to ask (again), or to give up */
++		int64_t asked;	/* when we sent a DPD request to time its answer, 0 if none, -1 if several */
++		int asks;	/* sent since then */
++		int rtt;	/* 0 if unknown */
++		int one_way;	/* how often lately only a DPD request got an answer */
++		int off;	/* leave it to DPD until the peer is heard */
++		int replacing;	/* TLS carries the packets for now */
++		int pointless;	/* how often lately a replacement didn't help */
++		int64_t replaced_at;
++		int64_t spent;	/* when all replacements are allowed again */
++	} quiet;
+ 	unsigned char dtls_session_id[32];
