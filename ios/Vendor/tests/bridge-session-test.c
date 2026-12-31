@@ -48,6 +48,7 @@ static char *candidate_or_fail(struct openconnect_info *vpninfo)
 #include "ocbridge.c"
 
 #include <arpa/inet.h>
+#include <stdatomic.h>
 #include <netinet/in.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
@@ -396,11 +397,15 @@ static void read_kept(struct saved *now, struct saved *as_before)
 	pthread_mutex_unlock(&keep_lock);
 }
 
+static _Atomic int in_save; /* what the next save does, once done: 1 reconnect, 2 detach */
 /* The bridge's save handler: on OpenConnect's thread, which waits for it. */
 static void on_save(void *ctx, ocb_session *s)
 {
 	(void)ctx;
 	keep(s, 0);
+	int act = atomic_exchange(&in_save, 0);
+	if (act == 1) ocb_reconnect(s);
+	if (act == 2) ocb_detach(s);
 }
 
 /* The fingerprint of the public half of the STRAP key a cookie carries, as the server's. */
@@ -871,6 +876,29 @@ int main(int argc, char **argv)
 	hold_generation++;
 	ocb_free(s);
 	drop_saved(&after_login);
+
+	/* The network changes once more just before a reconnect's CONNECT, while the bridge
+	 * is saving the new key: that CONNECT must never leave, since nobody would be there
+	 * for the answer to it. */
+	printf("   told to reconnect again, then to stop, just before a CONNECT with a new key\n");
+	s = login(&after_login);
+	run = start_run(s);
+	seen = event_count(&reconnects); before = server_count(&connects);
+	refused_before = server_count(&refused);
+	in_save = 1;
+	ocb_reconnect(s);
+	CHECK(wait_past(&reconnects, seen), "the second reconnect completed");
+	CHECK(server_count(&connects) == before + 1 && server_count(&refused) == refused_before,
+	      "the server got only its CONNECT, and refused nothing");
+	before = server_count(&connects);
+	in_save = 2;
+	ocb_reconnect(s);
+	end_run(run); /* ends on its own */
+	CHECK(server_count(&connects) == before, "after the stop it got none");
+	take_saved(s, &v);
+	ocb_free(s);
+	CHECK(resume(&v, v.cookie, NULL) == 0, "a rejoin with the saved cookie is accepted");
+	drop_saved(&v); drop_saved(&after_login);
 
 	/* I. The server answers a reconnect's CONNECT with an error. It most likely didn't
 	 * take the new key, so the next attempt has to be signed by the one it still holds. */
