@@ -25,7 +25,7 @@ final class EarlyReconnect {
     private var onThisNetwork = false // it got to `stage` since the last network change
     private var unanswered = false    // a CONNECT may have handed the server a new key
     private var trying = false
-    private var began = ContinuousClock.now
+    private var began: ContinuousClock.Instant? // the last early try
     private var late = false          // still trying after the 2 s
     private var retryDue = false
     private var held = false          // no CONNECT until OpenConnect is told to reconnect or stop
@@ -42,9 +42,11 @@ final class EarlyReconnect {
         }
     }
 
-    func networkChanged(online: Bool) {
+    func networkChanged(online: Bool, at now: ContinuousClock.Instant = .now) {
         lock.withLock {
-            if trying, unanswered || (onThisNetwork && stage != .dialing) { off = true }
+            // Also just after the 2 s, when the normal one wouldn't have reached it yet.
+            let recent = began.map { now - $0 < .seconds(5) } ?? false
+            if trying || recent, unanswered || (onThisNetwork && stage != .dialing) { off = true }
             if trying, online {
                 held = !stopped && !unanswered && !(onThisNetwork && stage == .up)
                 trying = false
@@ -60,7 +62,7 @@ final class EarlyReconnect {
     func settled(again: Bool = false, at now: SuspendingClock.Instant = .now, awake: ContinuousClock.Instant = .now) -> Action {
         lock.withLock {
             guard trying else { return again ? .none : .kick }
-            if onThisNetwork, stage == .up { trying = false; return awake - began > .seconds(30) ? .kick : .none }
+            if onThisNetwork, stage == .up { trying = false; return awake - (began ?? awake) > .seconds(30) ? .kick : .none }
             late = true
             if unanswered, stage == .handshake { return .none }
             if onThisNetwork, stage == .handshake {

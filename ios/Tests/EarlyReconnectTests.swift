@@ -90,6 +90,18 @@ final class EarlyReconnectTests: XCTestCase {
         XCTAssertFalse(early.begin())
     }
 
+    func testAChangeSoonAfterTheTwoSecondsAlsoEndsThem() {
+        for (after, more) in [(2.2, false), (6, true)] {
+            let early = EarlyReconnect(), now = ContinuousClock.now
+            early.networkChanged(online: false, at: now); early.networkChanged(online: true, at: now)
+            XCTAssertTrue(early.begin(at: now))
+            _ = early.saw(dial); _ = early.saw(tls); early.beforeConnect(); _ = early.saw(answer)
+            XCTAssertEqual(early.settled(), .none)
+            early.networkChanged(online: false, at: now + .seconds(after)); early.networkChanged(online: true, at: now + .seconds(after))
+            XCTAssertEqual(early.begin(), more)
+        }
+    }
+
     /// The CONNECT waits from the change until OpenConnect has been told to reconnect or stop.
     func testAChangeBeforeTheConnectHoldsIt() {
         for stop in [false, true] {
