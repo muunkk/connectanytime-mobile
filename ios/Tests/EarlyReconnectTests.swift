@@ -20,6 +20,11 @@ final class EarlyReconnectTests: XCTestCase {
         XCTAssertEqual(early.settled(), .none)
     }
 
+    func testAfterALongSleepTheNormalOneStillComes() {
+        start(); reach(tls); early.beforeConnect(); reach(answer)
+        XCTAssertEqual(early.settled(awake: .now + .seconds(600)), .kick)
+    }
+
     func testWithoutAnEarlyTryTheNormalOneComesAsBefore() {
         early.networkChanged(online: true)
         XCTAssertEqual(early.settled(), .kick)

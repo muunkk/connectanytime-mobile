@@ -13,8 +13,8 @@ import Foundation
 final class EarlyReconnect {
     /// From the network change. Path updates that belong together come sooner than this.
     static let delay = 0.5
-    /// How long its TLS handshake may take once the usual 2 s are over: with a server that
-    /// answers, it's nearly done. If the network swallows it, the normal try mustn't wait.
+    /// How long its TLS handshake may take in all, if the usual 2 s end during it: if the
+    /// network swallows it, the normal try mustn't wait.
     static let handshake = Duration.seconds(1)
     enum Action: Equatable { case kick, wait(Duration), none }
 
@@ -25,6 +25,7 @@ final class EarlyReconnect {
     private var onThisNetwork = false // it got to `stage` since the last network change
     private var unanswered = false    // a CONNECT may have handed the server a new key
     private var trying = false
+    private var began = ContinuousClock.now
     private var late = false          // still trying after the 2 s
     private var retryDue = false
     private var held = false          // no CONNECT until OpenConnect is told to reconnect or stop
@@ -33,10 +34,10 @@ final class EarlyReconnect {
 
     /// Whether to reconnect now. If OpenConnect has reached the server on this network by
     /// itself, that's the early try. Not while the server may hold a key it hasn't confirmed.
-    func begin() -> Bool {
+    func begin(at now: ContinuousClock.Instant = .now) -> Bool {
         lock.withLock {
             guard !off, !held, !unanswered else { return false }
-            trying = true
+            (trying, began) = (true, now)
             return !onThisNetwork || stage == .dialing
         }
     }
@@ -54,10 +55,12 @@ final class EarlyReconnect {
 
     /// The usual 2 s are over: whether to reconnect, or ask `again` after a wait. Neither if
     /// the try got through, or its CONNECT is unanswered: if that fails, `saw` says so.
-    func settled(again: Bool = false, at now: SuspendingClock.Instant = .now) -> Action {
+    ///
+    /// The 2 s don't count sleep: after more than a nap in them, the connection may be dead.
+    func settled(again: Bool = false, at now: SuspendingClock.Instant = .now, awake: ContinuousClock.Instant = .now) -> Action {
         lock.withLock {
             guard trying else { return again ? .none : .kick }
-            if onThisNetwork, stage == .up { trying = false; return .none }
+            if onThisNetwork, stage == .up { trying = false; return awake - began > .seconds(30) ? .kick : .none }
             late = true
             if unanswered, stage == .handshake { return .none }
             if onThisNetwork, stage == .handshake {
