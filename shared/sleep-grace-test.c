@@ -358,9 +358,52 @@ static void script(int tls_alive, int dtls_alive, double answer, const double *s
     nap_at = 1.5;
     apart = gap;
     change = 0;
-    known_rtt = lose = dies = connecting = refuses = hangs_up = 0;
+    known_rtt = 40;
+    lose = dies = connecting = refuses = hangs_up = 0;
     server_at = 0;
     address = NULL;
+}
+
+/* OpenConnect's own DTLS receive, over a TLS connection in memory. */
+static void padded_answers(void)
+{
+    struct openconnect_info *v = openconnect_vpninfo_new(NULL, trust, NULL, NULL, quiet, NULL);
+    char answer[200] = { AC_PKT_DPD_RESP };
+    int fds[2], timeout = INT_MAX;
+    BIO *a, *b;
+    listen_for_replacements(); /* for its certificate */
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    SSL *client = SSL_new(ctx), *peer = SSL_new(server_ctx);
+    assert(v && !pipe(fds) && BIO_new_bio_pair(&a, 0, &b, 0) == 1);
+    SSL_set_bio(client, a, a);
+    SSL_set_bio(peer, b, b);
+    SSL_set_connect_state(client);
+    SSL_set_accept_state(peer);
+    for (int i = 0; i < 10; i++) {
+        SSL_do_handshake(client);
+        SSL_do_handshake(peer);
+    }
+    assert(SSL_is_init_finished(client) && SSL_is_init_finished(peer));
+    v->dtls_ssl = client;
+    v->dtls_fd = fds[0];
+    v->dtls_state = DTLS_CONNECTED;
+    v->ip_info.mtu = 1400;
+    v->dtls_times.asked = ka_clock() - 50;
+    assert(SSL_write(peer, answer, sizeof answer) == sizeof answer);
+    dtls_mainloop(v, &timeout, 1);
+    assert(!v->dtls_times.rtt && v->dtls_times.last_rx == time(NULL));
+    assert(SSL_write(peer, answer, 1) == 1);
+    dtls_mainloop(v, &timeout, 1);
+    assert(v->dtls_times.rtt == 51);
+    v->dtls_ssl = NULL;
+    v->dtls_fd = -1;
+    v->dtls_state = DTLS_DISABLED;
+    openconnect_vpninfo_free(v);
+    SSL_free(client);
+    SSL_free(peer);
+    SSL_CTX_free(ctx);
+    close(fds[0]);
+    close(fds[1]);
 }
 
 int main(void)
@@ -372,49 +415,72 @@ int main(void)
     for (size_t i = 0; i < sizeof lengths / sizeof *lengths; i++) {
         nap[0] = lengths[i];
         for (int slow = 0; slow < 2; slow++) {
-            script(1, 1, slow ? 0.4 : 0.04, nap, 0);
-            known_rtt = slow ? 400 : 40;
+            script(1, 1, slow ? 0.2 : 0.04, nap, 0);
+            known_rtt = slow ? 200 : 40;
             run(5, 40);
             assert(!dead[0] && !dead[1]);
         }
-        /* One that didn't is given up in a few round trips, within limits, or when it
-         * would have been anyway. (time() counts whole seconds, hence up to one more.) */
+        /* One that didn't is given up within 0.3 s, or when it would have been anyway.
+         * (time() counts whole seconds, hence up to one more.) A link too slow to answer
+         * in that time, or of unknown speed, isn't asked: that costs what it did before. */
         static const struct { int rtt; double most; } links[] = {
-            { 40, 0.48 }, { 300, 1 }, { 2000, 3 }, { 0, 3 }
+            { 40, 0.3 }, { 200, 0.3 }, { 201, 0 }, { 2000, 0 }, { 0, 0 }
         };
         for (size_t l = 0; l < sizeof links / sizeof *links; l++) {
             script(0, 0, 0, nap, 0);
             known_rtt = links[l].rtt;
             run(5, 40);
             double anyway = 11 - lengths[i] - first_wake + 1, limit = links[l].most;
+            if (!limit) anyway++; /* as before, it may only look when a probe is due */
             if (anyway > limit) limit = anyway;
             for (int c = 0; c < 2; c++) {
                 assert(dead[c] == 1 && dead_at[c] - first_wake <= limit + 0.02);
                 assert(probes[c] <= 12);
-                if (lengths[i] > 10) assert(held[c]); /* and packets wait meanwhile */
+                if (lengths[i] > 10) /* and packets wait meanwhile */
+                    assert(links[l].most ? held[c] : !held[c] && dead_at[c] - first_wake < 0.01);
             }
         }
     }
-    puts("ok   a live connection outlasts a sleep; a dead one is given up in a few round trips");
+    puts("ok   a live connection outlasts a sleep; a dead one costs 0.3 s at most, and none on a slow link");
 
     /* A lost probe or two doesn't cost the connection. */
     nap[0] = 60;
     script(1, 1, 0.04, nap, 0);
-    known_rtt = 40;
     lose = 2;
     run(5, 40);
     assert(!dead[0] && !dead[1]);
     puts("ok   lost probes are repeated in time");
 
-    /* The round trip comes from the probes sent while awake. */
+    /* The round trip comes from the probes sent while awake: too long, so don't ask. */
     script(1, 1, 0.3, nap, 0);
+    known_rtt = 0;
     nap_at = 8;
-    dies = 1;
     run(5, 40);
-    assert(dead[0] == 1 && dead_at[0] - first_wake > 0.9 && dead_at[0] - first_wake < 1.1);
+    assert(dead[0] == 1 && dead_at[0] - first_wake < 0.01 && !held[0]);
+    script(1, 1, 0.1, nap, 0);
+    known_rtt = 0;
+    nap_at = 8;
+    run(5, 40);
+    assert(!dead[0] && !dead[1]);
     script(1, 1, 0.3, NULL, 0);
     run(5, 8);
     assert(measured >= 300 && measured <= 305);
+    /* One slow answer doesn't change that. After two, the link is slow. */
+    for (int slow = 1; slow < 3; slow++) {
+        script(1, 1, 0.3, nap, 0);
+        nap_at = slow * 5.6 + 1;
+        run(5, 40);
+        assert(probes_asleep[0] == slow && dead[0] == (slow == 2));
+        if (slow == 2) assert(dead_at[0] - first_wake < 0.01);
+    }
+    /* An answer after the probe was repeated isn't measured: which one does it answer? */
+    script(1, 1, 0.25, nap, 0);
+    run(5, 4);
+    assert(!dead[0] && measured == 40);
+    /* A fast link that turned slow while asleep costs no more than the others. */
+    script(1, 1, 2, nap, 0);
+    run(5, 20);
+    assert(dead[0] == 1 && dead_at[0] - first_wake < 0.32);
     /* An answer that comes after giving up isn't a round trip. */
     struct keepalive_info late = { .dpd = 5, .last_rx = time(NULL) - 60 };
     int timeout = INT_MAX;
@@ -422,7 +488,7 @@ int main(void)
     assert(keepalive_action(&late, &timeout) == KA_DPD_DEAD);
     ka_answered(&late);
     assert(!late.rtt);
-    puts("ok   the time to answer follows the last round trip measured");
+    puts("ok   one slow answer doesn't stop the check; a slow link does, and costs no more");
 
     /* No wait if the address the connection is from is gone. */
     for (int gone = 0; gone < 2; gone++) {
@@ -446,14 +512,12 @@ int main(void)
     for (int c = 0; c < 2; c++) {
         nap[0] = 6;
         script(c == 1, c == 0, 0.04, nap, 0);
-        known_rtt = 40;
-        run(5, 30);
+            run(5, 30);
         assert(dead[c] == 1 && !dead[!c]);
-        assert(c ? dead_at[c] - first_wake < 0.5 && held[c] : dead_at[c] - first_wake > 2.9);
+        assert(c ? dead_at[c] - first_wake < 0.32 && held[c] : dead_at[c] - first_wake > 2.9);
     }
     nap[0] = 3;
     script(1, 0, 0.04, nap, 0);
-    known_rtt = 40;
     run(5, 30);
     assert(!dead[0] && dead[1] == 1 && dead_at[1] - first_wake > 5);
     puts("ok   TLS and DTLS are judged separately");
@@ -462,7 +526,7 @@ int main(void)
     for (int i = 0; i < 100; i++) many[i] = 12;
     script(0, 0, 0, many, 1);
     run(5, 200);
-    assert(dead[0] == 1 && dead_at[0] - first_wake <= 3.02);
+    assert(dead[0] == 1 && dead_at[0] - first_wake <= 0.32);
     script(1, 1, 0.04, many, 1);
     run(5, 200);
     assert(!dead[0] && !dead[1] && probes[0] <= 150 && probes[1] <= 150);
@@ -494,29 +558,27 @@ int main(void)
     assert(!probes[0] && !probes[1] && !dead[0] && !dead[1]);
     puts("ok   dead-peer detection stays off if the server turned it off");
 
+    padded_answers();
+    puts("ok   the answer to an MTU probe doesn't count as a round trip");
+
     /* From here on, a replacement can be opened while the connection is checked. */
     signal(SIGPIPE, SIG_IGN);
-    listen_for_replacements();
     nap[0] = 60;
     /* Dead: once a round trip and 0.1 s pass, one is opened, and used as soon as it's up. */
     script(0, 0, 0, nap, 0);
-    known_rtt = 40;
     server_at = 0.3;
     run(5, 20);
     assert(dead[0] == 1 && dead_at[0] - first_wake >= 0.3 && dead_at[0] - first_wake < 0.4);
     assert(accepted == 1 && taken && !told && held[0]);
     script(0, 0, 0, nap, 0);
-    known_rtt = 40;
     run(5, 20);
     assert(dead[0] == 1 && dead_at[0] - first_wake >= 0.14 && dead_at[0] - first_wake < 0.25 && taken);
     /* Alive: the answer comes first, so none is opened. */
     script(1, 1, 0.04, nap, 0);
-    known_rtt = 40;
     run(5, 20);
     assert(!dead[0] && !dead[1] && !accepted && !opened);
     /* A slow answer: kept, and the replacement is closed having said nothing. */
     script(1, 1, 0.25, nap, 0);
-    known_rtt = 40;
     server_at = 0.3;
     run(5, 20);
     assert(!dead[0] && !dead[1] && opened == 1 && !handshakes && !told);
@@ -524,12 +586,10 @@ int main(void)
 
     /* It isn't up, so giving up sooner would gain nothing: a slow answer still counts. */
     script(1, 0, 1.5, nap, 0);
-    known_rtt = 40;
     server_at = -1;
     run(5, 20);
     assert(!dead[0]);
     script(0, 0, 0, nap, 0);
-    known_rtt = 40;
     server_at = -1;
     run(5, 20);
     assert(dead[0] == 1 && dead_at[0] - first_wake > 2.9 && dead_at[0] - first_wake < 3.02 && taken);
@@ -537,27 +597,23 @@ int main(void)
 
     /* DTLS answers: it carries the packets, so TLS gets its full time. */
     script(0, 1, 0.04, nap, 0);
-    known_rtt = 40;
     run(5, 20);
     assert(!dead[1] && dead[0] == 1 && dead_at[0] - first_wake > 2.9 && !opened);
     /* But one that opens only now says nothing about the old connection. */
     script(0, 1, 0.04, nap, 0);
-    known_rtt = 40;
     connecting = 1;
     run(5, 20);
     assert(dead[0] == 1 && dead_at[0] - first_wake < 0.25 && taken);
     puts("ok   no hurry while DTLS answers");
 
-    /* It fails: back to the time to answer, and a fresh connection then. */
+    /* It fails: nothing to wait for, so a fresh connection at once. */
     script(0, 0, 0, nap, 0);
-    known_rtt = 40;
     server_at = 0.01;
     refuses = 1;
     run(5, 2);
-    assert(dead[0] == 1 && dead_at[0] - first_wake > 0.4 && dead_at[0] - first_wake < 0.5 && !taken);
+    assert(dead[0] == 1 && dead_at[0] - first_wake > 0.14 && dead_at[0] - first_wake < 0.2 && !taken);
     /* ...or the server closes it just before it's needed. */
     script(0, 0, 0, nap, 0);
-    known_rtt = 40;
     server_at = -1;
     hangs_up = 1;
     run(5, 20);
@@ -568,7 +624,6 @@ int main(void)
     /* The device sleeps again with one open: that may be as dead by then, so it's dropped. */
     static const double twice[] = { 60, 60, 0 };
     script(0, 0, 0, twice, 0.3);
-    known_rtt = 40;
     server_at = 0.35; /* so its handshake is under way */
     run(5, 20);
     assert(opened == 1 && dead[0] == 1 && dead_at[0] - first_wake < 0.4 && !taken && accepted == 2);
@@ -576,7 +631,7 @@ int main(void)
 
     /* Servers can block an address that leaves connections unfinished: at most three are
      * left unused, however many naps and sessions, and none after that for a day. Ones that
-     * are used don't count. Without one, the time to answer applies as before. */
+     * are used don't count. Without one, there are 0.3 s to answer. */
     static const struct { double hours; int unused, opens; } steps[] = {
         { 100, 0, 1 }, { 0.01, 0, 1 }, { 0.01, 0, 1 }, { 0.01, 0, 1 }, { 0.01, 0, 1 },
         { 0.01, 1, 1 }, { 12, 1, 1 }, { 0.01, 0, 1 }, { 20, 1, 1 },
@@ -586,13 +641,12 @@ int main(void)
     for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
         later = steps[i].hours * 3600;
         script(steps[i].unused, steps[i].unused, 0.25, nap, 0);
-        known_rtt = 40;
-        server_at = steps[i].unused ? 0.3 : 0;
+            server_at = steps[i].unused ? 0.3 : 0;
         run(5, 20);
         assert(opened == steps[i].opens && dead[0] == !steps[i].unused);
         assert(taken == (steps[i].opens && !steps[i].unused));
         if (!steps[i].unused && !steps[i].opens)
-            assert(dead_at[0] - first_wake > 0.4 && dead_at[0] - first_wake < 0.5);
+            assert(dead_at[0] - first_wake > 0.29 && dead_at[0] - first_wake < 0.32);
     }
     puts("ok   at most three replacements are left unused, then none for a day");
     return 0;
