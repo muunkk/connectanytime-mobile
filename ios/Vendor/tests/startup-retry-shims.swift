@@ -94,13 +94,14 @@ final class NWConnection: @unchecked Sendable {
 
 // MARK: The bridge (ocbridge.h)
 
-/// What one ocb_resume does. `fails`: with the network down or not working, at once.
-enum Reply { case normal, unreachable, refused, hangs, hangsInDNS(Double), succeeds(after: Double) }
+/// What one ocb_resume does. `answered`: some other answer than a refusal, such as 503.
+enum Reply { case normal, unreachable, refused, answered, hangs, hangsInDNS(Double), succeeds(after: Double), does((Client) -> Int32) }
 
 final class Client: @unchecked Sendable {
     let made: Int
     private let c = NSCondition()
     private var stop: String?
+    var sentPassword = false // under Bridge.lock
     init(_ n: Int) { made = n }
     func command(_ s: String) { c.withLock { if stop == nil { stop = s }; c.broadcast() } }
     var stopped: String? { c.withLock { stop } }
@@ -121,6 +122,7 @@ enum Bridge {
     nonisolated(unsafe) static var misused = 0 // a freed client used again
     nonisolated(unsafe) static var onResume: (Int) -> Reply = { _ in .normal }
     nonisolated(unsafe) static var loginResult: Int32 = OCB_UNREACHABLE
+    nonisolated(unsafe) static var onLogin: ((Client) -> Int32)? // instead of loginResult
     nonisolated(unsafe) static var made = 0
 
     static var time: Double { let d = Swift.ContinuousClock.now - t0; return Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18 }
@@ -157,14 +159,16 @@ private func say(_ err: UnsafeMutablePointer<CChar>?, _ n: Int, _ s: String) { i
         return Bridge.attempts.count - 1
     }
     let works = { Net.lock.withLock { Net.works } }
-    var result: Int32 = -1
+    var result = OCB_UNREACHABLE
     switch Bridge.onResume(i) {
-    case .normal: if works() { result = c.wait(0.02) || !works() ? -1 : 0 }
+    case .normal: if works() { result = c.wait(0.02) ? -1 : works() ? 0 : OCB_UNREACHABLE }
     case .unreachable: break
     case .refused: result = OCB_SESSION_ENDED
-    case .hangs: c.wait(600)
+    case .answered: result = -1
+    case .hangs: c.wait(600); result = -1 // it was stopped
     case .hangsInDNS(let t): Thread.sleep(forTimeInterval: t) // deaf to a stop, like getaddrinfo
     case .succeeds(let t): result = c.wait(t) ? -1 : 0
+    case .does(let f): result = f(c)
     }
     Bridge.lock.withLock {
         Bridge.attempts[i].end = Bridge.time
@@ -176,11 +180,17 @@ private func say(_ err: UnsafeMutablePointer<CChar>?, _ n: Int, _ s: String) { i
 }
 @_cdecl("ocb_connect") func fakeConnect(_ s: OpaquePointer?, _ err: UnsafeMutablePointer<CChar>?, _ n: Int) -> Int32 {
     say(err, n, "Couldn't reach the VPN server on this network.")
-    return Bridge.lock.withLock { Bridge.logins.append(Bridge.time); return Bridge.loginResult }
+    let (result, onLogin) = Bridge.lock.withLock { Bridge.logins.append(Bridge.time); return (Bridge.loginResult, Bridge.onLogin) }
+    guard let onLogin, let c = Bridge.client(s) else { return result }
+    return onLogin(c)
 }
 @_cdecl("ocb_detach") func fakeDetach(_ s: OpaquePointer?) { Bridge.client(s)?.command("detach") }
 @_cdecl("ocb_cancel") func fakeCancel(_ s: OpaquePointer?) { Bridge.client(s)?.command("cancel") }
-@_cdecl("ocb_cancel_unless_answered") func fakeCancelUnless(_ s: OpaquePointer?) -> Bool { false }
+@_cdecl("ocb_cancel_unless_answered") func fakeCancelUnless(_ s: OpaquePointer?) -> Bool {
+    guard let c = Bridge.client(s), !Bridge.lock.withLock({ c.sentPassword }) else { return false }
+    c.command("cancel")
+    return true
+}
 @_cdecl("ocb_reconnect") func fakeReconnect(_ s: OpaquePointer?) {}
 @_cdecl("ocb_set_save_handler") func fakeSaveHandler(_ s: OpaquePointer?, _ f: OpaquePointer?) {}
 @_cdecl("ocb_session_saved") func fakeSaved(_ s: OpaquePointer?, _ out: UnsafeMutableRawPointer?) -> Int32 { -1 }

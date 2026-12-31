@@ -1,9 +1,9 @@
 #!/bin/bash
-# Tests, on this Mac, when an automatic start tries again to rejoin the saved session while
-# the network is down: Vendor/tests/startup-retry-test.swift, which runs the tunnel's real
-# PacketTunnelProvider.swift with stand-ins for iOS, the network and OpenConnect. Needs
-# only Xcode, not the libraries. Takes about 40 s after compiling: the cases run in real
-# time, side by side.
+# Tests, on this Mac, when a start tries again to rejoin the saved session while the server
+# can't be reached, and when Connect logs in instead: Vendor/tests/startup-retry-test.swift,
+# which runs the tunnel's real PacketTunnelProvider.swift with stand-ins for iOS, the
+# network and OpenConnect. Needs only Xcode, not the libraries. Takes about 40 s after
+# compiling: the cases run in real time, side by side.
 #   scripts/test-startup-retry.sh [<another checkout's ios folder>]
 set -euo pipefail
 cd "$(dirname "$0")/.."

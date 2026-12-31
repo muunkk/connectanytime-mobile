@@ -15,6 +15,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// An early rejoin was given up on, so this start makes no more (see resumeEarly).
     /// Only touched on `queue`.
     private var earlyGaveUp = false
+    /// Early rejoins whose thread hasn't returned yet, under sessionLock.
+    private var _earlyRunning = 0
     /// The rejoin under way, so a timer can abort it if it hangs (under sessionLock).
     private var _resumeToken: UUID?
     /// Likewise the login under way (see connectWithDeadline), and whether it ran out of time.
@@ -152,9 +154,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// Try the existing session first. Only a manual start can cross into login.
     private func startSession(_ saved: SavedSession?, manual: Bool) throws -> OpaquePointer {
-        if let saved, let resumed = try restore(saved, manual: manual) {
-            saveSession(resumed)
-            return resumed
+        var unanswered: SavedSession?
+        if let saved {
+            let (resumed, result) = try restore(saved, manual: manual)
+            if let resumed {
+                saveSession(resumed)
+                return resumed
+            }
+            if result == OCB_UNREACHABLE { unanswered = saved }
         }
         if saved == nil, KeychainItem.isLocked(SavedSessionItem.account) {
             throw failure("Unlock your iPhone to reconnect the VPN.")
@@ -163,19 +170,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard let password = SharedKeychain.read() else {
             throw failure("Open ConnectAnytime and save your password.")
         }
+        // Unless it may still be rejoined, the login time goes with the old session.
+        if unanswered == nil { SessionClock.clear() }
+        let (session, isNew) = try login(password: password, unanswered: unanswered)
+        guard isNew else {
+            saveSession(session)
+            return session
+        }
         // A new login time belongs only to the new session, once saved.
         SessionClock.clear()
-        let fresh = try login(password: password)
-        saveSession(fresh) { SessionClock.loggedIn() }
-        return fresh
+        saveSession(session) { SessionClock.loggedIn() }
+        return session
     }
 
     /// A refusal ends the saved session. A network failure leaves it available
     /// for the next automatic start, even when the server might hold a newer key.
     /// If the network comes back during a wait, one extra try is made right away. The four
     /// scheduled ones still happen when they would have, so an extra try that fails, or
-    /// hangs, costs nothing: seven at most.
-    private func restore(_ saved: SavedSession, manual: Bool) throws -> OpaquePointer? {
+    /// hangs, costs nothing: seven at most. A manual start gets one try, and its result.
+    private func restore(_ saved: SavedSession, manual: Bool) throws -> (OpaquePointer?, Int32) {
         var message = [CChar](repeating: 0, count: 512)
         var attempt = 1
         /// Whether the server ended the session.
@@ -188,14 +201,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         while true {
             let (resumed, result) = resume(saved, err: &message)
-            if let resumed { return resumed }
-            if try ended(result) || manual { return nil }
+            if let resumed { return (resumed, 0) }
+            if try ended(result) || manual { return (nil, result) }
             guard attempt < 4 else { throw failure(String(cString: message)) }
             let retryAt = ContinuousClock.now + .seconds(Double(attempt) * 5)
             if networkReturns(saved, before: retryAt) {
                 let (resumed, result) = resumeEarly(saved, until: retryAt)
-                if let resumed { return resumed }
-                if try ended(result) { return nil }
+                if let resumed { return (resumed, 0) }
+                if try ended(result) { return (nil, result) }
             }
             guard pause(until: retryAt) else { throw failure("Cancelled.") }
             attempt += 1
@@ -204,7 +217,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// A new network may take a few seconds to come up. Retry only if the
     /// bridge knows it never started sending a password or Duo answer.
-    private func login(password: String) throws -> OpaquePointer {
+    /// `unanswered`: a saved session the server hasn't answered about. It's tried during
+    /// the waits, since rejoining needs no password or Duo. The logins still start exactly
+    /// when they would have: one made later could reach the server where it otherwise
+    /// wouldn't have, and send a Duo push nobody expects. `isNew` is false if it rejoined.
+    private func login(password: String, unanswered: SavedSession?) throws -> (OpaquePointer, isNew: Bool) {
+        var saved = unanswered
         var message = [CChar](repeating: 0, count: 512)
         var attempt = 1
         while true {
@@ -212,7 +230,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 throw failure(stopping ? "Cancelled." : "Couldn't start the VPN client.")
             }
             let (result, timedOut) = connectWithDeadline(client, err: &message)
-            if result == 0 { return client }
+            if result == 0 { return (client, true) }
             finishSession()
             if stopping { throw failure("Cancelled.") }
             if timedOut {
@@ -221,9 +239,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let reason = String(cString: message)
             guard result == OCB_UNREACHABLE, attempt < 3 else { throw failure(reason) }
             log("\(reason) Trying again")
-            guard sleepUnlessStopping(Double(attempt) * 3) else { throw failure("Cancelled.") }
+            let retryAt = ContinuousClock.now + .seconds(Double(attempt) * 3)
+            if let session = saved {
+                let (resumed, result) = rejoin(session, before: retryAt)
+                if let resumed { return (resumed, false) }
+                // It answered, so only a login is left. One that gets through replaces the
+                // stored session; otherwise the next start asks about it again.
+                if result != OCB_UNREACHABLE { saved = nil }
+            }
+            guard pause(until: retryAt) else { throw failure("Cancelled.") }
             attempt += 1
         }
+    }
+
+    /// Tries `saved` once a second until the login due at `retryAt`, for as long as the
+    /// server doesn't answer. A try still going by then is given up on, so the login is
+    /// never late (see resumeEarly). None starts while an earlier one is stuck in a name
+    /// lookup, or with under 0.4 s left, too little to get through.
+    private func rejoin(_ saved: SavedSession, before retryAt: ContinuousClock.Instant) -> (OpaquePointer?, Int32) {
+        var next = ContinuousClock.now + .milliseconds(500)
+        while retryAt - next >= .milliseconds(400), pause(until: next),
+              sessionLock.withLock({ _earlyRunning == 0 }) {
+            let (resumed, result) = resumeEarly(saved, until: retryAt)
+            if resumed != nil || result != OCB_UNREACHABLE { return (resumed, result) }
+            next = max(next + .seconds(1), ContinuousClock.now)
+        }
+        return (nil, OCB_UNREACHABLE)
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
@@ -423,10 +464,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func resumeEarly(_ saved: SavedSession, until retryAt: ContinuousClock.Instant) -> (OpaquePointer?, Int32) {
         let early = EarlyResume()
         let done = DispatchSemaphore(value: 0)
+        sessionLock.withLock { _earlyRunning += 1 }
         Thread { // keeps self, which OpenConnect's callbacks use, until it returns
             var err = [CChar](repeating: 0, count: 512)
             let result = self.resume(saved, err: &err, early: early)
             let unwanted = self.sessionLock.withLock {
+                self._earlyRunning -= 1
                 if !early.over { early.result = result }
                 return early.over ? result.0 : nil
             }
@@ -441,7 +484,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if let s = session, !_stopping { ocb_detach(s) } // stopTunnel has told it already
             session = nil
             _resumeToken = nil
-            return (nil, -1)
+            return (nil, OCB_UNREACHABLE)
         }
     }
 
@@ -504,12 +547,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return (result, timedOut && result != 0)
     }
 
-    /// Waits, returning early (false) if the tunnel is stopping.
-    private func sleepUnlessStopping(_ seconds: Double) -> Bool {
-        pause(until: ContinuousClock.now + .seconds(seconds))
-    }
-
-    /// The same, until a given time or a signal on `wait`.
+    /// Waits until a given time or a signal on `wait`, returning early (false) if the
+    /// tunnel is stopping.
     @discardableResult
     private func pause(until: ContinuousClock.Instant, orSignal wait: DispatchSemaphore = .init(value: 0)) -> Bool {
         // Register before checking stopping so a concurrent stop can't be missed.

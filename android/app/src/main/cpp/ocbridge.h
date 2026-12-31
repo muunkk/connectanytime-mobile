@@ -54,7 +54,8 @@ int ocb_connect(ocb_session *s, char *err, size_t errlen);
 /// no Duo. The arguments come from the ocb_session_* getters below; `dnsname` and
 /// `ip` (may be NULL) pin the server's name to the address the session was made
 /// on. 0 on success, OCB_SESSION_ENDED if the server no longer accepts the session,
-/// any other negative value on other failures (e.g. no network).
+/// OCB_UNREACHABLE if it never answered (e.g. no network), after which presenting the
+/// same cookie again is safe, any other negative value on other failures or a stop.
 #define OCB_SESSION_ENDED (-2)
 int ocb_resume(ocb_session *s, const char *url, const char *cookie, const char *dnsname,
                const char *ip, char *err, size_t errlen);

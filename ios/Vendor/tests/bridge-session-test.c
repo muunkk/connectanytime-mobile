@@ -604,6 +604,16 @@ static int wait_quiet(int seen)
 	return server_count(&holding) > seen;
 }
 
+/* Gives up on a rejoin, as the provider does, once the server has gone quiet on it. */
+struct quiet { ocb_session *s; int seen; };
+static void *detach_when_quiet(void *arg)
+{
+	struct quiet *q = arg;
+	wait_quiet(q->seen);
+	ocb_detach(q->s);
+	return NULL;
+}
+
 /* Reads the snapshot as fast as it can while the run thread reconnects, as the
  * provider's queue does: every read has to be a whole, well-formed session. */
 static _Atomic int reading;
@@ -904,8 +914,51 @@ int main(int argc, char **argv)
 	server_key(server); cookie_key(now.candidate, key);
 	CHECK(now.candidate && !strcmp(server, key), "what's saved has the server's key, as the candidate");
 	CHECK(resume(&now, now.cookie, NULL) == OCB_SESSION_ENDED, "a rejoin with the cookie is refused");
+	server_next(LOSE_REPLY, 2);
+	CHECK(now.candidate && resume(&now, now.candidate, NULL) == OCB_UNREACHABLE, "the answer about the candidate is lost");
+	CHECK(resume(&now, now.cookie, NULL) == OCB_SESSION_ENDED, "all over again, the cookie is refused");
 	CHECK(now.candidate && resume(&now, now.candidate, NULL) == 0, "a rejoin with the candidate is accepted");
 	drop_saved(&now); drop_saved(&as_before); drop_saved(&after_login);
+
+	/* K. A rejoin the server never answers. Connect then presents the same cookie again,
+	 * several times, before it logs in: that has to leave the session as it was, whether
+	 * or not the server got the request. Any answer is told apart from none. */
+	printf("K. a rejoin isn't answered; the same cookie again\n");
+	s = login(&after_login);
+	ocb_free(s);
+	refused_before = server_count(&refused);
+	server_next(LOSE_REPLY, 4); /* OpenConnect sends each twice */
+	CHECK(resume(&after_login, after_login.cookie, NULL) == OCB_UNREACHABLE &&
+	      resume(&after_login, after_login.cookie, NULL) == OCB_UNREACHABLE, "the server takes it and its answer is lost, twice");
+	server_next(LOSE_REQUEST, 2);
+	CHECK(resume(&after_login, after_login.cookie, NULL) == OCB_UNREACHABLE, "it's lost on the way");
+	quiet = server_count(&holding);
+	server_next(HOLD, 1);
+	s = new_session();
+	pthread_create(&run, NULL, detach_when_quiet, &(struct quiet){ s, quiet });
+	char err[512];
+	CHECK(ocb_resume(s, after_login.url, after_login.cookie, after_login.dnsname, after_login.ip, err, sizeof err) ==
+	      -1, "the server says nothing, and the rejoin is stopped");
+	pthread_join(run, NULL);
+	hold_generation++;
+	ocb_free(s);
+	int closed = socket(AF_INET, SOCK_STREAM, 0); /* bound but not listening: connections are refused */
+	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t len = sizeof addr;
+	char elsewhere[64];
+	if (bind(closed, (struct sockaddr *)&addr, len) || getsockname(closed, (struct sockaddr *)&addr, &len)) exit(2);
+	snprintf(elsewhere, sizeof elsewhere, "https://127.0.0.1:%d/", ntohs(addr.sin_port));
+	v = after_login;
+	v.url = elsewhere;
+	CHECK(resume(&v, v.cookie, NULL) == OCB_UNREACHABLE, "the connection is refused");
+	close(closed);
+	server_key(server); cookie_key(after_login.cookie, key);
+	CHECK(!strcmp(server, key), "the server still holds the key the cookie carries");
+	server_next(DECLINE_TAKEN, 1);
+	CHECK(resume(&after_login, after_login.cookie, NULL) == -1, "a 503 is an answer");
+	CHECK(resume(&after_login, after_login.cookie, NULL) == 0, "the same cookie is accepted in the end");
+	CHECK(server_count(&refused) == refused_before, "and was never refused");
+	drop_saved(&after_login);
 
 	pthread_mutex_lock(&keep_lock);
 	int taken = new_keys, unsaved = unsaved_keys, saved_times = saves;

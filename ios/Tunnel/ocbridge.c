@@ -25,6 +25,7 @@ struct ocb_session {
     ocb_event_fn event;
     void *ctx;
     bool answered_user, answered_password, answered_second;
+    bool connect_answered; // the server answered a CONNECT; only on OpenConnect's thread
     int login_state; // accessed atomically in shared/oc-login.inc
     char auth_error[512];
     char first_error[256]; // OpenConnect's first error in ocb_connect, to say why it failed
