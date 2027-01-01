@@ -71,10 +71,41 @@ final class VPNController: ObservableObject {
         disarmIfNothingToRejoin()
     }
 
+    private var clockRevision = 0
+    private var liveArm: Task<Void, Never>?
+    private var liveRefresh: Task<Bool, Never>?
+
     /// Re-reads the VPN status, e.g. on returning from the Duo app.
     func refresh() {
-        guard manager != nil else { return }
-        statusChanged()
+        guard let m = manager else { return }
+        let current = status
+        guard current == .connected || current == .reasserting,
+              m.connection.status == current, !rulesSavePending else { return statusChanged() }
+
+        // Keep the current clock visible while reading the Keychain. A newer
+        // refresh or a status notification supersedes this snapshot.
+        clockRevision += 1
+        let revision = clockRevision
+        // Coalesce adjacent activations only. Keep an earlier arm request
+        // ahead of any intervening settings change or Disconnect.
+        if lastQueued == liveArm { liveRefresh?.cancel() }
+        let check = Task.detached(priority: .userInitiated) { [liveRefresh] in
+            _ = await liveRefresh?.value // bound concurrent reads during repeated activations
+            guard !Task.isCancelled else { return false }
+            let next = SessionClock.loginAt
+            await MainActor.run {
+                guard revision == self.clockRevision, self.manager?.connection.status == current else { return }
+                if self.loginAt != next { self.loginAt = next }
+            }
+            return !Task.isCancelled && VPNQuickControl.mayArm(current) && !ConnectIntent.disconnected
+        }
+        liveRefresh = check
+        // Reserve the queue position now, before a settings change or Disconnect.
+        liveArm = inOrder {
+            guard await check.value, !check.isCancelled else { return }
+            await VPNQuickControl.armIfConnected(m)
+        }
+        VPNQuickControl.reloadControl()
     }
 
     // MARK: Actions
@@ -147,7 +178,7 @@ final class VPNController: ObservableObject {
         Task { @MainActor in
             await VPNQuickControl.wait(c, whileIn: [.disconnected, .invalid], upTo: 5) // iOS can be slow to report it
             await VPNQuickControl.wait(c, whileIn: [.connecting], upTo: 120)
-            self.refresh() // arms if it's up (statusChanged)
+            self.statusChanged() // arm before ending the background task
             await self.lastQueued?.value
             task.end()
         }
@@ -357,6 +388,7 @@ final class VPNController: ObservableObject {
     }
 
     private func statusChanged() {
+        clockRevision += 1
         guard let m = manager else { return }
         let old = status
         status = m.connection.status
