@@ -1,0 +1,13 @@
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -970,2 +970,8 @@
+-		if (ev.events != *fd_evts) {
+-			if (epoll_ctl(vpninfo->epoll_fd, EPOLL_CTL_MOD, fd, &ev)) {
++		/* A zero mask still reports EPOLLERR on every wait. While TUN
++		 * blocks DTLS reads, allow one wake and leave the error pending.
++		 * Either read or write interest replaces EPOLLONESHOT below,
++		 * rearming the socket with normal level-triggered events. */
++		if (!ev.events && fd == vpninfo->dtls_fd && vpninfo->dtls_rx_paused)
++			ev.events = EPOLLONESHOT;
++		if (ev.events != *fd_evts) {
++			if (epoll_ctl(vpninfo->epoll_fd, EPOLL_CTL_MOD, fd, &ev)) {

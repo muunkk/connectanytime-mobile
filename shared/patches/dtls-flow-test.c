@@ -6,7 +6,7 @@
 #include <pthread.h>
 #include <openssl/ssl.h>
 
-enum scenario { NORMAL, BLOCKED, BUFFERED, READABLE, SWITCH, PAUSE, DISCONNECT, DROPPED };
+enum scenario { NORMAL, BLOCKED, BUFFERED, READABLE, SWITCH, PAUSE, DISCONNECT, DROPPED, REFUSED };
 static enum scenario scenario;
 static int tun[2], replacement[2], udp, cmd;
 static pthread_t thread;
@@ -88,7 +88,7 @@ static void *peer(void *unused)
         usleep(100000);
     if (scenario == SWITCH)
         command(OC_CMD_STATS);
-    if (scenario != BLOCKED && scenario != PAUSE) {
+    if (scenario != BLOCKED && scenario != REFUSED && scenario != PAUSE) {
         int fd = scenario == SWITCH ? replacement[1] : tun[1];
         for (int i = 1; i <= 3;) {
             unsigned char b[1500];
@@ -123,6 +123,17 @@ static void start_dtls(void)
         assert(sendto(udp, "x", 1, 0, (struct sockaddr *)&addr, len) == 1);
     if (scenario == DROPPED)
         assert(sendto(udp, "d", 1, 0, (struct sockaddr *)&addr, len) == 1);
+    if (scenario == REFUSED) {
+        /* Connect to a closed loopback port. The first two buffered records
+         * fill the queue before the library can consume the refusal. */
+        int peer_fd = socket(AF_INET, SOCK_DGRAM, 0);
+        addr.sin_port = 0;
+        assert(!bind(peer_fd, (struct sockaddr *)&addr, len));
+        assert(!getsockname(peer_fd, (struct sockaddr *)&addr, &len));
+        close(peer_fd);
+        assert(!connect(udp, (struct sockaddr *)&addr, len));
+        assert(send(udp, "x", 1, 0) == 1);
+    }
     vpn->dtls_fd = udp;
     monitor_fd_new(vpn, dtls);
     monitor_read_fd(vpn, dtls);
@@ -170,7 +181,7 @@ static void run(enum scenario which, int type)
     clock_t start = clock();
     int ret = openconnect_mainloop(vpn, 0, 0);
     assert(sent == 1 && !pthread_join(thread, NULL));
-    static const char *names[] = {"normal", "blocked", "buffered", "readable", "switch", "pause", "disconnect", "dropped"};
+    static const char *names[] = {"normal", "blocked", "buffered", "readable", "switch", "pause", "disconnect", "dropped", "refused"};
     printf("DTLS %s (%s): %d passes, %.3f ms CPU\n", names[which],
            type == SOCK_STREAM ? "stream" : "datagram", passes,
            (clock() - start) * 1000.0 / CLOCKS_PER_SEC);
@@ -179,7 +190,16 @@ static void run(enum scenario which, int type)
     assert(switches == (which == SWITCH));
     if (which == PAUSE)
         assert(vpn->dtls_fd == -1 && vpn->dtls_state == DTLS_SLEEPING);
-    if (which == BLOCKED || which == PAUSE || which == DISCONNECT)
+#ifdef HAVE_EPOLL
+    if (which == REFUSED) {
+        int error;
+        socklen_t len = sizeof(error);
+        assert(vpn->epoll_fd >= 0);
+        assert(!getsockopt(udp, SOL_SOCKET, SO_ERROR, &error, &len));
+        assert(error == ECONNREFUSED);
+    }
+#endif
+    if (which == BLOCKED || which == REFUSED || which == PAUSE || which == DISCONNECT)
         assert(records == 2 && vpn->incoming_queue.count == 2);
     else
         assert(records == 3 && !vpn->incoming_queue.count && read_fd_monitored(vpn, dtls));
@@ -320,6 +340,9 @@ int main(void)
     run(NORMAL, SOCK_DGRAM);
     run(BLOCKED, SOCK_STREAM);
     run(BLOCKED, SOCK_DGRAM);
+#ifdef HAVE_EPOLL
+    run(REFUSED, SOCK_DGRAM);
+#endif
     run(BUFFERED, SOCK_DGRAM);
     run(READABLE, SOCK_DGRAM);
     run(SWITCH, SOCK_STREAM);
