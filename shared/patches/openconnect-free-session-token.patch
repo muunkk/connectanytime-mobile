@@ -1,0 +1,12 @@
+--- a/auth.c
++++ b/auth.c
+@@ -669,2 +669,7 @@
+-			http_add_cookie(vpninfo, "webvpn",
+-					(const char *)xmlNodeGetContent(xml_node), 1);
++			xmlChar *token = xmlNodeGetContent(xml_node);
++			if (!token) {
++				ret = -ENOMEM;
++				goto out;
++			}
++			http_add_cookie(vpninfo, "webvpn", (const char *)token, 1);
++			xmlFree(token);
