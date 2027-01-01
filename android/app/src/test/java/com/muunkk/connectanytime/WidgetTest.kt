@@ -5,12 +5,16 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.TextView
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.glance.appwidget.compose
+import androidx.glance.appwidget.runComposition
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -185,13 +189,66 @@ class WidgetTest {
 
     private fun laidOut(size: DpSize): View {
         val views = runBlocking { ConnectWidget().compose(app, size = size) }
-        val view: View = views.apply(app, FrameLayout(app))
+        return layout(views.apply(app, FrameLayout(app)), size)
+    }
+
+    private fun layout(view: View, size: DpSize): View {
         val density = app.resources.displayMetrics.density
         val w = (size.width.value * density).toInt(); val h = (size.height.value * density).toInt()
         view.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
         view.layout(0, 0, w, h)
         return view
     }
+
+    @Config(sdk = [29, 35])
+    @OptIn(androidx.glance.ExperimentalGlanceApi::class)
+    @Test fun uplinkChangesReuseTheLayoutAndKeepButtonsWorking() = runBlocking {
+        val actions = listOf(Controls.OPEN_APP, Controls.TOGGLE, Controls.SHARE_USB, Controls.SHARE_HOTSPOT, Controls.OPEN_TETHERING)
+        for (size in listOf(ConnectWidget.COMPACT, ConnectWidget.WIDE)) {
+            ConnectApp.mutableState.value = VpnState()
+            ConnectApp.mutableUplink.value = null
+            var root: View? = null
+            var layoutId: Int? = null
+            var step = 0
+            withTimeout(15_000) {
+                ConnectWidget().runComposition(app, sizes = listOf(size)).take(3).collect { views ->
+                    val fresh = views.apply(app, FrameLayout(app))
+                    val view = root?.also {
+                        assertEquals(layoutId, views.layoutId)
+                        views.reapply(app, it)
+                    } ?: views.apply(app, FrameLayout(app))
+                    root = view
+                    layoutId = views.layoutId
+                    layout(view, size)
+                    assertEquals(descriptions(fresh), descriptions(view))
+                    val compact = size == ConnectWidget.COMPACT
+                    val subtitle = when {
+                        step == 1 -> if (compact) uplinkShortName(Uplink.WiFi) else uplinkName(Uplink.WiFi)
+                        compact -> R.string.widget_short_tap_power
+                        else -> R.string.widget_vpn_off
+                    }
+                    val line = all(view).filterIsInstance<TextView>().single { it.text.toString() == app.getString(subtitle) }
+                    // The 12 dp inset gains the 14 dp icon and 4 dp gap only while connected.
+                    val start = if (step == 1) 30 else 12
+                    assertEquals(start * app.resources.displayMetrics.density, offsetIn(line, view).first.toFloat(), 0f)
+                    assertEquals(actions, all(view).filter { it.hasOnClickListeners() }.map {
+                        assertTrue(it.performClick())
+                        val intent = org.robolectric.Shadows.shadowOf(app).nextStartedActivity
+                        assertEquals(ShortcutActivity::class.java.name, intent.component?.className)
+                        intent.action
+                    })
+                    if (step == 0) {
+                        ConnectApp.mutableUplink.value = Uplink.WiFi
+                        ConnectApp.mutableState.value = connected
+                    } else {
+                        ConnectApp.mutableState.value = VpnState()
+                    }
+                    step++
+                }
+            }
+        }
+    }
+
     /** Every visible text the layout had to cut short ("Tap power to con…"). */
     // Walks visibility itself: isShown is always false for a view that isn't in a window.
     private fun cutShort(view: View): List<String> = when {
