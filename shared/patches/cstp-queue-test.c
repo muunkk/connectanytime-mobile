@@ -21,7 +21,7 @@ int fail_copy(struct openconnect_info *v, struct pkt_q *q, void *buf, int len)
 #else
 enum { RECORDS = 4000 };
 #endif
-enum traffic { PLAIN, LZS, ALTERNATING, BOUNDARY };
+enum traffic { PLAIN, LZS, ALTERNATING, BOUNDARY, SMALL, SIZES };
 static enum traffic traffic;
 static int records, requests, replies, cancel_fd = -1;
 
@@ -29,6 +29,13 @@ enum { THRESHOLD = (16384 + sizeof(struct pkt)) / 2 };
 
 static int payload_size(int i)
 {
+    if (traffic == SIZES) {
+        const int limit = 2048 - sizeof(struct pkt);
+        const int sizes[] = {39, 40, limit - 1, limit, limit + 1};
+        return sizes[i % 5];
+    }
+    if (traffic == SMALL)
+        return 40 + i % 25;
     return traffic == BOUNDARY ? THRESHOLD + i % 3 - 1 : PAYLOAD;
 }
 
@@ -96,7 +103,13 @@ static void cycle(struct openconnect_info *v)
         assert(pkt->data[0] == 0x45 && load_be32(pkt->data + 1) == (unsigned)i);
         for (int j = 5; j < pkt->len; j++)
             assert(pkt->data[j] == (unsigned char)i);
-        assert(pkt->alloc_len >= 2048);
+        assert(pkt->alloc_len >= sizeof(*pkt) + pkt->len);
+#ifndef queue_new_packet
+        if (i > v->max_qlen && pkt->len >= 40 && sizeof(*pkt) + pkt->len < 2048)
+            assert(pkt->alloc_len == sizeof(*pkt) + pkt->len);
+        else
+            assert(pkt->alloc_len >= 2048);
+#endif
         if (i <= v->max_qlen || pkt->len >= THRESHOLD)
             assert(pkt->alloc_len >= 16384);
         else
@@ -106,11 +119,13 @@ static void cycle(struct openconnect_info *v)
     }
     assert(v->cstp_pkt && v->cstp_pkt->alloc_len >= 2 * THRESHOLD);
     size_t retained = v->cstp_pkt->alloc_len;
-    for (struct pkt *pkt = v->free_queue.head; pkt; pkt = pkt->next)
+    for (struct pkt *pkt = v->free_queue.head; pkt; pkt = pkt->next) {
+        assert(pkt->alloc_len >= 2048);
         retained += pkt->alloc_len;
+    }
     assert(!v->incoming_queue.count && v->free_queue.count <= 2 * v->max_qlen);
     assert(retained <= (2 * v->max_qlen + 1) * (16384 + sizeof(struct pkt)));
-    static const char *names[] = {"plain", "LZS", "alternating", "boundary"};
+    static const char *names[] = {"plain", "LZS", "alternating", "boundary", "small", "sizes"};
     printf("CSTP %s: %d packets, %zu queued bytes, %zu retained after drain\n",
            names[traffic], RECORDS, bytes, retained);
 #ifdef queue_new_packet
@@ -118,7 +133,7 @@ static void cycle(struct openconnect_info *v)
     attempts = 0;
 #else
     assert(eligible > 0);
-    if (traffic != BOUNDARY)
+    if (traffic != BOUNDARY && traffic != SIZES)
         assert(bytes < RECORDS * 2400);
     else
         assert(bytes < RECORDS * 14500);
@@ -176,6 +191,8 @@ static void run(enum traffic mode)
 int main(void)
 {
     alarm(20);
+    run(SIZES);
+    run(SMALL);
     run(PLAIN);
     run(LZS);
     run(BOUNDARY);
