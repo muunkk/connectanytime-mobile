@@ -274,8 +274,25 @@ class LogicTest {
         assertEquals("1d 14m", SessionClock.span((86_400 + 14 * 60) * 1000L))
         assertEquals("2d 23h 13m", SessionClock.span((2 * 86_400 + 23 * 3600 + 13 * 60 + 59) * 1000L))
     }
+    @Test fun sessionSpeechChangesOnlyWhenTheSpokenUnitsChange() {
+        val ticks = (3591L..3614L).map { SessionClock.displayMillis(it * 1000, remaining = false) }
+        assertEquals(24, ticks.distinct().size)
+        assertEquals(listOf(3_540_000L, 3_600_000L), ticks.map(SessionClock::spokenMillis).distinct())
+
+        for (ms in listOf(0L, 1L, 999L, 1000L, 58_999L, 59_000L, 59_001L, 60_000L, 119_999L,
+            3_599_999L, 3_600_000L, 86_399_999L, 86_400_000L, SessionClock.LIMIT_MS)) {
+            for (remaining in listOf(false, true)) {
+                val elapsed = if (remaining) SessionClock.LIMIT_MS - ms else ms
+                val shown = SessionClock.displayMillis(elapsed, remaining)
+                assertEquals(SessionClock.spoken(shown), SessionClock.spoken(SessionClock.spokenMillis(shown)))
+            }
+        }
+    }
+
     @Test fun sessionSpokenSaysSecondsOnlyUnderAMinute() {
         assertEquals("42 seconds", SessionClock.spoken(42_000))
+        assertEquals("59 seconds", SessionClock.spoken(59_999))
+        assertEquals("1 minute", SessionClock.spoken(60_000))
         assertEquals("2 hours, 14 minutes", SessionClock.spoken((2 * 3600 + 14 * 60 + 7) * 1000L))
         assertEquals("1 day, 1 minute", SessionClock.spoken((86_400 + 60) * 1000L))
     }

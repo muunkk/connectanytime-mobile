@@ -279,11 +279,17 @@ object SessionClock {
             .filter { it.first > 0 }.joinToString(" ") { "${it.first}${it.second}" }
     }
 
+    private fun speaksSeconds(ms: Long) = ms < 60_000
+
+    /** Keep the countdown rounding from [displayMillis], dropping only unspoken seconds. */
+    internal fun spokenMillis(shown: Long): Long =
+        if (speaksSeconds(shown)) shown else shown / 60_000 * 60_000
+
     /** For TalkBack: "2 hours, 14 minutes"; seconds only under a minute. */
     fun spoken(ms: Long): String {
         val s = maxOf(0L, ms / 1000)
         fun part(n: Long, unit: String) = "$n $unit" + if (n == 1L) "" else "s"
-        if (s < 60) return part(s, "second")
+        if (speaksSeconds(ms)) return part(s, "second")
         return listOf(s / 86_400 to "day", s % 86_400 / 3600 to "hour", s % 3600 / 60 to "minute")
             .filter { it.first > 0 }.joinToString(", ") { part(it.first, it.second) }
     }
