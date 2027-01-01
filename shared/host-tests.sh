@@ -43,5 +43,6 @@ run_test() {
 }
 
 build patched "${PATCHES[@]}"
+run_test patched ../../shared/session-token-test.c -Werror -Wno-deprecated-declarations
 run_test patched ../../shared/http-retry-test.c -Werror
 run_test patched tests/strap-cookie-test.c
