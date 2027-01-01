@@ -18,6 +18,7 @@ import androidx.glance.Image
 import androidx.glance.ImageProvider
 import androidx.glance.LocalContext
 import androidx.glance.LocalSize
+import androidx.glance.Visibility
 import androidx.glance.action.Action
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
@@ -47,6 +48,7 @@ import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
+import androidx.glance.visibility
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -242,8 +244,11 @@ private fun Status(model: WidgetModel, short: Boolean, detail: Boolean, context:
     Column(modifier.clickable(shortcut(context, Controls.OPEN_APP)).semantics { contentDescription = "$title. " + context.getString(R.string.widget_open_app) }) {
         Text(title, maxLines = 1, style = TextStyle(color = onColor, fontSize = 16.sp, fontWeight = FontWeight.Bold))
         if (detail) Row(verticalAlignment = Alignment.CenterVertically) {
-            if (connected && model.uplink != null) {
-                Image(ImageProvider(uplinkIcon(model.uplink)), contentDescription = null,
+            // Keep the layout ID stable when the uplink appears or disappears. On Android 10
+            // hiding fixed-size children separately still reserves their space, so hide the row.
+            val visible = if (connected && model.uplink != null) Visibility.Visible else Visibility.Gone
+            Row(GlanceModifier.visibility(visible), verticalAlignment = Alignment.CenterVertically) {
+                Image(ImageProvider(uplinkIcon(model.uplink ?: Uplink.Other)), contentDescription = null,
                     colorFilter = ColorFilter.tint(onColor), modifier = GlanceModifier.size(14.dp))
                 Spacer(GlanceModifier.width(4.dp))
             }
