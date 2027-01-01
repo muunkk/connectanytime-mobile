@@ -1,0 +1,6 @@
+--- a/cstp.c
++++ b/cstp.c
+@@ -578 +578,2 @@
+-				vpninfo->dtls_cipher = strdup(colon);
++				free(vpninfo->dtls_cipher);
++				vpninfo->dtls_cipher = strdup(colon);
