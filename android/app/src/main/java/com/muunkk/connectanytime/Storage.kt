@@ -18,6 +18,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
@@ -219,6 +220,7 @@ class ActivityLog(context: Context) {
     // Signal a change without copying the history. Readers share one snapshot
     // until the next mutation, even across cancellation and re-entry.
     private val changes = MutableStateFlow(Any())
+    internal val revisions = changes.asStateFlow()
     private var snapshot: List<String>? = null
     val state = Snapshots(changes) {
         synchronized(lines) { snapshot ?: lines.toList().also { snapshot = it } }
