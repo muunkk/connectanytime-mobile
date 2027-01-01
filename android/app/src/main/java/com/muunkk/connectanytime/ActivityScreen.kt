@@ -70,7 +70,10 @@ private fun dayLabel(day: String?): String {
 
 @Composable
 fun ActivityScreen(log: ActivityLog, onBack: () -> Unit, onShare: (List<String>) -> Unit) {
-    val lines by log.state.collectAsStateWithLifecycle(initialValue = log.state.value)
+    // Many revisions can arrive before the next frame. Copy history only when rendering it.
+    val revision by log.revisions.collectAsStateWithLifecycle()
+    val renderedRevision = revision
+    val lines = remember(log, renderedRevision) { log.state.value }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
     val groups = remember(lines) { groupLogLines(lines) }
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -84,7 +87,10 @@ fun ActivityScreen(log: ActivityLog, onBack: () -> Unit, onShare: (List<String>)
                 }
             },
             actions = {
-                IconButton(enabled = lines.isNotEmpty(), onClick = { onShare(lines) }, shapes = IconButtonDefaults.shapes()) {
+                IconButton(enabled = lines.isNotEmpty(), onClick = {
+                    // Share can run after collection but before the next frame, even after a clear.
+                    onShare(if (revision === renderedRevision) lines else log.state.value)
+                }, shapes = IconButtonDefaults.shapes()) {
                     Icon(painterResource(R.drawable.ic_share), contentDescription = stringResource(R.string.share_activity))
                 }
                 IconButton(enabled = lines.isNotEmpty(), onClick = { confirmClear = true }, shapes = IconButtonDefaults.shapes()) {
