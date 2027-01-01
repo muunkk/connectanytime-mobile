@@ -177,6 +177,34 @@ class ActivityLogAppendTest {
         }
     }
 
+    @Test fun reopeningAcrossBlocksPreservesRowsAndTheNextSave() {
+        fun checkFile(contents: String, rows: List<String>, append: Boolean) {
+            file.writeText(contents)
+            val before = appends
+            // Exactly enough space for the timestamp, "next" and CRLF.
+            val log = open(file.length() + 21)
+            assertEquals(rows.takeLast(1500), log.state.value)
+            log.save("next")
+            assertEquals(before + (if (append) 1 else 0), appends)
+            val saved = (rows + log.state.value.last()).takeLast(1500)
+            assertEquals(saved, reopen())
+            val expected = if (append) contents + saved.last() + "\r\n" else saved.joinToString("\r\n", postfix = "\r\n")
+            assertEquals(expected, file.readText())
+            kill(log)
+        }
+
+        val prefix = history(1501) + listOf("", "東京", "")
+        val complete = prefix.joinToString("\r\n", postfix = "\r\n")
+        for (shift in -2..2) {
+            val row = "🎉" + "x".repeat(65_536 - 4 + shift)
+            checkFile(complete + row + "\r\n", prefix + row, append = true)
+            checkFile(prefix.joinToString("\n") + "\n" + row, prefix + row, append = false)
+            // The last LF can be the very first byte of a block, with its CR still unread.
+            checkFile(complete + "x".repeat(16_382 + shift) + "\r", prefix, append = false)
+        }
+        checkFile("\r\n".repeat(16_385), List(1500) { "" }, append = true)
+    }
+
     @Test fun clearWaitsForAnAppendAndNothingOldComesBack() = clearDuring(1)
     @Test fun clearWaitsForACompactionAndNothingOldComesBack() = clearDuring(1500)
 
