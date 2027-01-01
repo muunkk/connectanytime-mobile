@@ -1,0 +1,30 @@
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -39 +39,14 @@
+-	struct pkt *new = alloc_pkt(vpninfo, len);
++	struct pkt *new;
++
++	/* Copies in a deep receive queue are only delivered to the TUN.
++	 * Skip the reusable buffer's 2 KiB minimum. Leave short
++	 * records on the usual path (the TUN may inspect the IP header). */
++	if (q == &vpninfo->incoming_queue && q->count >= vpninfo->max_qlen &&
++	    vpninfo->proto->tcp_mainloop == cstp_mainloop &&
++	    len >= 40 && sizeof(*new) + len < 2048) {
++		new = malloc(sizeof(*new) + len);
++		if (new)
++			new->alloc_len = sizeof(*new) + len;
++	} else {
++		new = alloc_pkt(vpninfo, len);
++	}
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -925,2 +925,7 @@
+-	if (!pkt)
+-		return;
++	if (!pkt)
++		return;
++	/* Delivery-only copies must never become reusable I/O buffers. */
++	if (pkt->alloc_len < 2048) {
++		free(pkt);
++		return;
++	}
