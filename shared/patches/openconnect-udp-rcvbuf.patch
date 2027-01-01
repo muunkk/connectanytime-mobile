@@ -1,0 +1,70 @@
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -785,6 +785,7 @@
+ 	struct sockaddr *dtls_addr;
+ 
+ 	int dtls_local_port;
++	int udp_rcvbuf_was, udp_rcvbuf; /* as last logged by raise_udp_rcvbuf() */
+ 
+ 	int req_compr; /* What we requested */
+ 	int cstp_compr; /* Accepted for CSTP */
+--- a/ssl.c
++++ b/ssl.c
+@@ -1132,8 +1132,48 @@
+ 		vpninfo->dtls_tos_optname = 0;
+ 
+ 	return 0;
++}
++
++/* Wi-Fi can hold packets back for tens of ms and then deliver them together. If they
++ * don't fit in the socket's receive buffer the system drops the rest, and TCP inside
++ * the tunnel slows down. An iPhone with 4 GB of memory already starts just above this;
++ * Android and smaller iPhones don't. More would mostly add delay on a slow phone. */
++#define UDP_RCVBUF (768 * 1024)
++
++static int get_rcvbuf(int fd)
++{
++	int size = 0;
++	socklen_t len = sizeof(size);
++
++	return getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&size, &len) ? 0 : size;
+ }
+ 
++/* Only ever makes the buffer larger. The system may refuse a size, or allow less than
++ * asked and even less than its default, which can't be undone: try on a spare socket. */
++static void raise_udp_rcvbuf(struct openconnect_info *vpninfo, int fd)
++{
++	int was = get_rcvbuf(fd), size = UDP_RCVBUF, now;
++	int spare = was ? socket(vpninfo->peer_addr->sa_family, SOCK_DGRAM, IPPROTO_UDP) : -1;
++
++	if (spare >= 0) {
++		while (size > was &&
++		       setsockopt(spare, SOL_SOCKET, SO_RCVBUF, (void *)&size, sizeof(size)))
++			size /= 2;
++		if (size > was && get_rcvbuf(spare) > was)
++			(void)!setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&size, sizeof(size));
++		closesocket(spare);
++	}
++
++	/* Once per VPN connection, not for every new UDP socket. */
++	now = get_rcvbuf(fd);
++	if (was != vpninfo->udp_rcvbuf_was || now != vpninfo->udp_rcvbuf) {
++		vpninfo->udp_rcvbuf_was = was;
++		vpninfo->udp_rcvbuf = now;
++		vpn_progress(vpninfo, PRG_INFO, _("UDP receive buffer: %d bytes, was %d\n"),
++			     now, was);
++	}
++}
++
+ int udp_connect(struct openconnect_info *vpninfo)
+ {
+ 	int fd, sndbuf;
+@@ -1154,6 +1194,8 @@
+ 		vpn_perror(vpninfo, "Set UDP socket send buffer");
+ 	}
+ 
++	raise_udp_rcvbuf(vpninfo, fd);
++
+ 	socklen_t l = sizeof(sndbuf);
+ 	if (!getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (void *)&sndbuf, &l))
+ 		vpn_progress(vpninfo, PRG_DEBUG, "UDP SO_SNDBUF: %d\n", sndbuf);
