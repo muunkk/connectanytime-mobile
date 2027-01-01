@@ -70,7 +70,7 @@ private fun dayLabel(day: String?): String {
 
 @Composable
 fun ActivityScreen(log: ActivityLog, onBack: () -> Unit, onShare: (List<String>) -> Unit) {
-    val lines by log.state.collectAsStateWithLifecycle()
+    val lines by log.state.collectAsStateWithLifecycle(initialValue = log.state.value)
     var confirmClear by rememberSaveable { mutableStateOf(false) }
     val groups = remember(lines) { groupLogLines(lines) }
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()

@@ -16,8 +16,10 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 /** [cookie] carries the STRAP key the server last accepted. [candidate] ("" if none)
  *  carries a newer key a reconnect presented without hearing back: try it only when
@@ -214,18 +216,29 @@ class ActivityLog(context: Context) {
     private val file = File(context.filesDir, "activity.txt")
     private val writes = Executors.newSingleThreadScheduledExecutor()
     private val lines = ArrayDeque<String>(if (file.exists()) file.readLines().takeLast(1500) else emptyList())
-    // Skip snapshots until the first reader. Initialize under the same lock as add and clear.
-    private var mutable: MutableStateFlow<List<String>>? = null
-    val state by lazy(this) {
-        MutableStateFlow(lines.toList()).also { mutable = it }.asStateFlow()
+    // Signal a change without copying the history. Readers share one snapshot
+    // until the next mutation, even across cancellation and re-entry.
+    private val changes = MutableStateFlow(Any())
+    private var snapshot: List<String>? = null
+    val state = Snapshots(changes) {
+        synchronized(lines) { snapshot ?: lines.toList().also { snapshot = it } }
     }
+
+    class Snapshots internal constructor(changes: Flow<Any>, private val read: () -> List<String>) :
+        Flow<List<String>> by changes.map({ read() }).distinctUntilChanged() {
+        val value get() = read()
+    }
+
     private var pending = false
     @Synchronized fun add(message: String) {
-        LogLines.filter(message)?.lineSequence()?.forEach {
-            lines.addLast(SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date()) + " " + it)
-            while (lines.size > 1500) lines.removeFirst()
-        } ?: return
-        mutable?.value = lines.toList()
+        synchronized(lines) {
+            LogLines.filter(message)?.lineSequence()?.forEach {
+                lines.addLast(SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date()) + " " + it)
+                while (lines.size > 1500) lines.removeFirst()
+            } ?: return
+            snapshot = null
+        }
+        changes.value = Any()
         if (!pending) {
             pending = true
             writes.schedule({ flush() }, 1, TimeUnit.SECONDS)
@@ -243,5 +256,13 @@ class ActivityLog(context: Context) {
             pending = false
         }
     }
-    @Synchronized fun clear() { lines.clear(); mutable?.value = emptyList(); pending = true; flush() }
+    @Synchronized fun clear() {
+        synchronized(lines) {
+            lines.clear()
+            snapshot = null
+        }
+        changes.value = Any()
+        pending = true
+        flush()
+    }
 }
