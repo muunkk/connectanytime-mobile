@@ -15,25 +15,26 @@
 +	return result;
 --- a/ssl.c
 +++ b/ssl.c
-@@ -54,2 +54,3 @@
+@@ -54,2 +54,4 @@
 -
 -/* OSX < 1.6 doesn't have AI_NUMERICSERV */
 +#include <poll.h>
++#include <sys/ioctl.h>
 +
 +/* OSX < 1.6 doesn't have AI_NUMERICSERV */
-@@ -84,2 +85,2 @@
+@@ -84,2 +86,2 @@
 -static int cancellable_connect(struct openconnect_info *vpninfo, int sockfd,
 -			       const struct sockaddr *addr, socklen_t addrlen)
 +static int start_connect(struct openconnect_info *vpninfo, int sockfd,
 +			 const struct sockaddr *addr, socklen_t addrlen)
-@@ -87,6 +88,0 @@
+@@ -87,6 +89,0 @@
 -	struct sockaddr_storage peer;
 -	socklen_t peerlen = sizeof(peer);
 -	fd_set wr_set, rd_set, ex_set;
 -	int maxfd = sockfd;
 -	int err;
 -
-@@ -107,2 +102,16 @@
+@@ -107,2 +103,16 @@
 -
 -	do {
 +
@@ -52,7 +53,7 @@
 +		return err;
 +
 +	do {
-@@ -130,2 +139,11 @@
+@@ -130,2 +140,11 @@
 -
 -	/* Check whether connect() succeeded or failed by using
 +
@@ -66,7 +67,7 @@
 +	int err;
 +
 +	/* Check whether connect() succeeded or failed by using
-@@ -265,1 +283,137 @@
+@@ -265,1 +284,156 @@
 -int connect_https_socket(struct openconnect_info *vpninfo)
 +/* The bridges install a pin only on rejoin, which skips obtain_cookie.
 + * Keep the resolver's order for all other lists and all later requests. */
@@ -204,8 +205,27 @@
 +	return result;
 +}
 +
++/* Immediate failures skip the command select. Dispatch the bytes already
++ * queued on the bridge pipe in order, stopping at the first stop command.
++ * A producer sending more stats requests must not hold up the retry. */
++static int serial_retry_stopped(struct openconnect_info *vpninfo)
++{
++	int queued;
++
++	if (vpninfo->cmd_fd < 0 || vpninfo->cmd_fd >= FD_SETSIZE ||
++	    vpninfo->cmd_fd_write < 0 || ioctl(vpninfo->cmd_fd, FIONREAD, &queued))
++		return 0;
++
++	while (queued-- > 0) {
++		poll_cmd_fd(vpninfo, 0);
++		if (vpninfo->got_cancel_cmd || vpninfo->got_pause_cmd)
++			return 1;
++	}
++	return 0;
++}
++
 +int connect_https_socket(struct openconnect_info *vpninfo)
-@@ -269,2 +423,5 @@
+@@ -269,2 +443,5 @@
 -
 -	/* A phone changes networks, and an address from one (e.g. a NAT64-translated
 +	int initial = vpninfo->initial_login;
@@ -213,7 +233,7 @@
 +	vpninfo->initial_login = 0;
 +
 +	/* A phone changes networks, and an address from one (e.g. a NAT64-translated
-@@ -448,1 +605,12 @@
+@@ -448,1 +625,19 @@
 -		for (rp = result; rp ; rp = rp->ai_next) {
 +		rp = result;
 +		if (initial && direct_pair(vpninfo, result)) {
@@ -227,10 +247,17 @@
 +		}
 +
 +		for (; rp ; rp = rp->ai_next) {
-@@ -453,1 +621,1 @@
++			if (initial && rp != result && ssl_sock < 0 &&
++			    !vpninfo->proxy && !vpninfo->proxy_type && serial_retry_stopped(vpninfo)) {
++				freeaddrinfo(result);
++				ssl_sock = -EINTR;
++				goto out;
++			}
++
+@@ -453,1 +648,1 @@
 -					 sizeof(host), NULL, 0, NI_NUMERICHOST))
 +					 sizeof(host), NULL, 0, NI_NUMERICHOST) && ssl_sock < 0)
-@@ -462,7 +630,7 @@
+@@ -462,7 +657,7 @@
 -			ssl_sock = socket(rp->ai_family, rp->ai_socktype,
 -					  rp->ai_protocol);
 -			if (ssl_sock < 0)
