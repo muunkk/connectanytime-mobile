@@ -238,40 +238,70 @@ private class LogFile(
     private var bytes = 0L
 
     /** Reads back from the end only as far as the kept lines, so a longer file doesn't take longer to open. */
-    fun read(): List<String> {
-        if (!file.exists()) return emptyList()
+    fun read(): ArrayDeque<String> {
+        val lines = ArrayDeque<String>()
+        if (!file.exists()) return lines
         val newline = '\n'.code.toByte()
-        val parts = ArrayDeque<List<String>>()
-        var found = 0
         RandomAccessFile(file, "r").use { input ->
             val size = input.length()
             var at = size
-            var rest = ByteArray(0) // Read, but its first line starts further back.
-            while (at > 0 && found < KEEP) {
-                val block = ByteArray(minOf(at, 16_384L).toInt())
-                at -= block.size
+            val blockSize = 16_384L
+            var data = ByteArray(minOf(size, blockSize).toInt())
+            var carry = 0
+            var readingTail = true
+            while (at > 0 && lines.size < KEEP) {
+                // The unprocessed prefix sits at the right. Grow only for a long line.
+                if (carry > data.size / 2 && at > data.size - carry) {
+                    val larger = ByteArray(Math.toIntExact(minOf(at + carry, data.size * 2L)))
+                    data.copyInto(larger, larger.size - carry, data.size - carry)
+                    data = larger
+                }
+                // A full buffer always grows above, so every read advances toward offset zero.
+                val count = minOf(at, blockSize, (data.size - carry).toLong()).toInt()
+                val start = data.size - carry - count
+                at -= count
                 input.seek(at)
-                input.readFully(block)
-                val data = block + rest
+                input.readFully(data, start, count)
+                var first = start
+                if (at > 0) {
+                    // Search only new bytes. Keep the first LF with the preceding line.
+                    while (first < start + count && data[first] != newline) first++
+                    if (first == start + count) { carry += count; continue }
+                    first++
+                }
                 var end = data.size
-                if (parts.isEmpty()) {
-                    val last = data.lastIndexOf(newline)
-                    if (at > 0 && last < 1) { rest = data; continue }
-                    if (last > 0 && data[last - 1] == '\r'.code.toByte()) {
-                        end = last + 1 // Anything after it is an append that was cut short.
+                if (readingTail) {
+                    var lf = data.lastIndex
+                    while (lf >= start && data[lf] != newline) lf--
+                    // An LF at the left edge needs the previous block to identify CRLF.
+                    if (at > 0 && lf == start) { carry += count; continue }
+                    if (lf > start && data[lf - 1] == '\r'.code.toByte()) {
+                        end = lf + 1
+                        // An unfinished append requires a rewrite on the next save.
                         if (end == data.size) bytes = size
                     }
+                    readingTail = false
                 }
-                val start = if (at == 0L) 0 else data.indexOf(newline) + 1
-                if (at > 0 && start == 0) { rest = data; continue }
-                rest = data.copyOf(start)
-                if (start == end) { parts.addFirst(emptyList()); continue }
-                val part = String(data, start, end - start, Charsets.UTF_8).removeSuffix("\n").split('\n').map { it.removeSuffix("\r") }
-                parts.addFirst(part)
-                found += part.size
+                if (first < end) {
+                    val text = String(data, first, end - first, Charsets.UTF_8)
+                    prependLines(text, lines)
+                }
+                carry = first - start
+                data.copyInto(data, data.size - carry, start, first)
             }
         }
-        return parts.flatten().takeLast(KEEP)
+        return lines
+    }
+
+    private fun prependLines(text: String, lines: ArrayDeque<String>) {
+        var end = if (text.endsWith('\n')) text.lastIndex else text.length
+        while (lines.size < KEEP) {
+            val lf = text.lastIndexOf('\n', end - 1)
+            if (end > lf + 1 && text[end - 1] == '\r') end--
+            lines.addFirst(text.substring(lf + 1, end))
+            if (lf < 0) break
+            end = lf
+        }
     }
 
     /** Saves [lines], the last [added] of which aren't in the file yet. [cleared]: nothing older may stay in it. */
@@ -311,7 +341,7 @@ class ActivityLog internal constructor(
 ) {
     private val disk = LogFile(File(context.filesDir, "activity.txt"), append, replace, limit)
     private val writes = Executors.newSingleThreadScheduledExecutor()
-    private val lines = ArrayDeque<String>(disk.read())
+    private val lines = disk.read()
     private val mutable = MutableStateFlow(lines.toList())
     val state = mutable.asStateFlow()
     private var pending = false
