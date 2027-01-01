@@ -308,6 +308,10 @@ private fun SessionSection(store: Store, state: VpnState) {
         val shown by remember(now, login, remaining) {
             derivedStateOf { SessionClock.displayMillis(now.longValue - login, remaining) }
         }
+        // Keep visible seconds ticking without invalidating an unchanged TalkBack label.
+        val spokenMillis by remember(now, login, remaining) {
+            derivedStateOf { SessionClock.spokenMillis(shown) }
+        }
         val label = stringResource(if (remaining) R.string.session_remaining else R.string.session_duration)
         val toggleLabel = stringResource(if (remaining) R.string.session_show_duration else R.string.session_show_remaining)
         val tabular = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum")
@@ -318,7 +322,7 @@ private fun SessionSection(store: Store, state: VpnState) {
                 if (index == 0) SegmentedListItem(colors = segmentColors(), shapes = ListItemDefaults.segmentedShapes(0, 2),
                     onClick = toggle,
                     modifier = Modifier.testTag("sessionTime").clearAndSetSemantics {
-                        contentDescription = "$label, ${SessionClock.spoken(shown)}"
+                        contentDescription = "$label, ${SessionClock.spoken(spokenMillis)}"
                         role = Role.Button
                         onClick(toggleLabel) {
                             toggle(); true
