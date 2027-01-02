@@ -53,50 +53,58 @@ data class Prefix(val address: BigInteger, val bits: Int, val width: Int) {
             val distinct = includes.distinct()
             if (excludes.isEmpty()) return distinct
 
-            // Keep the size limits on indexes built from server-supplied routes.
-            val shortest = if (distinct.size >= 128 && excludes.size in 128..16_384) {
-                minOf(distinct.minOf { it.bits }, excludes.minOf { it.bits })
+            // Bound the index built from server-supplied routes. A leading default
+            // or broad exclusion may already settle the whole list without a sort.
+            val index = if (distinct.size >= 128 && excludes.size in 128..16_384) {
+                if (distinct.all(excludes.first()::contains)) return emptyList()
+                disjointExclusions(excludes)
             } else null
-            // A broad rule needn't disable grouping for the rest. At /16 or longer,
-            // a shorter exclusion can only cover an include or miss it. Allow one
-            // such check per lookup, so we never introduce another nested scan.
-            val keyBits = when {
-                shortest == null -> 0
-                shortest > 8 -> shortest
-                distinct.count { it.bits >= 16 } >= 128 && excludes.count { it.bits < 16 } <= 1 -> 16
-                else -> 0
-            }
-            fun Prefix.key() = address.shiftRight(width - keyBits)
-            val byKey = if (keyBits == 0) null else {
-                val first = excludes.first { it.bits >= keyBits }
-                val firstKey = first.key()
-                // A single bucket still prunes mixed lists if includes lie outside it.
-                fun Prefix.inBucket() = when {
-                    bits < keyBits || this == first -> true
-                    // Avoid allocating a BigInteger per route just to skip the index.
-                    width == 32 -> address.toLong() ushr (32 - keyBits) == firstKey.toLong()
-                    else -> key() == firstKey
-                }
-                if (excludes.all { it.inBucket() } && (shortest == keyBits || distinct.all { it.inBucket() })) {
-                    null
-                } else {
-                    excludes.groupBy { if (it.bits < keyBits) null else it.key() }
-                }
-            }
-            val broad = byKey?.get(null)?.single()
 
             val result = mutableListOf<Prefix>()
             val holes = ArrayList<Prefix>()
-            for (include in distinct) {
+            for (raw in distinct) {
                 holes.clear()
-                val candidates = if (byKey == null || include.bits < keyBits) excludes else {
-                    if (broad?.contains(include) == true) continue
-                    byKey[include.key()].orEmpty()
+                // Distinct raw inputs can describe the same network. Keep both.
+                val include = raw.canonical()
+                if (index == null) {
+                    if (include.coveredBy(excludes, holes)) continue
+                } else {
+                    // Only an exact start or its predecessor can cover the include.
+                    // Finer intersections form a contiguous run from the insertion point.
+                    val pos = index.binarySearch { it.compareStart(include) }
+                    var i = if (pos >= 0) pos else pos.inv()
+                    if (pos >= 0 && index[pos].bits <= include.bits) continue
+                    if (pos < 0 && i > 0 && index[i - 1].strictlyContains(include)) continue
+                    while (i < index.size && include.strictlyContains(index[i])) holes.add(index[i++])
                 }
-                if (include.coveredBy(candidates, holes)) continue
-                appendRoutes(include.copy(address = include.network), holes, 0, holes.size, result)
+                appendRoutes(include, holes, 0, holes.size, result)
             }
             return result
+        }
+
+        // Equal-length canonical networks can only intersect at an identical start.
+        private fun Prefix.strictlyContains(other: Prefix) = bits < other.bits && contains(other)
+
+        private fun Prefix.canonical() =
+            if (address.signum() == 0 || address.lowestSetBit >= width - bits) this else copy(address = network)
+
+        private fun Prefix.compareStart(other: Prefix) =
+            if (width != other.width) width.compareTo(other.width) else address.compareTo(other.address)
+
+        private fun disjointExclusions(excludes: List<Prefix>): List<Prefix> {
+            val ordered = excludes.mapTo(ArrayList(excludes.size)) { it.canonical() }
+            ordered.sortWith { a, b ->
+                val cmp = a.compareStart(b)
+                if (cmp != 0) cmp else a.bits.compareTo(b.bits)
+            }
+            // CIDRs nest or are disjoint. With widest first at equal starts,
+            // only the last retained network can contain the next one.
+            val kept = ArrayList<Prefix>(ordered.size)
+            for (rule in ordered) {
+                val last = kept.lastOrNull()
+                if (last != rule && last?.strictlyContains(rule) != true) kept.add(rule)
+            }
+            return kept
         }
 
         // Collect holes until a single exclusion covers this entire include.
