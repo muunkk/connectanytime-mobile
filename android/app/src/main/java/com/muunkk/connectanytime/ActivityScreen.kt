@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -185,10 +186,14 @@ private fun Entry(line: LogLine, stacked: Boolean) {
     val time = @Composable {
         line.time?.let { Text(it, style = mono, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
-    SelectionContainer {
-        if (stacked) Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) { time(); Text(line.text, style = mono) }
-        else Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            time(); Text(line.text, style = mono, modifier = Modifier.weight(1f))
+    // ActivityKeys starts a fresh range on recreation. Keep selection in memory
+    // so the list does not save unreachable row keys on every restore.
+    CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+        SelectionContainer {
+            if (stacked) Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) { time(); Text(line.text, style = mono) }
+            else Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                time(); Text(line.text, style = mono, modifier = Modifier.weight(1f))
+            }
         }
     }
 }
