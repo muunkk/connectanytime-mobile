@@ -53,36 +53,64 @@ data class Prefix(val address: BigInteger, val bits: Int, val width: Int) {
             val distinct = includes.distinct()
             if (excludes.isEmpty()) return distinct
 
-            // Intersecting routes must agree on at least the shortest prefix in either
-            // list. Skip small scans and cap the extra storage for server-supplied lists.
-            val keyBits = if (distinct.size >= 128 && excludes.size in 128..16_384) {
+            // Keep the size limits on indexes built from server-supplied routes.
+            val shortest = if (distinct.size >= 128 && excludes.size in 128..16_384) {
                 minOf(distinct.minOf { it.bits }, excludes.minOf { it.bits })
-            } else 0
-            fun Prefix.key() = address.shiftRight(width - keyBits)
-            // Broad routes and single buckets can leave the entire scan intact.
-            val byKey = if (keyBits <= 8) null else {
-                val first = excludes.first()
-                val firstKey = first.key()
-                if (excludes.all { it == first || it.key() == firstKey }) null else excludes.groupBy { it.key() }
+            } else null
+            // A broad rule needn't disable grouping for the rest. At /16 or longer,
+            // a shorter exclusion can only cover an include or miss it. Allow one
+            // such check per lookup, so we never introduce another nested scan.
+            val keyBits = when {
+                shortest == null -> 0
+                shortest > 8 -> shortest
+                distinct.count { it.bits >= 16 } >= 128 && excludes.count { it.bits < 16 } <= 1 -> 16
+                else -> 0
             }
+            fun Prefix.key() = address.shiftRight(width - keyBits)
+            val byKey = if (keyBits == 0) null else {
+                val first = excludes.first { it.bits >= keyBits }
+                val firstKey = first.key()
+                // A single bucket still prunes mixed lists if includes lie outside it.
+                fun Prefix.inBucket() = when {
+                    bits < keyBits || this == first -> true
+                    // Avoid allocating a BigInteger per route just to skip the index.
+                    width == 32 -> address.toLong() ushr (32 - keyBits) == firstKey.toLong()
+                    else -> key() == firstKey
+                }
+                if (excludes.all { it.inBucket() } && (shortest == keyBits || distinct.all { it.inBucket() })) {
+                    null
+                } else {
+                    excludes.groupBy { if (it.bits < keyBits) null else it.key() }
+                }
+            }
+            val broad = byKey?.get(null)?.single()
 
             val result = mutableListOf<Prefix>()
             val holes = ArrayList<Prefix>()
-            includesLoop@ for (include in distinct) {
+            for (include in distinct) {
                 holes.clear()
-                val candidates = if (byKey == null) excludes else byKey[include.key()].orEmpty()
-                for (exclude in candidates) {
-                    if (include.width != exclude.width) continue
-                    // Once covered, no later exclusion can restore this include.
-                    if (exclude.bits <= include.bits) {
-                        if (exclude.bits == 0 || exclude.contains(include)) continue@includesLoop
-                    } else if (include.bits == 0 || include.contains(exclude)) {
-                        holes.add(exclude)
-                    }
+                val candidates = if (byKey == null || include.bits < keyBits) excludes else {
+                    if (broad?.contains(include) == true) continue
+                    byKey[include.key()].orEmpty()
                 }
+                if (include.coveredBy(candidates, holes)) continue
                 appendRoutes(include.copy(address = include.network), holes, 0, holes.size, result)
             }
             return result
+        }
+
+        // Collect holes until a single exclusion covers this entire include.
+        private fun Prefix.coveredBy(candidates: List<Prefix>, holes: ArrayList<Prefix>): Boolean {
+            for (exclude in candidates) {
+                if (width != exclude.width) continue
+                // Once covered, no later exclusion can restore this include.
+                if (exclude.bits <= bits) {
+                    if (exclude.bits == 0 || exclude.contains(this)) return true
+                } else if (bits == 0 || contains(exclude)) {
+                    holes.add(exclude)
+                }
+            }
+            return false
         }
 
         // Every exclusion in [start, end) intersects this route. Partition that slice
