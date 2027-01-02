@@ -807,7 +807,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         if !cfg.dns.isEmpty {
             let d = NEDNSSettings(servers: cfg.dns)
-            if let domain = cfg.domain { d.searchDomains = domain.split(separator: " ").map(String.init) }
+            if let domain = cfg.domain { d.searchDomains = TunnelConfig.searchDomains(domain) }
             let splitDNS = tunnelAll ? [] : TunnelConfig.lines(cfg.splitDNS)
             d.matchDomains = tunnelAll ? [""] : (splitDNS.isEmpty ? d.searchDomains : splitDNS)
             settings.dnsSettings = d
