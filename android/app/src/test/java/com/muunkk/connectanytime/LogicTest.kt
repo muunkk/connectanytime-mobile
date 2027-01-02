@@ -149,6 +149,36 @@ class LogicTest {
         }
     }
 
+    @Test fun mixedWidthGroupsMatchSequentialSubtractionInOrder() {
+        // The same high 16 bits in both families, with noncanonical host bits.
+        val includes = List(128) { i ->
+            val width = if (i % 2 == 0) 32 else 128
+            Prefix(BigInteger.valueOf((0x2000 + i / 2).toLong()).shiftLeft(width - 16).setBit(0), 17, width)
+        }
+        val holes = includes.map { it.copy(bits = 19) }
+        val nested = holes.first().copy(bits = 18)
+        val broad = Prefix.parse("32.0.0.0/8")
+        val mixed = includes + includes.first() + Prefix.parse("2000::/15")
+        checkComplement(mixed + broad, holes + nested + holes.first())
+        checkComplement(mixed, holes + nested + broad)
+        checkComplement(mixed, listOf(Prefix.parse("::/0")) + holes)
+        checkComplement(mixed, holes + broad + Prefix.parse("::/0"))
+    }
+
+    @Test fun mixedWidthGroupsRespectLastExclusionAtAndBeyondIndexLimit() {
+        val includes = List(128) { Prefix.parse("192.168.0.$it/32") }
+        val broad = Prefix.parse("10.0.0.0/8")
+        val unrelated = Prefix.parse("2001:db8::1/128")
+        val same = Prefix.parse("192.168.1.1/32")
+        val expected = includes.dropLast(1)
+        for (size in listOf(16_384, 16_385)) {
+            val repeated = List(size - 2) { unrelated }
+            assertEquals(expected, Prefix.complement(includes, listOf(broad) + repeated + includes.last()))
+        }
+        assertEquals(expected, Prefix.complement(includes, listOf(broad) + List(127) { same } + includes.last()))
+        assertTrue(Prefix.complement(includes, List(128) { unrelated } + Prefix.parse("192.0.0.0/8")).isEmpty())
+    }
+
     @Test fun largeSingleBucketStillChecksEachExclusion() {
         val includes = List(128) { Prefix.parse("10.0.0.$it/32") }
         val first = Prefix.parse("10.0.0.128/25")
