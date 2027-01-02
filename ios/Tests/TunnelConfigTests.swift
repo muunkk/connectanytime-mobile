@@ -1,6 +1,19 @@
 import XCTest
 
 final class TunnelConfigTests: XCTestCase {
+    func testSearchDomainsMatchSpaceSplitByteForByte() {
+        let inputs = [
+            "", "   ", "solo.invalid", "  b.invalid a.invalid  b.invalid ",
+            "a\tb c\r\nd e\0f", "a\u{a0}b c\u{3000}d", "例.测试 é e\u{301}",
+            "a \u{301}b c", "a\u{600} b", "a \u{200D}b",
+            (0..<4096).map { "d\($0).invalid" }.joined(separator: " ")
+        ]
+        for input in inputs {
+            let expected = input.split(separator: " ").map { Array($0.utf8) }
+            XCTAssertEqual(TunnelConfig.searchDomains(input).map { Array($0.utf8) }, expected)
+        }
+    }
+
     func testRouteAndDNSLinesMatchCharacterSplitByteForByte() {
         let inputs: [String?] = [
             nil, "", "\n\n", "\r\n", "a\r\nb\r\n\nc\r", "\n10.0.0.0/8\n\nbad\n10.0.0.0/8\n",

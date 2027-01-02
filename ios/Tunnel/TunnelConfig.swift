@@ -26,6 +26,24 @@ struct TunnelConfig: Sendable {
         mtu = cfg.mtu
     }
 
+    static func searchDomains(_ domain: String) -> [String] {
+        var text = domain
+        return text.withUTF8 { bytes in
+            // Non-ASCII can extend a space into a larger Character.
+            if bytes.contains(where: { $0 >= 0x80 }) {
+                return domain.split(separator: " ").map(String.init)
+            }
+            var result: [String] = []
+            var start = 0
+            while let end = bytes[start...].firstIndex(of: UInt8(ascii: " ")) {
+                if start < end { result.append(String(decoding: bytes[start..<end], as: UTF8.self)) }
+                start = end + 1
+            }
+            if start < bytes.count { result.append(String(decoding: bytes[start...], as: UTF8.self)) }
+            return result
+        }
+    }
+
     /// Match split(separator: "\n") without walking every Character. LF is
     /// always a standalone character except in CRLF, which stays in the field.
     static func lines(_ text: String?) -> [String] {
