@@ -16,6 +16,24 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
+// Large route lists can keep the serial worker busy long after Disconnect.
+internal inline fun VpnService.Builder.addSplitRoutes(
+    includes: List<Prefix>,
+    excludes: List<Prefix>,
+    checkNotStopping: () -> Unit,
+) {
+    checkNotStopping()
+    val routes = if (Build.VERSION.SDK_INT >= 33) includes else Prefix.complement(includes, excludes)
+    routes.forEachIndexed { i, route ->
+        if (i % 64 == 0) checkNotStopping()
+        addRoute(route.inetAddress, route.bits)
+    }
+    if (Build.VERSION.SDK_INT >= 33) excludes.forEachIndexed { i, route ->
+        if (i % 64 == 0) checkNotStopping()
+        excludeRoute(IpPrefix(route.inetAddress, route.bits))
+    }
+}
+
 class ConnectVpnService : VpnService() {
     private val queue = Executors.newSingleThreadScheduledExecutor()
     // Deadline timers cannot use queue: it blocks waiting for Duo or TLS.
@@ -509,9 +527,7 @@ class ConnectVpnService : VpnService() {
         val full = cfg.includes.isEmpty()
         val includes = if (full) listOf(Prefix.parse("0.0.0.0/0")) else cfg.includes.map(Prefix::parse)
         val excludes = cfg.excludes.map(Prefix::parse)
-        val routes = if (Build.VERSION.SDK_INT >= 33) includes else Prefix.complement(includes, excludes)
-        routes.forEach { builder.addRoute(it.inetAddress, it.bits) }
-        if (Build.VERSION.SDK_INT >= 33) excludes.forEach { builder.excludeRoute(IpPrefix(it.inetAddress, it.bits)) }
+        builder.addSplitRoutes(includes, excludes, ::checkNotStopping)
         if (cfg.address6.isNotBlank()) {
             val parts = cfg.address6.split("/")
             require(parts.size == 2)
