@@ -137,7 +137,7 @@ class LogicTest {
         val random = Random(81)
         fun route(i: Int, bits: Int): Prefix {
             val width = if (i % 2 == 0) 32 else 128
-            // Both families share keys. Leave host bits set even on the shortest routes.
+            // Both families share high bits. Leave host bits set even on the shortest routes.
             val address = BigInteger.valueOf((i / 2).toLong()).shiftLeft(width - 15)
             return Prefix(address.or(BigInteger(width - 15, random)), bits, width)
         }
@@ -149,7 +149,7 @@ class LogicTest {
         }
     }
 
-    @Test fun mixedWidthGroupsMatchSequentialSubtractionInOrder() {
+    @Test fun mixedWidthsMatchSequentialSubtractionInOrder() {
         // The same high 16 bits in both families, with noncanonical host bits.
         val includes = List(128) { i ->
             val width = if (i % 2 == 0) 32 else 128
@@ -165,21 +165,44 @@ class LogicTest {
         checkComplement(mixed, holes + broad + Prefix.parse("::/0"))
     }
 
-    @Test fun mixedWidthGroupsRespectLastExclusionAtAndBeyondIndexLimit() {
-        val includes = List(128) { Prefix.parse("192.168.0.$it/32") }
-        val broad = Prefix.parse("10.0.0.0/8")
-        val unrelated = Prefix.parse("2001:db8::1/128")
-        val same = Prefix.parse("192.168.1.1/32")
-        val expected = includes.dropLast(1)
-        for (size in listOf(16_384, 16_385)) {
-            val repeated = List(size - 2) { unrelated }
-            assertEquals(expected, Prefix.complement(includes, listOf(broad) + repeated + includes.last()))
+    @Test fun indexedExclusionsMatchSequentialSubtractionAtNetworkBoundaries() {
+        val random = Random(709)
+        for (width in listOf(32, 128)) {
+            fun prefix(start: Long, hostBits: Int = 0) =
+                Prefix(BigInteger.valueOf(start), width - hostBits, width)
+            // The raw addresses 63 and 33 both start at 32. The wider rule must
+            // hide all nested starts, including the apparent predecessor at 48.
+            val broad = prefix(63, 5)
+            val holes = listOf(prefix(33, 3), prefix(48), broad, broad, prefix(96), prefix(127))
+            val boundaries = listOf(prefix(31), prefix(32), prefix(63), prefix(64),
+                prefix(96, 5), prefix(127, 5), prefix(128), prefix(0, width))
+            val includes = boundaries + boundaries.first() + List(128 - boundaries.size) { prefix(256L + it) }
+            val other = Prefix(BigInteger.ZERO, 0, if (width == 32) 128 else 32)
+            val excludes = holes + List(128 - holes.size) { other }
+            checkComplement(includes.shuffled(random), excludes.shuffled(random))
+            checkComplement(includes, listOf(other, prefix(0, width)) + excludes)
         }
-        assertEquals(expected, Prefix.complement(includes, listOf(broad) + List(127) { same } + includes.last()))
-        assertTrue(Prefix.complement(includes, List(128) { unrelated } + Prefix.parse("192.0.0.0/8")).isEmpty())
     }
 
-    @Test fun largeSingleBucketStillChecksEachExclusion() {
+    @Test fun mixedWidthsRespectLastExclusionAtIndexLimits() {
+        val broad = Prefix.parse("10.0.0.0/8")
+        val unrelated = Prefix.parse("2001:db8::1/128")
+        val last = Prefix.parse("192.168.1.1/32")
+        // Consume most routes immediately so the sequential oracle stays cheap.
+        for (count in listOf(127, 128, 129)) {
+            val includes = List(count - 2) { Prefix.parse("10.0.0.$it/32") } + last + Prefix.parse("192.168.1.2/32")
+            for (size in listOf(127, 128, 129, 16_383, 16_384, 16_385)) {
+                val excludes = listOf(broad) + List(size - 2) { unrelated } + last
+                checkComplement(includes + last, excludes)
+            }
+        }
+        val includes = List(128) { Prefix.parse("192.168.0.$it/32") }
+        val cover = Prefix.parse("192.0.0.0/8")
+        assertTrue(checkComplement(includes, List(128) { unrelated } + cover).isEmpty())
+        assertTrue(checkComplement(includes, listOf(cover) + List(128) { unrelated }).isEmpty())
+    }
+
+    @Test fun clusteredHostsStillCheckEachExclusion() {
         val includes = List(128) { Prefix.parse("10.0.0.$it/32") }
         val first = Prefix.parse("10.0.0.128/25")
         val excludes = List(127) { first } + Prefix.parse("10.0.0.127/32")
