@@ -277,6 +277,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
         return AndroidProxyNetwork(network)
     }
     private inner class Session(val binding: Binding, val client: Socket) : AutoCloseable {
+        private val uploadOrClose = CountDownLatch(1)
         private val sockets = mutableSetOf(client)
         private var ended = false
         @Volatile var ready = false
@@ -320,11 +321,10 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                 else if (tunnel) client.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
                 else ProxyProtocol.writeHead(remote.getOutputStream(), http!!.head)
                 replied = true
-                val uploadDone = CountDownLatch(1)
                 workers.execute {
                     try {
                         uploadProxyRequest(input, remote, if (tunnel) null else http!!.head)
-                    } catch (_: Exception) { close() } finally { uploadDone.countDown() }
+                    } catch (_: Exception) { close() } finally { uploadOrClose.countDown() }
                 }
                 val incoming = input(remote, up = false)
                 if (tunnel) incoming.copyTo(client.getOutputStream(), 16384)
@@ -344,8 +344,8 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
                     }
                 }
                 client.shutdownOutput()
-                // Preserve client-to-server half-close after server EOF. Idle/stop closes both.
-                while (!uploadDone.await(1, TimeUnit.SECONDS)) { synchronized(this) { if (ended) break } }
+                // Server EOF still permits uploads. Close must also release us if the upload is stuck.
+                uploadOrClose.await()
             } catch (e: Exception) {
                 if (!replied) runCatching {
                     if (socks && e !is java.io.EOFException) ProxyProtocol.socksReply(client.getOutputStream(), (e as? ProxyFailure)?.socksCode ?: 1)
@@ -354,6 +354,7 @@ internal class TetherProxy(private val service: ConnectVpnService, private val a
             } finally { close() }
         }
         @Synchronized override fun close() {
+            uploadOrClose.countDown()
             val first = !ended
             ended = true; sockets.forEach { runCatching { it.close() } }; sessions.remove(this)
             if (first && counted) { meter.closed(link, device, System.nanoTime()); usageChanged() }
